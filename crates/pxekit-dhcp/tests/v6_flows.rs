@@ -118,9 +118,15 @@ fn url_follows_client_architecture() {
             want.map(str::to_owned),
             "{archs:?}"
         );
-        if want.is_some() {
-            // RFC 5970 section 3.3: echo the supported type only.
-            assert_eq!(r.client_arch().unwrap().unwrap().len(), 1);
+        if let Some(url) = want {
+            // RFC 5970 section 3.3: echo the supported type only, the one
+            // that matched.
+            let matched = if url.ends_with("snp.efi") {
+                Arch::EFI_X86_64
+            } else {
+                Arch(0)
+            };
+            assert_eq!(r.client_arch().unwrap().unwrap(), vec![matched]);
         } else {
             assert!(r.get(code::CLIENT_ARCH_TYPE).is_none());
         }

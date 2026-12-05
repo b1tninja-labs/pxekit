@@ -136,7 +136,7 @@ Proposed for the hyperward owner, not built.
 | UDP 67 (server), UDP 68 (client) | DHCP | RFC 2131 (R3: BOOTP/DHCP ports; `grep` hits on ports 67/68 not individually quoted, **cite when writing code**) |
 | UDP 69 | TFTP initial request, "known TID 69" | RFC 1350 §4 (R4, quoted above) |
 | UDP random high ports | TFTP data after the first packet | RFC 1350 §4 (the server picks its own TID) |
-| UDP 4011 | ProxyDHCP / PXE boot server | PXE spec; **unconfirmed** |
+| UDP 4011 | ProxyDHCP / PXE boot server | PXE spec; **confirmed 2026-12-05** (Intel PXE 2.1 2.2.1, 2.2.3, 2.5.1.1; `docs/research/intel-pxe-spec-notes.md`) |
 | TCP N (e.g. 8080) | HTTP boot payloads, iPXE script and wimboot files | lab choice |
 
 - Windows Defender Firewall will drop unsolicited inbound UDP to the host-side listener. The Microsoft pages for `New-NetFirewallRule` were not fetched, so the exact rule syntax is **unconfirmed**. Design: scope the rules to the lab interface alias and local lab subnet only, `-Profile Any` because a new internal vEthernet often lands in the Public profile, name them `pxekit-*`, and remove them on teardown. Because TFTP replies come from a random UDP port, either allow the pxekit program rather than the port, or run the server so the data port is chosen from a configured range (TFTP tid is free to choose, R4).
@@ -189,7 +189,7 @@ Common preparation (once per run):
 ### 4.3 Gen2 UEFI HTTP Boot (URL in DHCP option 67)
 
 - **Hypothesis (unconfirmed):** the Hyper-V Gen2 firmware may support UEFI HTTP Boot. Nothing from Microsoft says so (section 1.2).
-- Steps: pxeserve answers a client that sends vendor class beginning `HTTPClient` (or option 93 = 16) with the bootfile URL `http://192.168.77.1:8080/ipxe.efi`, and the vendor class `HTTPClient` echoed back in the offer (expected by UEFI HTTP Boot; **the UEFI specification was not read here**: do not rely on it without checking). Also needs the VM to try HTTP before TFTP; there is no Hyper-V setting for this found, so it is purely firmware behaviour: watch the capture for any `HTTPClient` vendor class.
+- Steps: pxeserve answers a client that sends vendor class beginning `HTTPClient` (or option 93 = 16) with the bootfile URL `http://192.168.77.1:8080/ipxe.efi`, and the vendor class `HTTPClient` echoed back in the offer (expected by UEFI HTTP Boot; **confirmed 2026-12-05** against UEFI 2.11 24.7.4.1.1, see `docs/research/uefi-network-boot-notes.md`). Also needs the VM to try HTTP before TFTP; there is no Hyper-V setting for this found, so it is purely firmware behaviour: watch the capture for any `HTTPClient` vendor class.
 - Success: an HTTP GET for `/ipxe.efi` reaches pxeserve's TCP port. Recorded negative result: the VM never sends an HTTPClient class. Under that outcome, HTTP boot in the lab is done as iPXE's own HTTP (chain via TFTP, then iPXE fetches over HTTP), which is already exercised in 4.1 and 4.2.
 
 ### 4.4 What to capture and how

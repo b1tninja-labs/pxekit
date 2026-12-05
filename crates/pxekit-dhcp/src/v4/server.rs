@@ -9,7 +9,7 @@ use super::options::code;
 use crate::error::ConfigError;
 use crate::pxe::{
     Arch, BootItem, BootServer, ClientKind, MenuItem, MenuPrompt, PxeVendorOptions, VendorClass,
-    discovery, parse_arch_list,
+    discovery, parse_arch_list, server_type,
 };
 
 const SERVER_PORT: u16 = 67;
@@ -197,7 +197,27 @@ impl Server {
                 }
                 Some(Leases::new(f, l))
             }
-            Mode::Proxy(_) => None,
+            Mode::Proxy(pc) => {
+                if let Some(m) = &pc.menu {
+                    // Intel PXE 2.1 Table 2-1 (p.20-21): menu type 0 is "local
+                    // boot", 9 to 32767 are reserved, "desclen cannot be 0",
+                    // and each sub-option holds at most 255 octets.
+                    if m.boot_server_type == server_type::MENU_LOCAL_BOOT
+                        || server_type::is_reserved(m.boot_server_type)
+                    {
+                        return Err(ConfigError(
+                            "menu boot server type is local boot (0) or reserved (9..=32767)",
+                        ));
+                    }
+                    if m.menu_text.is_empty() || m.menu_text.len() > 252 {
+                        return Err(ConfigError("menu text must be 1 to 252 octets"));
+                    }
+                    if m.prompt.len() > 254 {
+                        return Err(ConfigError("menu prompt over 254 octets"));
+                    }
+                }
+                None
+            }
         };
         Ok(Self { cfg, leases })
     }
@@ -477,6 +497,14 @@ impl Server {
                                 timeout: m.timeout,
                                 prompt: m.prompt.clone().into_bytes(),
                             }),
+                            // Note #3: send the client straight to unicast
+                            // discovery of the listed server, because this
+                            // proxy does not answer a broadcast REQUEST on 67.
+                            discovery_control: Some(
+                                discovery::NO_BROADCAST
+                                    | discovery::NO_MULTICAST
+                                    | discovery::ONLY_LISTED_SERVERS,
+                            ),
                             ..Default::default()
                         };
                         r.options.set(code::VENDOR_SPECIFIC, v.encode().ok()?);
@@ -493,41 +521,79 @@ impl Server {
                 }
                 self.send(req, &mut r).pop()
             }
-            (MessageType::Request, true) => {
-                if let Some(sid) = req.options.get_ipv4(code::SERVER_ID) {
-                    if sid != self.cfg.server_ip {
-                        return None;
-                    }
-                }
-                if let (Some(m), Some(v)) = (&pc.menu, req.options.get(code::VENDOR_SPECIFIC)) {
-                    // Honour a menu choice: only our own type is served.
-                    let chosen = PxeVendorOptions::decode(v).ok()?.boot_item;
-                    if let Some(BootItem { kind, .. }) = chosen {
-                        if kind != m.boot_server_type {
-                            return None;
-                        }
-                    }
-                }
-                let mut r = self.base_reply(req, MessageType::Ack);
-                r.ciaddr = req.ciaddr;
-                self.add_boot_fields(req, &mut r, &ci, target);
-                match r.encode(self.max_len(req)) {
-                    Ok(payload) => Some(Datagram {
-                        dst: rx.src,
-                        src_port: PROXY_PORT,
-                        dst_hw: None,
-                        payload,
-                    }),
-                    Err(_) => None,
-                }
+            (MessageType::Request | MessageType::Inform, true) => {
+                self.boot_service_ack(rx, req, &ci, target, pc, mt)
             }
-            (MessageType::Inform, _) => {
+            (MessageType::Inform, false) => {
                 let mut r = self.base_reply(req, MessageType::Ack);
-                r.ciaddr = req.ciaddr;
                 self.add_boot_fields(req, &mut r, &ci, target);
                 self.send(req, &mut r).pop()
             }
             _ => None,
+        }
+    }
+
+    /// The boot service's DHCPACK on port 4011 (Intel PXE 2.1 2.4.5 Table 2-5
+    /// and 2.5.3): always `ciaddr` 0, the ACK goes to the client's source port,
+    /// and option 43 carries the boot item the server provides.
+    fn boot_service_ack(
+        &self,
+        rx: &Received<'_>,
+        req: &Message,
+        ci: &ClientInfo,
+        target: &str,
+        pc: &ProxyConfig,
+        mt: MessageType,
+    ) -> Option<Datagram> {
+        if mt == MessageType::Request {
+            if let Some(sid) = req.options.get_ipv4(code::SERVER_ID) {
+                if sid != self.cfg.server_ip {
+                    return None;
+                }
+            }
+        }
+        let asked = match req.options.get(code::VENDOR_SPECIFIC) {
+            Some(v) => PxeVendorOptions::decode(v).ok()?.boot_item,
+            None => None,
+        };
+        // Table 2-1: with no boot item, type 0 and layer 0 are assumed.
+        let item = asked.unwrap_or(BootItem { kind: 0, layer: 0 });
+        // Note #6 and 2.5.3: only layer 0 is provided here; any other layer,
+        // and every credentials request (layer MSB set), gets no answer.
+        if item.layer != 0 {
+            return None;
+        }
+        if let (Some(m), Some(_)) = (&pc.menu, asked) {
+            // Honour a menu choice: only our own type is served.
+            if item.kind != m.boot_server_type {
+                return None;
+            }
+        }
+        let mut r = self.base_reply(req, MessageType::Ack);
+        self.add_boot_fields(req, &mut r, ci, target);
+        if ci.kind == ClientKind::Pxe {
+            let v = PxeVendorOptions {
+                boot_item: Some(item),
+                ..Default::default()
+            };
+            r.options.set(code::VENDOR_SPECIFIC, v.encode().ok()?);
+            // Table 2-5 lists "97 & 61": option 61 repeats the UUID.
+            let uuid = req
+                .options
+                .get(code::CLIENT_ID)
+                .or_else(|| req.options.get(code::CLIENT_UUID));
+            if let Some(u) = uuid {
+                r.options.set(code::CLIENT_ID, u);
+            }
+        }
+        match r.encode(self.max_len(req)) {
+            Ok(payload) => Some(Datagram {
+                dst: rx.src,
+                src_port: PROXY_PORT,
+                dst_hw: None,
+                payload,
+            }),
+            Err(_) => None,
         }
     }
 }

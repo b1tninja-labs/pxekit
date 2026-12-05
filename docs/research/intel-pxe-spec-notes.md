@@ -159,3 +159,29 @@ DHCPDISCOVER retried four times at 4, 8, 16 and 32 seconds. If an offer arrives 
 ## 9. Effect on ROADMAP rows (unmarked: the notes are enough to start; ROADMAP.md not edited)
 
 Now readable and therefore no longer blocked by `src.intel-pxe` for the **format** half: `pxe.opt43.codec` (codes, pad 0, end 255, length-bounded; byte order of multi-byte sub-options still to be confirmed), `pxe.opt43.discovery` (codes 6 to 10, 71, bits, layer MSB), `pxe.proxy.offer` (yiaddr 0, class `PXEClient`, ports 67 / 4011), `pxe.proxy.port4011` (ports confirmed), `pxe.opt60` (string form and widths), `pxe.opt94`, `pxe.opt97` length and type (UUID byte order still not read), `pxe.opt128-135` (client requests 128 to 135; no meaning given). `pxe.opt93` architecture list and names still need the IANA registry (`src.iana`, not done here); `pxe.classify` and `pxe.arch-table` do not depend on this document beyond the 0 to 5 values. Boot-server exchange rows and anything on MTFTP packet flow (`2.4.10`) remain leads for that part.
+
+## 10. Audit of `pxekit-dhcp` against this text (2026-12-05)
+
+Done by re-reading the raw mirror text (`pxespec-2.1.raw.txt`, Table 2-1 to 2-5, 2.2.1 to 2.2.3, 2.5) and UEFI 2.11 24.3.1,
+24.3.18 and 24.7.4.1. The values that were right: sub-option codes 1 to 12 and 71, discovery-control bits 0 to 3 (bit 0
+least significant), the 5/3/3 digit widths of option 60, option 94 (type 1, major, minor), option 97 (type 0 and 16
+octets), ports 67, 68 and 4011, `PXEClient` and `HTTPClient` as bare reply strings. What differed, and is now fixed with
+a test each (crate README, "Unverified" list, and `crates/pxekit-dhcp/tests/v4_flows.rs`, `src/pxe.rs`):
+
+- UNDI major and minor are each 0 to 255 (Table 2-1), not 0 to 999.
+- UEFI prints the HTTP class identifier with four architecture placeholders; the parser takes four or five digits for
+  `HTTPClient` and five for `PXEClient`.
+- "desclen cannot be 0" in the boot menu (Table 2-1); fixed lengths of sub-options 1 to 5 and 11; bits 4 to 7 of
+  discovery control must be 0.
+- The boot-server ACK (Table 2-5): `ciaddr` always 0.0.0.0, option 43 with `PXE_BOOT_ITEM` (type and layer) and
+  `PXE_END`, "97 & 61", the ACK to INFORM on 4011 goes to the client's source port, and a boot item the server does not
+  have (any layer other than 0, which includes every credentials request) gets no answer (Note #6, 2.5.3).
+- Menu type 0 means "local boot" and 9 to 32767 are reserved (Table 2-1), so the proxy menu refuses them.
+- The menu offer now sets discovery control bits 0, 1 and 2, so the client unicasts to the listed server on 4011
+  instead of first broadcasting a REQUEST to 67, which a proxy does not answer (Note #3).
+
+Not changed, and why: Table 2-5 shows a `siaddr` value while the text under it says it should be null (section 8
+above); the server still sets it to the next server. RFC 2132 section 8.4 paragraph 3 lets option 43 end without an END
+octet, so a missing PXE_END on decode is accepted (the roadmap row had said "error"); encode always adds it. The client
+side numbers of the specification (option 55 minimum list, DISCOVER retries 4, 8, 16 and 32 seconds, boot-server request
+retries 1, 2, 3 and 4 seconds) have no code in this server crate.

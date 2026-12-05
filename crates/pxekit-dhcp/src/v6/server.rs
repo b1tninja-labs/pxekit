@@ -15,7 +15,10 @@ use crate::pxe::{Arch, encode_arch_list};
 const CLIENT_PORT: u16 = 546;
 /// `IA_PD` option code (RFC 9915 section 21.21), an IA option for validation.
 const OPT_IA_PD: u16 = 25;
-/// `IA_TA` option code from RFC 3315 / RFC 8415; not found in RFC 9915 text.
+/// `IA_TA` option code 4: RFC 9915 section 24 says the "Option Codes" registry
+/// marks "`IA_TA` (option code 4)" obsolete, and section 21.5 obsoletes the
+/// option. The server still discards an Information-request that carries it,
+/// the conservative reading of section 16.12 ("includes an IA option").
 const OPT_IA_TA: u16 = 4;
 
 /// Boot URL selection by client architecture.

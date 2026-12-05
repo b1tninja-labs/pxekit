@@ -17,7 +17,8 @@ architecture value or section number from memory.
 - `D:\reference\uefi\pages\uefi-2.11` holds UEFI 2.11 as HTML, with chapters on PXE Base Code and HTTP Boot. It is not
   served by an MCP tool in this session (the `bootkit` sources file records the same). It was read here with a script
   that lists headings and extracts the passages the rows cite.
-- The Intel PXE Specification is in no corpus. A web search found copies; the one fetched could not be read as text.
+- The Intel PXE Specification is in no primarysource corpus. A third-party mirror copy was text-extracted on 2026-12-05 and is
+  kept in `D:\reference\pxe\` (see the Intel row below); Intel's own copy was not reachable.
 
 ## RFCs
 
@@ -49,15 +50,17 @@ what a reader of the brief would assume:
 |---|---|---|---|
 | Intel Preboot Execution Environment (PXE) Specification, Version 2.1, 20 September 1999 | `https://wiki.cs.umbc.edu/images/3/3d/Pxespec.pdf` (third-party mirror); RFC 4578 cites `http://www.pix.net/software/pxeboot/archive/pxespec.pdf`; accessed 2026-12-05 | `pxe.opt43.*`, `pxe.proxy.*`, boot-server exchange, DHCP packet layout for PXE, port 4011 for IPv4 | **Read raw (text-read) 2026-12-05, from the mirror only.** PDF 1.2, 502352 bytes, sha256 `7e3e3103b18904d013b579ed53e42ebee1c7d6d06edc31af45f7e383f0ead41a` (identical to the hash the planning pass recorded), saved outside every repository; `pdftotext -layout` and `-raw` both extract it (the earlier "compressed, cannot extract" note was a tool limit, not a property of the file). Text kept in `D:\reference\pxe\` (README there holds the provenance). Notes with section and printed-page numbers: `docs/research/intel-pxe-spec-notes.md`. Still **unverified against Intel's own copy**: `download.intel.com/design/archives/wfm/downloads/pxespec.pdf` returns 403, the RFC 4578 URL at pix.net fails the TLS handshake and its http form returns an empty reply, and archive.org answered 429 for every snapshot. The option 60 string form, sub-option codes 6 to 10 and 71, the discovery-control bits, the menu-prompt timeout rules and the multicast, broadcast, unicast order were cross-checked against the Intel Internet-Draft (row below, now opened and saved); the boot-server type table, bits 3 and the credentials sub-options are in the mirror only. Row `src.intel-pxe` |
 | Intel draft-henry-remote-boot-protocol (datatracker) | `https://datatracker.ietf.org/doc/html/draft-henry-remote-boot-protocol-00` | context | **Text-read 2026-12-05** from `https://www.ietf.org/archive/id/draft-henry-remote-boot-protocol-00.txt` (36190 bytes, sha256 `799c1e46cd67506e02bbe37fd6ad32a5726fa7fb28bcdd50e97288888527dfe7`, saved in `D:\reference\pxe\`). A 24 June 1999 expired Internet-Draft by Intel authors; used only as an independent cross-check of `src.intel-pxe` (it differs from the specification in places, see the notes file); not a source for any row by itself |
-| IANA DHCP parameters, BOOTP parameters, DHCPv6 parameters | `https://www.iana.org/assignments/dhcpv6-parameters/dhcpv6-parameters.xhtml` (anchor `#processor-architecture`) | `pxe.opt93`, `httpboot.arch`, `dhcp6.client-arch` | **Web-read** through a summarising fetch tool on 2026-12-05: a registry "Processor Architecture Types" that, as summarised, lists x86 BIOS at 0, x86 UEFI at 6, x64 UEFI at 7, EBC at 9, ARM UEFI at 10 and 11 and HTTP-boot variants at 15 to 20 (0x0F to 0x14), and option names for 59 to 62 that agree with RFC 5970. The DHCPv4 option registry was **not** fetched. Re-read raw (`src.iana`) |
+| IANA DHCP parameters, BOOTP parameters, DHCPv6 parameters | `https://www.iana.org/assignments/dhcpv6-parameters/dhcpv6-parameters.xhtml` (anchor `#processor-architecture`) | `pxe.opt93`, `httpboot.arch`, `dhcp6.client-arch` | **Read raw 2026-12-05** (csv and both pages fetched and parsed; hashes, the full architecture table and the option numbers checked are in `docs/research/iana-registries-notes.md`). x86 BIOS 0, x86 UEFI 6, x64 UEFI 7, EBC 9, ARM UEFI 10 and 11, x86 and x64 UEFI HTTP boot 0x0F and 0x10, entries to 0x29; DHCPv6 options 16, 59 to 62 agree with RFC 5970, and IA_TA (code 4) is marked Obsolete. DHCPv4 options 43, 55, 60, 61, 93, 94, 97 and 128 to 135 ("PXE - undefined (vendor specific)") confirmed. Row `src.iana` |
 | Hyper-V, Msvm WMI classes (`Msvm_VirtualSystemSettingData` BootSourceOrder, `Msvm_BootSourceSettingData`, `Msvm_BootSourceComponent`, `AddBootSourceSettings`, the emulated and synthetic Ethernet port setting data) | `https://learn.microsoft.com/windows/win32/hyperv_v2/msvm-virtualsystemsettingdata`, `.../msvm-bootsourcesettingdata`, `.../msvm-bootsourcecomponent` | `hv.bootorder`, `hv.gen1.legacy` | **Web-read through search snippets only; no page opened.** The snippets say BootSourceOrder is a string array on the virtual system setting data, that an older reference also lists a `BootOrder` array, and that the three classes link boot sources to the settings. The class that holds a Generation 1 legacy adapter (emulated Ethernet port) was **not confirmed**. The Hyper-V research agent owns this (`docs/hyperv.md`); take its findings, not these |
 | Hyper-V Generation 1 versus Generation 2 virtual machine documentation (Learn) | not fetched | `hv.gen1.legacy`, `hv.gen2.*` | **Not read.** Left to the Hyper-V research document |
 
 ## Not found
 
-- A plain-text copy of the Intel PXE Specification 2.1 on disk or through a tool that could read it.
+- (Resolved 2026-12-05) A plain-text copy of the Intel PXE Specification 2.1: extracted from the third-party mirror PDF into
+  `D:\reference\pxe\`. Still not found: Intel's own copy, and any copy that is not that mirror.
 - A specification of ProxyDHCP outside the Intel document: no RFC defines it, and UEFI 2.11 describes only the client side.
-- The DHCPv4 vendor encapsulation sub-option codes for PXE (all from the Intel document; none recorded here).
+- (Resolved 2026-12-05) The DHCPv4 vendor encapsulation sub-option codes for PXE: now read from the Intel text mirror and recorded in
+  `docs/research/intel-pxe-spec-notes.md` section 4; audited against `pxekit-dhcp` in section 10 there.
 - A Microsoft document on what a Hyper-V guest firmware sends in options 60, 93, 94 and 97: only packet captures answer
   it (`hv.fixtures`, owner decision D7).
 - Real Hyper-V captures: none exist. `fixtures/synthetic/` is built from the encoders and the RFCs and is evidence of nothing
@@ -68,7 +71,7 @@ what a reader of the brief would assume:
 
 - pktmon flag spellings used by `scripts/capture-hyperv.ps1` were read on Microsoft Learn on 2026-12-05 (`pktmon start`, `pktmon filter add`, `pktmon etl2pcap`, the pktmon overview); the elevation requirement, MAC filter spelling and etl2pcap timestamp fidelity were not stated there. Never run on a host.
 
-- Every web-read name above came through a summarising fetch tool or a search snippet. `src.recheck` re-fetches raw text,
+- Every remaining web-read name above (the Hyper-V Learn classes; the IANA and Intel rows are no longer web-read) came through a summarising fetch tool or a search snippet. `src.recheck` re-fetches raw text,
   records sha256 and date, and confirms each key name before a row is built.
 - Name: `pxekit` was not checked for crates.io, PyPI or trademarks (the scaffold's README says the name is not reserved).
 

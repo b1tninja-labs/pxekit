@@ -46,33 +46,46 @@ RFC 8415 is obsolete; RFC 9915 is the current DHCPv6 specification and is the on
 
 These could not be checked against a primary source available to the tools. Treat as open items.
 
-1. **PXE option 43 sub-option numbers and layouts** (6 discovery control, 7 multicast address, 8 boot
-   servers, 9 boot menu, 10 menu prompt, 11 multicast allocation, 12 credential types, 71 boot item) and the
-   PXE_DISCOVERY_CONTROL bit meanings come from the Intel PXE 2.1 specification as remembered. That
-   document is not an RFC and is not in the corpus. RFC 4578 only says options 128-135 are requested.
-2. **`PXEClient:Arch:xxxxx:UNDI:yyyzzz` grammar** (five digit decimal arch, UNDI as three digit major and
-   three digit minor) is from the PXE specification, not an RFC. Parsing is tolerant.
-3. **`HTTPClient:Arch:...` and the UEFI HTTP Boot behaviour** (URL in option 67, `HTTPClient` echoed in
-   option 60) come from the UEFI specification, which is not in the corpus. A search for "HTTPClient" in
-   the RFC library found nothing relevant.
-4. **Architecture numbers above 9** (ARM, HTTP boot variants and so on) are in the IANA registry, which the
-   tools could not reach. `Arch` is a plain `u16` and the table takes raw numbers; only 0-9 have names.
-   Tests use 16 as an arbitrary number for the HTTP-only table row, not as a claim about the registry.
-5. Arch 9: RFC 4578 text calls it EFI x86-64, errata 4624 calls it EFI BC. Default tables in tests map both
-   7 and 9 to the x86-64 file because firmware in the field has used both; confirm against the registry.
-6. A client with no architecture information is treated as architecture 0. This is assumed from PXE 2.0
+1. **PXE option 43 sub-options and discovery-control bits** (codes 1 to 12 and 71; bits 0 to 3; boot server
+   types; boot menu, menu prompt and boot item layouts) were checked on 2026-12-05 against the raw text of
+   Intel PXE 2.1 (Table 2-1, p.19-22; `D:\reference\pxe\pxespec-2.1.raw.txt`, a third-party mirror, not
+   Intel's own copy). Not settled by that text: the byte order of the multi-byte sub-options ("Intel
+   order" is undefined there), so the codec writes them in network order; the `PXE_BOOT_ITEM` and
+   `PXE_BOOT_SERVERS` layouts are as the table prints them. A captured packet is still needed.
+2. **`PXEClient:Arch:xxxxx:UNDI:yyyzzz`**: five digit architecture, three digit UNDI major and minor, each
+   0 to 255, option length 32, no NUL (Intel Table 2-1; UEFI 24.3.1 agrees). UEFI 24.7.4.1.1 prints the
+   HTTP form as `HTTPClient:Arch:XXXX:UNDI:YYYZZZ` with four placeholders, so the parser takes four or five
+   digits for `HTTPClient` and exactly five for `PXEClient`. UEFI's own PXE example `UNDI:00300` has five
+   digits, which is a typo in that text and is not accepted.
+3. **UEFI HTTP Boot** (URL in option 67, bare `HTTPClient` in the reply's option 60, architectures 0x0F
+   and 0x10) is read from UEFI 2.11 24.7.4.1; offer ranking (24.7.5 to 24.7.8) is client behaviour and is
+   not implemented by this server.
+4. **Architecture numbers** 0 to 0x29 come from the IANA "Processor Architecture Types" registry
+   (`https://www.iana.org/assignments/dhcpv6-parameters/processor-architecture.csv`, read 2026-12-05,
+   page "Last Updated 2026-09-01"; sha256 of the csv `da68198e6546cf40121975837e212b10543b200f6d896c7811d747daf54ba615`).
+   7 is x64 UEFI and 9 is EBC (errata 4624 was right), 16 (0x10) is x64 UEFI boot from HTTP. `Arch` still
+   takes any `u16`; only 0 to 11 and 0x0F to 0x14 have constants.
+5. A client with no architecture information is treated as architecture 0. This is assumed from PXE 2.0
    behaviour, not found in the RFCs.
-7. Whether a ProxyDHCP offer carrying the boot file plus discovery-control "use boot file" is accepted by
+6. Whether a ProxyDHCP offer carrying the boot file plus discovery-control "use boot file" is accepted by
    every firmware (including Hyper-V generation 1 and 2) is untested. The two-step menu mode exists as the
    alternative. Neither has been run against a real client.
-8. `IA_TA` (code 4) is rejected in INFORMATION-REQUEST as an IA option from memory of RFC 3315/8415; RFC 9915
-   text did not show it. IA_NA (3) and IA_PD (25) were verified in RFC 9915.
-9. DHCPv6 rapid commit, reconfigure, relay messages (types 12/13), authentication, DUID parsing and
+7. `IA_TA` is option code 4 (RFC 9915 section 24 "IA_TA (option code 4)", IANA registry agrees) and is
+   obsolete (section 21.5: SHOULD be ignored). The server still discards an INFORMATION-REQUEST that
+   carries it, as section 16.12 says for "an IA option"; ignoring it would also be defensible.
+8. DHCPv6 rapid commit, reconfigure, relay messages (types 12/13), authentication, DUID parsing and
    address assignment are not implemented. The DHCPv6 server never assigns addresses and answers an IA_NA
    with `NoAddrsAvail` (status 2).
-10. DHCPv4: no option 82 relay agent information, no BOOTP (cookie-less) replies, no ICMP/ARP probing before
+9. DHCPv4: no option 82 relay agent information, no BOOTP (cookie-less) replies, no ICMP/ARP probing before
     offering (RFC 2131 section 2.2 says SHOULD), no persistence of leases, lease table is in memory.
-11. Replies are zero padded to 300 octets (BOOTP minimum) without citing a section.
+10. Replies are zero padded to 300 octets (BOOTP minimum) without citing a section.
+11. Client-side numbers in the Intel text have no code here, since this crate is a server: the option 55
+    minimum list (1, 3, 43, 60 and 128 to 135, Table 2-1), DISCOVER retries at 4, 8, 16 and 32 seconds and
+    boot-server request retries at 1, 2, 3 and 4 seconds (Figure 2-2). A simulated client will need them.
+12. Boot-server ACK `siaddr`: Intel Table 2-5 prints an address but the text under it says it should be
+    null; this server sets it to the next server for `PXEClient`. `ciaddr` is always 0 in ACKs (Table 2-5).
+13. The IPv6 proxy placement (4011 on the DHCPv6 host, 547 on a separate host; UEFI 24.3.18.3) and the
+    option 16 vendor class reply (`PXEClient`, `HTTPClient`) are not implemented in `v6`.
 
 ## Tests
 
