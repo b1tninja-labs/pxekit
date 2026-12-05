@@ -72,13 +72,7 @@ impl<P: FileProvider> Session<P> {
     /// Whether response bytes are waiting for [`Session::poll_transmit`].
     #[must_use]
     pub fn has_output(&self) -> bool {
-        !self.closed && (self.sending() || self.has_ready_request())
-    }
-
-    fn has_ready_request(&self) -> bool {
-        !self.close_after
-            && !self.inbuf.is_empty()
-            && self.inbuf.windows(4).any(|w| w == b"\r\n\r\n")
+        !self.closed && self.sending()
     }
 
     /// Whether the connection must be closed once the pending output is written (or now, if none).

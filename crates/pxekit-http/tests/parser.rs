@@ -84,6 +84,8 @@ fn invalid_heads() {
         ("GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n", BadHost, 400),
         ("GET / HTTP/1.1\r\nHost: \r\n\r\n", BadHost, 400),
         ("GET / HTTP/1.1\r\nHost: a b\r\n\r\n", BadHost, 400),
+        ("GET / HTTP/1.1 x\r\nHost: h\r\n\r\n", BadRequestLine, 400),
+        ("GET /a b HTTP/1.1\r\nHost: h\r\n\r\n", BadRequestLine, 400),
         ("GET / HTTP/1.1\r\nHost: a:99999\r\n\r\n", BadHost, 400),
         ("GET / HTTP/1.1\r\nHost: a:\r\n\r\n", BadHost, 400),
         ("GET / HTTP/1.1\r\nHost: a@b\r\n\r\n", BadHost, 400),

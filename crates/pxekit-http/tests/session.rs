@@ -256,15 +256,14 @@ fn provider_faults() {
     for mode in [1u8, 2] {
         let mut s = Session::new(Failing { mode }, Config::default());
         s.feed(&get("/x"));
-        let mut got = 0;
-        let err = loop {
-            match s.poll_transmit(&mut buf) {
-                Ok(n) => got += n,
-                Err(e) => break e,
+        let mut failed = false;
+        for _ in 0..1000 {
+            if s.poll_transmit(&mut buf).is_err() {
+                failed = true;
+                break;
             }
-            assert!(got < 10_000);
-        };
-        let _ = err;
+        }
+        assert!(failed, "mode {mode}: the fault must surface as an error");
         assert!(s.should_close());
         assert!(!s.has_output());
         assert_eq!(s.poll_transmit(&mut buf).unwrap(), 0);
@@ -312,4 +311,35 @@ fn backpressure_feed_returns_partial_counts() {
     }
     assert!(partial_seen);
     assert_eq!(pos, input.len());
+}
+
+#[test]
+fn response_ending_exactly_at_buffer_end_still_starts_the_next_one() {
+    let mut input = Vec::new();
+    input.extend(get("/sp%20ace.efi"));
+    input.extend(get("/sp%20ace.efi"));
+    let (want, _) = drive_whole(&input);
+    let first = want.len() / 2;
+    // Output buffers sized so the first response ends exactly on a buffer boundary.
+    for outbuf in [first, first / 2, first / 3, 1] {
+        if outbuf == 0 || first % outbuf != 0 {
+            continue;
+        }
+        let (got, _) = drive(&input, &mut || usize::MAX / 2, outbuf, Config::default());
+        assert_eq!(got, want, "outbuf={outbuf}");
+    }
+}
+
+#[test]
+fn bare_lf_head_is_refused_without_waiting_for_a_terminator() {
+    // No CRLF CRLF ever arrives here, so only the early check can answer.
+    for bytes in [
+        &b"GET / HTTP/1.1\nHost: h\n\n"[..],
+        b"GET / HTTP/1.1\nHost: h\n",
+        b"\n",
+    ] {
+        let (out, closed) = drive_whole(bytes);
+        assert_eq!(parse_responses(&out, &[])[0].status, 400, "{bytes:?}");
+        assert!(closed);
+    }
 }
