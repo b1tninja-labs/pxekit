@@ -1,0 +1,12 @@
+[package]
+name = "pxekit-dhcp"
+description = "Sans-I/O DHCPv4/DHCPv6 codecs, PXE options and a boot-info server state machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
