@@ -10,7 +10,9 @@ pub mod error {
     //! Re-exported from `dhcpkit`.
     pub use dhcpkit::error::{ConfigError, DecodeError, EncodeError};
 }
+pub mod classify;
 pub mod pxe;
+pub mod uri;
 pub mod user_class;
 pub mod v4;
 pub mod v6;

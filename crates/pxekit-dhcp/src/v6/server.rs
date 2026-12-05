@@ -7,9 +7,11 @@
 
 use std::net::SocketAddrV6;
 
+use super::vendor_class::{OPTION_VENDOR_CLASS, boot_class, reply_item};
 use super::{IaNa, Message, MessageArchExt, MessageType, Opt, StatusCode, code};
 use crate::error::ConfigError;
 use crate::pxe::{Arch, encode_arch_list};
+use crate::uri::BootUri;
 
 /// UDP port clients listen on (RFC 9915 section 7.2).
 const CLIENT_PORT: u16 = 546;
@@ -90,6 +92,18 @@ impl Server {
     pub fn new(cfg: ServerConfig) -> Result<Self, ConfigError> {
         if cfg.server_duid.is_empty() {
             return Err(ConfigError("server DUID is empty"));
+        }
+        // RFC 5970 3.1: the boot file URL "MUST comply with STD 66" (RFC 3986). The lab server serves
+        // `tftp` and `http` only (ROADMAP `dhcp6.bootfile-url`).
+        let urls = cfg
+            .boot
+            .rules
+            .iter()
+            .map(|(_, u)| u.as_str())
+            .chain(cfg.boot.default_url.as_deref());
+        for u in urls {
+            BootUri::boot_file_url(u)
+                .map_err(|_| ConfigError("boot file URL is not a tftp or http URI per RFC 3986"))?;
         }
         Ok(Self { cfg })
     }
@@ -178,6 +192,12 @@ impl Server {
                 r.options
                     .push(Opt::new(code::IA_NA, reply_ia.encode().ok()?));
             }
+        }
+        // UEFI 2.11 24.7.9.1.2: a server that recognises the HTTP extensions "must respond with an
+        // Advertisement that has Option 16 ... set to HTTPClient"; 24.3.18.3 has the proxy answer
+        // `PXEClient` the same way. The reply uses the enterprise number the client used.
+        if let Some((enterprise, vc)) = boot_class(req) {
+            r.set(OPTION_VENDOR_CLASS, reply_item(enterprise, vc.kind).ok()?);
         }
         // RFC 5970 section 4: boot options go in answer to the ORO.
         let oro = req.oro().unwrap_or_default();
