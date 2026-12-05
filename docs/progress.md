@@ -3,6 +3,31 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-05: `ipxe77`, `v6iface` and `fsmove` merged; `fix3` truth pass
+
+Merged into `main` after `recon2`: `ipxe77` (iPXE user class option 77 decoder and `ipxe_script` selection), `v6iface`
+(IPv6 interface index; DHCPv6 joins `ff02::1:2`, link-local binds take it as scope id) and `fsmove` (`DirFiles` and
+`resolve_under` moved from `pxekit-tftp` to `pxeserve/src/files.rs`, with their disk tests). `cargo test` on `main` at
+`f913582`: 656 tests passing.
+
+- **Broken pointers.** A script outside the repository read every `[ok]` row of `ROADMAP.md`, extracted each
+  `crates/...rs::test` pointer and checked the file exists and holds `fn test`. Four pointers of `srv.sandbox` named
+  tests that `fsmove` moved: `sandbox_sweep.rs::{junction_escape_is_refused, dir_files_serves_inside_root_and_refuses_the_rest}`
+  now `crates/pxeserve/tests/sandbox_fs.rs`, and `hostile_sandbox.rs::{short_name_aliases_cannot_leave_the_root,
+  links_in_every_position_obey_the_policy}` now `crates/pxeserve/tests/hostile_sandbox.rs`. No test was lost, so no row
+  was demoted. The note on that row about the resolver and the allowlist breach was stale and was rewritten. A re-run of
+  the script reports no broken pointer.
+- **`boot.hostile.noio` flipped to `[ok]`.** `lint_allow.txt` holds only the `pcap2fixture` developer binary of
+  `pxekit-fixtures`. `lint.rs` scans every crate under `crates/` except `pxeserve`, so `pxekit-tftp/src` is scanned
+  with no entry. Broken once: `use std::fs;` as the first line of `crates/pxekit-http/src/lib.rs`, then of
+  `crates/pxekit-tftp/src/lib.rs`; `sans_io_crates_do_no_io` failed naming `std::fs (fs)` each time; both reverted. Its
+  `#[ignore]` stub in `roadmap_stubs.rs` became a comment.
+- **Counts.** 44 of 83 rows `[ok]`, 39 `[open]`, 39 stubs; M1 is 17 of 23.
+- **Stale text corrected.** In the recon2 entry below, the `boot.hostile.noio` row, D12, D14, D15 and the known-stale
+  note about `docs/running.md` no longer describe the tree; each is marked in place. The recon2 entry otherwise stays as
+  written.
+- Not verified: the iPXE chainload and the multicast join against real firmware or a Hyper-V switch.
+
 ## 2026-12-05: second reconciliation (`recon2`)
 
 ### What merged, and the test count after it
@@ -69,7 +94,7 @@ Left `[open]` although a crate exists, with the reason in the row after the word
 | `srv.limits` | No test makes the idle timeout or the total transfer time fire |
 | `srv.shutdown` | Stop request and stop file, no operating-system signal handler (no `unsafe`, no dependency) |
 | `srv.transport`, `srv.simclient` | The real transport only; the simulated clients are built from the specifications, not from captured fixtures |
-| `boot.hostile.noio` | The lint passes only through two allowlist entries: tftp file code lives in a sans-I/O crate (`crates/pxekit/tests/lint_allow.txt`) |
+| `boot.hostile.noio` | (as of recon2) The lint passed only through two allowlist entries: tftp file code lived in a sans-I/O crate. Both moved in `fsmove` and the row is `[ok]`, see the 2026-12-05 entry above |
 | `boot.hostile.fuzz` | The `cargo fuzz` targets are type-checked and have never run |
 
 Not started, no code: `src.recheck`, `src.intel-pxe` (the text exists from a mirror; Intel's own copy was unreachable),
@@ -158,15 +183,15 @@ unless `Set-VMFirmware` says otherwise (`docs/sources.md`, "Sources added after 
 | D9 | Create a GitHub repository for pxekit | Not created; there is no remote, so no `projecthub sync` and no issue per row |
 | D10 | Register pxekit in `PORTFOLIO.md` | Not registered: the file has no entry for it |
 | D11 | Extract `dhcpkit`, `tftpkit` and `httpkit` siblings | `docs/research/standards-and-corpus-gaps.md` already names `dhcpkit` and `httpkit` as users of the sources; no extraction was started |
-| D12 | Move the tftp file code (`DirFiles`, `resolve_under`) out of the sans-I/O crate into `pxeserve` | Both are allowlisted in `lint_allow.txt` and `boot.hostile.noio` stays `[open]` until they move. The two servers use them through `DirFiles` |
+| D12 | Move the tftp file code (`DirFiles`, `resolve_under`) out of the sans-I/O crate into `pxeserve` | Done by `fsmove`: both live in `pxeserve/src/files.rs`, the allowlist entries are gone and `boot.hostile.noio` is `[ok]` |
 | D13 | The 4011 and ARP broadcast question | `std` cannot install an ARP entry, so an OFFER or ACK for a client with `ciaddr` 0 is sent to 255.255.255.255 on the client port instead of unicast to `yiaddr`; whether real firmware accepts that when it did not set the broadcast flag is unverified (`docs/sweeps/full-dhcp.md`) |
-| D14 | The DHCPv6 multicast interface setting | No group is joined: the configuration names addresses, and `join_multicast_v6` needs an interface index, so real clients that send to `ff02::1:2` are not heard (`docs/dhcp6-wire.md`) |
-| D15 | Option 77 (iPXE user class) logic | `pxeserve` has none: an unmodified iPXE would be offered the same file again and loop. The runbook and the hyperward contract say to serve a non-chaining loader until it exists |
+| D14 | The DHCPv6 multicast interface setting | Done by `v6iface`: the configuration takes an interface index, DHCPv6 joins `ff02::1:2` and a link-local bind takes it as scope id. Not tried against a real client |
+| D15 | Option 77 (iPXE user class) logic | Done by `ipxe77`: a user class option 77 decoder, `ipxe_script` selection in the DHCPv4 core and the `pxeserve` configuration. Not tried against a real iPXE; the runbook and the hyperward contract may still carry the older advice to serve a non-chaining loader |
 
 ### Known stale text
 
-`docs/running.md` still says IPv6 bind addresses get no DHCPv6 responder; `dhcp6wire` merged first and added one
-(`docs/dhcp6-wire.md`). Not changed here.
+(as of recon2) `docs/running.md` said IPv6 bind addresses get no DHCPv6 responder. It no longer does: it describes the
+responder and the `interface` setting added by `v6iface`.
 
 ### Gates
 

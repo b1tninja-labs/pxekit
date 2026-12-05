@@ -181,9 +181,7 @@ fn tftp_firmware_quirks() {}
 
 // boot.hostile.alloc: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "boot.hostile.noio: not built; see ROADMAP.md"]
-fn boot_hostile_noio() {}
+// boot.hostile.noio: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "boot.hostile.fuzz: not built; see ROADMAP.md"]
