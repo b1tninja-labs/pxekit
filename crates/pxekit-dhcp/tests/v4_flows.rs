@@ -939,3 +939,49 @@ fn options_128_to_135_requested_by_pxe_roms_are_not_answered() {
         }
     }
 }
+
+#[test]
+fn proxy_ports_and_header_fields_follow_the_intel_tables() {
+    // Intel PXE 2.1 2.2.3 (p.17-18): the proxy listens on 4011; offers go to
+    // client port 68 from 67. Tables 2-3 and 2-5: ciaddr is 0.0.0.0 and the
+    // proxy leaves yiaddr null (2.5.1.1, p.35).
+    assert_eq!(PROXY_PORT, 4011);
+    let mut s = proxy();
+    let mut d = pxe_client(MessageType::Discover, 1, 7);
+    d.ciaddr = Ipv4Addr::new(1, 2, 3, 4);
+    let (dg, o) = only(send(&mut s, &d));
+    assert_eq!((dg.dst.port(), dg.src_port), (68, 67));
+    assert_eq!(o.ciaddr, Ipv4Addr::UNSPECIFIED);
+    assert_eq!(o.yiaddr, Ipv4Addr::UNSPECIFIED);
+}
+
+#[test]
+fn over_long_boot_file_name_goes_to_option_67_and_is_not_truncated() {
+    // RFC 2131 section 2: `file` holds 127 octets plus NUL; RFC 2132 section
+    // 9.5 option 67 carries the name when it does not fit (and always).
+    let long = "d/".repeat(100) + "boot.efi";
+    let mut cfg = ServerConfig {
+        server_ip: SERVER_IP,
+        next_server: SERVER_IP,
+        mode: Mode::Full(pool(100, 110)),
+        boot: boot_table(),
+        max_reply_len: 1472,
+    };
+    cfg.boot.rules[0].tftp_file = Some(long.clone());
+    let mut s = Server::new(cfg).unwrap();
+    let (_, o) = only(send(&mut s, &pxe_client(MessageType::Discover, 1, 0)));
+    assert!(o.file.is_empty());
+    assert_eq!(
+        text(&o, code::BOOTFILE_NAME).as_deref(),
+        Some(long.as_str())
+    );
+    assert_eq!(o.siaddr, SERVER_IP);
+    assert_eq!(
+        text(&o, code::TFTP_SERVER_NAME).as_deref(),
+        Some("192.168.1.1")
+    );
+    // A short name is in both places, from the same value.
+    let (_, o) = only(send(&mut s, &pxe_client(MessageType::Discover, 2, 7)));
+    assert_eq!(o.file, b"snp.efi");
+    assert_eq!(text(&o, code::BOOTFILE_NAME).as_deref(), Some("snp.efi"));
+}

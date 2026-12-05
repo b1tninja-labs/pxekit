@@ -495,4 +495,70 @@ mod tests {
         m.options.set(code::CLIENT_ID, [1, 9, 9]);
         assert_ne!(m.client_key(), by_mac);
     }
+
+    #[test]
+    fn encode_places_every_header_field_at_its_rfc2131_offset() {
+        // RFC 2131 section 2, figure 1: op htype hlen hops | xid | secs flags
+        // | ciaddr | yiaddr | siaddr | giaddr | chaddr(16) | sname(64) |
+        // file(128) | cookie.
+        let mut m = Message::new(Op::Reply);
+        m.htype = 1;
+        m.hlen = 6;
+        m.hops = 3;
+        m.xid = 0x0102_0304;
+        m.secs = 0x0506;
+        m.flags = 0x8000;
+        m.ciaddr = Ipv4Addr::new(10, 0, 0, 1);
+        m.yiaddr = Ipv4Addr::new(10, 0, 0, 2);
+        m.siaddr = Ipv4Addr::new(10, 0, 0, 3);
+        m.giaddr = Ipv4Addr::new(10, 0, 0, 4);
+        m.chaddr[..6].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        m.sname = b"srv".to_vec();
+        m.file = b"boot".to_vec();
+        m.options.set(code::MESSAGE_TYPE, [2]);
+        let b = m.encode(576).unwrap();
+        assert_eq!(&b[..4], &[2, 1, 6, 3]);
+        assert_eq!(&b[4..8], &[1, 2, 3, 4]);
+        assert_eq!(&b[8..12], &[5, 6, 0x80, 0]);
+        assert_eq!(&b[12..16], &[10, 0, 0, 1]);
+        assert_eq!(&b[16..20], &[10, 0, 0, 2]);
+        assert_eq!(&b[20..24], &[10, 0, 0, 3]);
+        assert_eq!(&b[24..28], &[10, 0, 0, 4]);
+        assert_eq!(&b[28..34], &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(&b[44..48], b"srv\0");
+        assert_eq!(&b[108..113], b"boot\0");
+        assert_eq!(&b[236..240], &MAGIC_COOKIE);
+        assert_eq!(&b[240..244], &[53, 1, 2, 255]);
+    }
+
+    #[test]
+    fn overload_areas_are_one_aggregate_without_recursion() {
+        // RFC 3396 section 5: options, then file, then sname are one buffer, so
+        // option 12 split over the three areas is concatenated in that order.
+        // An option 52 inside an overloaded area is not followed again.
+        let mut b = discover_bytes();
+        b.truncate(FIXED_LEN);
+        b.extend_from_slice(&[53, 1, 1, 52, 1, 3, 12, 2, b'a', b'b', 255]);
+        b[108..108 + 8].copy_from_slice(&[12, 2, b'c', b'd', 52, 1, 1, 255]);
+        b[44..44 + 4].copy_from_slice(&[12, 1, b'e', 255]);
+        let m = Message::decode(&b).unwrap();
+        assert_eq!(m.options.get(12), Some(&b"abcde"[..]));
+        assert!(!m.options.contains(code::OVERLOAD));
+    }
+
+    #[test]
+    fn message_type_is_a_closed_enum_and_the_raw_value_stays_readable() {
+        // RFC 2132 section 9.6 and erratum 486: the valid values are 1 to 8.
+        for v in 1u8..=8 {
+            assert_eq!(MessageType::from_u8(v).unwrap().to_u8(), v);
+        }
+        for v in [0u8, 9, 10, 255] {
+            assert_eq!(MessageType::from_u8(v), None, "{v}");
+            let mut b = discover_bytes();
+            b[HEADER_LEN + 4 + 2] = v; // the value octet of option 53
+            let m = Message::decode(&b).unwrap();
+            assert_eq!(m.message_type(), None);
+            assert_eq!(m.options.get_u8(code::MESSAGE_TYPE), Some(v));
+        }
+    }
 }

@@ -1012,4 +1012,28 @@ mod tests {
             assert_eq!(Arch(n).is_http_boot(), http.contains(&n), "{n:#x}");
         }
     }
+
+    #[test]
+    fn ndi_keeps_a_type_other_than_unditype_one() {
+        // Intel PXE 2.1 Table 2-1 (p.19): type 1 is UNDI; RFC 4578 section 2.2
+        // leaves other values to future use, so they are kept, not rejected.
+        let n = Ndi::parse(&[7, 9, 8]).unwrap();
+        assert_eq!((n.kind, n.major, n.minor), (7, 9, 8));
+        assert_eq!(n.to_bytes(), [7, 9, 8]);
+    }
+
+    #[test]
+    fn option43_without_end_is_accepted_and_always_encoded_with_end() {
+        // RFC 2132 section 8.4 paragraph 3: if no END is present, the end of
+        // the enclosing field ends the encapsulated options. Intel Table 2-1
+        // makes PXE_END required in what a server sends, so encode adds it.
+        let o = PxeVendorOptions::decode(&[6, 1, 8]).unwrap();
+        assert_eq!(o.discovery_control, Some(8));
+        assert_eq!(o.encode().unwrap(), [6, 1, 8, 255]);
+        // Pad (0) is skipped and bytes after END are ignored.
+        let o = PxeVendorOptions::decode(&[0, 0, 6, 1, 8, 255, 9, 9]).unwrap();
+        assert_eq!(o.discovery_control, Some(8));
+        // A sub-option running past the option is an error.
+        assert!(PxeVendorOptions::decode(&[6, 2, 8]).is_err());
+    }
 }
