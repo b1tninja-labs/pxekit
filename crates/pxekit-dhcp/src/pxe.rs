@@ -3,8 +3,9 @@
 //! Sourced from RFC 4578 (options 93, 94, 97) and RFC 2132 section 8.4
 //! (option 43 framing). The sub-option numbers inside option 43, and the
 //! `PXEClient:Arch:xxxxx:UNDI:yyyzzz` string grammar, come from the Intel PXE
-//! specification 2.1, which is not an RFC and could not be checked against a
-//! primary source here; see the crate README.
+//! specification 2.1 (Tables 2-1 to 2-5), checked against the raw text of a
+//! third-party mirror on 2026-12-05; the HTTP Boot class identifier comes from
+//! UEFI 2.11 24.7.4.1. See the crate README for what is still unverified.
 
 use std::fmt::Write;
 use std::net::Ipv4Addr;
@@ -15,10 +16,10 @@ use crate::v4::options::parse_area;
 
 /// A client system architecture type (RFC 4578 section 2.1).
 ///
-/// Only the values RFC 4578 lists (0 to 9) have names here. Verified against
-/// RFC 4578 errata 4624: UEFI firmware reports x86-64 as 7, and the RFC text's
-/// 7 ("EFI BC") and 9 ("EFI x86-64") are swapped. Values above 9 are in the
-/// IANA registry, which was not reachable; use [`Arch`] with a raw number.
+/// Values 0 to 9 are RFC 4578's; the IANA registry (read 2026-12-05) agrees
+/// with RFC 4578 errata 4624: 7 is x64 UEFI and 9 is EBC, the reverse of the
+/// RFC text. Constants exist for 10, 11 and the HTTP Boot values 0x0F to
+/// 0x14; any other number is a plain `Arch(n)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Arch(pub u16);
 
@@ -41,9 +42,35 @@ impl Arch {
     pub const EFI_X86_64: Self = Self(7);
     /// EFI Xscale, 8.
     pub const EFI_XSCALE: Self = Self(8);
-    /// 9: "EFI x86-64" in the RFC 4578 text, "EFI BC" per errata 4624. Some
-    /// firmware still sends it for x86-64, so default tables map it too.
+    /// 9: "EFI x86-64" in the RFC 4578 text, EBC (EFI byte code) per errata
+    /// 4624 and the IANA registry.
     pub const EFI_BC: Self = Self(9);
+    /// ARM 32-bit UEFI, 10 (IANA registry).
+    pub const ARM32_UEFI: Self = Self(0x0A);
+    /// ARM 64-bit UEFI, 11 (IANA registry).
+    pub const ARM64_UEFI: Self = Self(0x0B);
+    /// x86 UEFI boot from HTTP, 0x0F (IANA registry; UEFI 2.11 24.7.4.1.1).
+    pub const X86_UEFI_HTTP: Self = Self(0x0F);
+    /// x64 UEFI boot from HTTP, 0x10 (IANA registry; UEFI 2.11 24.7.4.1.1).
+    pub const X64_UEFI_HTTP: Self = Self(0x10);
+    /// EBC boot from HTTP, 0x11 (IANA registry).
+    pub const EBC_HTTP: Self = Self(0x11);
+    /// ARM 32-bit UEFI boot from HTTP, 0x12 (IANA registry).
+    pub const ARM32_UEFI_HTTP: Self = Self(0x12);
+    /// ARM 64-bit UEFI boot from HTTP, 0x13 (IANA registry).
+    pub const ARM64_UEFI_HTTP: Self = Self(0x13);
+    /// PC/AT BIOS boot from HTTP, 0x14 (IANA registry).
+    pub const BIOS_HTTP: Self = Self(0x14);
+
+    /// Whether the IANA "Processor Architecture Types" registry (read
+    /// 2026-12-05) names this value as a "boot from http" type.
+    #[must_use]
+    pub fn is_http_boot(self) -> bool {
+        matches!(
+            self.0,
+            0x0F..=0x14 | 0x17 | 0x18 | 0x1A | 0x1C | 0x1E | 0x26 | 0x28
+        )
+    }
 }
 
 /// Parse the value of option 93 (or `DHCPv6` option 61): a non-empty even
@@ -170,12 +197,12 @@ pub struct VendorClass {
     pub kind: ClientKind,
     /// Architecture from the `Arch` field (five decimal digits), if present.
     pub arch: Option<Arch>,
-    /// UNDI `(major, minor)` from `yyyzzz`, if present.
-    pub undi: Option<(u16, u16)>,
+    /// UNDI `(major, minor)` from `yyyzzz`, each 0 to 255, if present.
+    pub undi: Option<(u8, u8)>,
 }
 
-fn digits(b: &[u8], exactly: usize) -> Option<u32> {
-    if b.len() != exactly || !b.iter().all(u8::is_ascii_digit) {
+fn digits(b: &[u8], widths: std::ops::RangeInclusive<usize>) -> Option<u32> {
+    if !widths.contains(&b.len()) || !b.iter().all(u8::is_ascii_digit) {
         return None;
     }
     let mut n = 0u32;
@@ -206,11 +233,21 @@ impl VendorClass {
             let Some(val) = fields.next() else { break };
             match key {
                 b"Arch" => {
-                    out.arch = digits(val, 5).and_then(|n| u16::try_from(n).ok()).map(Arch);
+                    // Intel PXE 2.1 Table 2-1: five digits. UEFI 2.11 24.7.4.1.1
+                    // prints four placeholders for HTTPClient, so allow that too.
+                    let widths = match kind {
+                        ClientKind::Pxe => 5..=5,
+                        ClientKind::Http => 4..=5,
+                    };
+                    out.arch = digits(val, widths)
+                        .and_then(|n| u16::try_from(n).ok())
+                        .map(Arch);
                 }
                 b"UNDI" => {
-                    out.undi = digits(val, 6).and_then(|n| {
-                        Some((u16::try_from(n / 1000).ok()?, u16::try_from(n % 1000).ok()?))
+                    // yyy and zzz: major and minor, each 0 to 255 (Table 2-1).
+                    out.undi = digits(val, 6..=6).and_then(|n| {
+                        let (maj, min) = (n / 1000, n % 1000);
+                        Some((u8::try_from(maj).ok()?, u8::try_from(min).ok()?))
                     });
                 }
                 _ => {}
@@ -233,8 +270,19 @@ impl VendorClass {
     }
 }
 
-/// Sub-option codes inside option 43 (Intel PXE spec 2.1; unverified).
+/// Sub-option codes inside option 43 (Intel PXE spec 2.1 Table 2-1, p.19-22,
+/// checked against the raw text on 2026-12-05).
 pub mod sub {
+    /// `PXE_MTFTP_IP`: multicast address of the boot file, 4 octets.
+    pub const MTFTP_IP: u8 = 1;
+    /// `PXE_MTFTP_CPORT`: client MTFTP UDP port, 2 octets.
+    pub const MTFTP_CPORT: u8 = 2;
+    /// `PXE_MTFTP_SPORT`: server MTFTP UDP port, 2 octets.
+    pub const MTFTP_SPORT: u8 = 3;
+    /// `PXE_MTFTP_TMOUT`: open timeout in seconds, 1 octet.
+    pub const MTFTP_TMOUT: u8 = 4;
+    /// `PXE_MTFTP_DELAY`: reopen timeout in seconds, 1 octet.
+    pub const MTFTP_DELAY: u8 = 5;
     /// `PXE_DISCOVERY_CONTROL`.
     pub const DISCOVERY_CONTROL: u8 = 6;
     /// `PXE_DISCOVERY_MCAST_ADDR`.
@@ -253,8 +301,10 @@ pub mod sub {
     pub const BOOT_ITEM: u8 = 71;
 }
 
-/// Bits of `PXE_DISCOVERY_CONTROL` (Intel PXE spec 2.1; unverified).
+/// Bits of `PXE_DISCOVERY_CONTROL` (Intel PXE spec 2.1 Table 2-1, p.20).
 pub mod discovery {
+    /// Bits 4 to 7 "must be 0".
+    pub const RESERVED: u8 = 0xF0;
     /// Disable broadcast discovery.
     pub const NO_BROADCAST: u8 = 1;
     /// Disable multicast discovery.
@@ -286,10 +336,54 @@ pub struct MenuItem {
 /// `PXE_MENU_PROMPT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuPrompt {
-    /// Seconds before the default is taken; 255 waits forever.
+    /// Seconds before the first item is auto-selected; see
+    /// [`Self::SELECT_FIRST_NOW`] and [`Self::NEVER_AUTOSELECT`].
     pub timeout: u8,
     /// Prompt text.
     pub prompt: Vec<u8>,
+}
+
+impl MenuPrompt {
+    /// Timeout 0: the first menu item is selected at once (Intel PXE 2.1
+    /// Table 2-1, p.21).
+    pub const SELECT_FIRST_NOW: u8 = 0;
+    /// Timeout 255: menu and prompt are shown with no auto-selection.
+    pub const NEVER_AUTOSELECT: u8 = 255;
+}
+
+/// Boot server types for `PXE_BOOT_SERVERS`, `PXE_BOOT_MENU` and
+/// `PXE_BOOT_ITEM` (Intel PXE 2.1 Table 2-1, p.20).
+pub mod server_type {
+    /// PXE bootstrap server.
+    pub const PXE_BOOTSTRAP: u16 = 0;
+    /// Microsoft Windows NT boot server.
+    pub const WINDOWS_NT: u16 = 1;
+    /// Intel LCM boot server.
+    pub const INTEL_LCM: u16 = 2;
+    /// DOS/UNDI boot server.
+    pub const DOS_UNDI: u16 = 3;
+    /// NEC ESMPRO boot server.
+    pub const NEC_ESMPRO: u16 = 4;
+    /// IBM `WSoD` boot server.
+    pub const IBM_WSOD: u16 = 5;
+    /// IBM LCCM boot server.
+    pub const IBM_LCCM: u16 = 6;
+    /// CA Unicenter TNG boot server.
+    pub const CA_UNICENTER_TNG: u16 = 7;
+    /// HP `OpenView` boot server.
+    pub const HP_OPENVIEW: u16 = 8;
+    /// PXE API test server.
+    pub const API_TEST: u16 = 65535;
+    /// In `PXE_BOOT_MENU` only, type 0 means "local boot": the client removes
+    /// the base code and UNDI and boots locally instead of asking a server.
+    pub const MENU_LOCAL_BOOT: u16 = 0;
+
+    /// Types 9 through 32767 are reserved. (32768 through 65534 are for
+    /// vendor use.)
+    #[must_use]
+    pub fn is_reserved(t: u16) -> bool {
+        (9..=32767).contains(&t)
+    }
 }
 
 /// `PXE_BOOT_ITEM`: the selected boot server type and layer.
@@ -378,6 +472,10 @@ impl PxeVendorOptions {
                             .ok_or(DecodeError::Truncated("PXE_BOOT_MENU"))?;
                         let kind = u16::from_be_bytes([hdr[0], hdr[1]]);
                         let n = usize::from(hdr[2]);
+                        if n == 0 {
+                            // Table 2-1: "desclen cannot be 0".
+                            return Err(DecodeError::InvalidValue("PXE_BOOT_MENU description"));
+                        }
                         i += 3;
                         let desc = d
                             .get(i..i + n)
@@ -414,7 +512,19 @@ impl PxeVendorOptions {
                         layer: u16::from_be_bytes([l0, l1]),
                     });
                 }
-                other => o.other.push((other, d.to_vec())),
+                other => {
+                    let want = match other {
+                        sub::MTFTP_IP => Some(4),
+                        sub::MTFTP_CPORT | sub::MTFTP_SPORT => Some(2),
+                        sub::MTFTP_TMOUT | sub::MTFTP_DELAY => Some(1),
+                        sub::MCAST_ADDRS_ALLOC => Some(8),
+                        _ => None,
+                    };
+                    if want.is_some_and(|w| w != d.len()) {
+                        return Err(bad("PXE sub-option", d.len()));
+                    }
+                    o.other.push((other, d.to_vec()));
+                }
             }
         }
         Ok(o)
@@ -436,6 +546,11 @@ impl PxeVendorOptions {
             Ok(())
         };
         if let Some(b) = self.discovery_control {
+            if b & discovery::RESERVED != 0 {
+                return Err(EncodeError::ValueTooLong(
+                    "PXE_DISCOVERY_CONTROL reserved bits",
+                ));
+            }
             put(sub::DISCOVERY_CONTROL, &[b])?;
         }
         if let Some(a) = self.mcast_addr {
@@ -455,6 +570,9 @@ impl PxeVendorOptions {
         if !self.boot_menu.is_empty() {
             let mut d = Vec::new();
             for m in &self.boot_menu {
+                if m.desc.is_empty() {
+                    return Err(EncodeError::ValueTooLong("PXE_BOOT_MENU empty description"));
+                }
                 let n = u8::try_from(m.desc.len())
                     .map_err(|_| EncodeError::ValueTooLong("PXE_BOOT_MENU"))?;
                 d.extend_from_slice(&m.kind.to_be_bytes());
@@ -568,6 +686,15 @@ mod tests {
         assert!(VendorClass::parse(b"MSFT 5.0").is_none());
         assert!(VendorClass::parse(b"PXEClientX:Arch:00000").is_none());
         assert!(VendorClass::parse(b"pxeclient").is_none());
+        // PXEServer is the class for traffic between servers (Intel Table 2-1),
+        // never a client.
+        assert!(VendorClass::parse(b"PXEServer").is_none());
+        // A client string is 32 octets and carries no NUL (Table 2-1, p.19).
+        let full = VendorClass::parse(b"PXEClient:Arch:00007:UNDI:003016").unwrap();
+        let s = full.to_client_string();
+        assert_eq!(s.len(), 32);
+        assert!(!s.contains(' '));
+        assert_eq!(ClientKind::Pxe.class_str().len(), 9); // bare reply form
         // Malformed or overflowing fields become None rather than errors.
         let v = VendorClass::parse(b"PXEClient:Arch:99999:UNDI:00x016").unwrap();
         assert_eq!(v.arch, None); // 99999 > u16::MAX
@@ -626,7 +753,7 @@ mod tests {
                 },
                 MenuItem {
                     kind: 2,
-                    desc: vec![],
+                    desc: b"b".to_vec(),
                 },
             ],
             menu_prompt: Some(MenuPrompt {
@@ -635,7 +762,7 @@ mod tests {
             }),
             credential_types: vec![1, 0xDEAD_BEEF],
             boot_item: Some(BootItem { kind: 3, layer: 4 }),
-            other: vec![(11, vec![1, 2, 3])],
+            other: vec![(11, vec![1, 2, 3, 4, 0, 5, 0, 6])],
         };
         assert_eq!(PxeVendorOptions::decode(&o.encode().unwrap()).unwrap(), o);
     }
@@ -692,5 +819,197 @@ mod tests {
             ..Default::default()
         };
         assert!(o.encode().is_err());
+    }
+
+    #[test]
+    fn vendor_class_undi_fields_are_0_to_255() {
+        // Intel PXE 2.1 Table 2-1 (p.19-20): yyy is the UNDI major and zzz the
+        // UNDI minor version, each 0 to 255, so 256 and above is not a version.
+        let v = VendorClass::parse(b"PXEClient:Arch:00007:UNDI:255255").unwrap();
+        assert_eq!(v.undi, Some((255, 255)));
+        assert_eq!(
+            VendorClass::parse(b"PXEClient:Arch:00007:UNDI:256000")
+                .unwrap()
+                .undi,
+            None
+        );
+        assert_eq!(
+            VendorClass::parse(b"PXEClient:Arch:00007:UNDI:000256")
+                .unwrap()
+                .undi,
+            None
+        );
+        // Arch is 0 to 65535 in five digits (same table).
+        let v = VendorClass::parse(b"PXEClient:Arch:65535:UNDI:000000").unwrap();
+        assert_eq!(v.arch, Some(Arch(65535)));
+        assert_eq!(
+            VendorClass::parse(b"PXEClient:Arch:65536:UNDI:000000")
+                .unwrap()
+                .arch,
+            None
+        );
+    }
+
+    #[test]
+    fn vendor_class_http_arch_accepts_the_four_digit_form_uefi_prints() {
+        // UEFI 2.11 24.7.4.1.1 prints the HTTP Boot class identifier as
+        // HTTPClient:Arch:XXXX:UNDI:YYYZZZ (four placeholders, where the PXE
+        // form in 24.3.1 and Intel Table 2-1 has five). Accept both widths for
+        // HTTPClient; the PXE form stays at exactly five.
+        let h = VendorClass::parse(b"HTTPClient:Arch:0016:UNDI:003001").unwrap();
+        assert_eq!(h.arch, Some(Arch(16)));
+        let h = VendorClass::parse(b"HTTPClient:Arch:00016:UNDI:003001").unwrap();
+        assert_eq!(h.arch, Some(Arch(16)));
+        let p = VendorClass::parse(b"PXEClient:Arch:0007:UNDI:003001").unwrap();
+        assert_eq!(p.arch, None);
+    }
+
+    #[test]
+    fn boot_menu_description_cannot_be_empty() {
+        // Intel PXE 2.1 Table 2-1 (p.20, PXE_BOOT_MENU): "desclen cannot be 0".
+        assert!(PxeVendorOptions::decode(&[9, 3, 0, 1, 0, 255]).is_err());
+        let o = PxeVendorOptions {
+            boot_menu: vec![MenuItem {
+                kind: 1,
+                desc: vec![],
+            }],
+            ..Default::default()
+        };
+        assert!(o.encode().is_err());
+    }
+
+    #[test]
+    fn fixed_size_sub_options_are_checked() {
+        // Intel PXE 2.1 Table 2-1 length column: sub-options 1 (4), 2 (2),
+        // 3 (2), 4 (1), 5 (1) and 11 (8). Valid ones stay in `other`.
+        for (code, good) in [(1u8, 4usize), (2, 2), (3, 2), (4, 1), (5, 1), (11, 8)] {
+            let ok = [
+                &[code, u8::try_from(good).unwrap()][..],
+                &vec![7u8; good],
+                &[255],
+            ]
+            .concat();
+            let o = PxeVendorOptions::decode(&ok).unwrap();
+            assert_eq!(o.other, vec![(code, vec![7u8; good])], "code {code}");
+            for bad in [0, good + 1, good - 1] {
+                if bad == good {
+                    continue;
+                }
+                let b = [
+                    &[code, u8::try_from(bad).unwrap()][..],
+                    &vec![7u8; bad],
+                    &[255],
+                ]
+                .concat();
+                assert!(
+                    PxeVendorOptions::decode(&b).is_err(),
+                    "code {code} len {bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_control_reserved_bits_are_not_encoded() {
+        // Intel PXE 2.1 Table 2-1 (p.20, PXE_DISCOVERY_CONTROL): bits 4 to 7
+        // "must be 0".
+        for bits in [0x10u8, 0x80, 0xF0, 0x1F] {
+            let o = PxeVendorOptions {
+                discovery_control: Some(bits),
+                ..Default::default()
+            };
+            assert!(o.encode().is_err(), "{bits:#x}");
+        }
+        let o = PxeVendorOptions {
+            discovery_control: Some(0x0F),
+            ..Default::default()
+        };
+        assert!(o.encode().is_ok());
+    }
+
+    #[test]
+    fn option43_codes_and_discovery_bits_match_intel_table_2_1() {
+        // Intel PXE 2.1 Table 2-1 (p.19-22): sub-option numbers.
+        let codes = [
+            (sub::MTFTP_IP, 1u8),
+            (sub::MTFTP_CPORT, 2),
+            (sub::MTFTP_SPORT, 3),
+            (sub::MTFTP_TMOUT, 4),
+            (sub::MTFTP_DELAY, 5),
+            (sub::DISCOVERY_CONTROL, 6),
+            (sub::DISCOVERY_MCAST_ADDR, 7),
+            (sub::BOOT_SERVERS, 8),
+            (sub::BOOT_MENU, 9),
+            (sub::MENU_PROMPT, 10),
+            (sub::MCAST_ADDRS_ALLOC, 11),
+            (sub::CREDENTIAL_TYPES, 12),
+            (sub::BOOT_ITEM, 71),
+        ];
+        for (got, want) in codes {
+            assert_eq!(got, want);
+        }
+        // PXE_DISCOVERY_CONTROL bits 0 to 3, bit 0 least significant.
+        assert_eq!(discovery::NO_BROADCAST, 1 << 0);
+        assert_eq!(discovery::NO_MULTICAST, 1 << 1);
+        assert_eq!(discovery::ONLY_LISTED_SERVERS, 1 << 2);
+        assert_eq!(discovery::USE_BOOTFILE, 1 << 3);
+        assert_eq!(discovery::RESERVED, 0xF0);
+        // PXE_MENU_PROMPT: timeout 0 selects the first item at once, 255
+        // shows menu and prompt without auto-selecting (p.21).
+        assert_eq!(MenuPrompt::SELECT_FIRST_NOW, 0);
+        assert_eq!(MenuPrompt::NEVER_AUTOSELECT, 255);
+    }
+
+    #[test]
+    fn boot_server_types_match_intel_table_2_1() {
+        // Intel PXE 2.1 Table 2-1 (p.20, PXE_BOOT_SERVERS) and the menu note
+        // (type 0 is "local boot" in PXE_BOOT_MENU).
+        use server_type::*;
+        assert_eq!(
+            [
+                PXE_BOOTSTRAP,
+                WINDOWS_NT,
+                INTEL_LCM,
+                DOS_UNDI,
+                NEC_ESMPRO,
+                IBM_WSOD,
+                IBM_LCCM,
+                CA_UNICENTER_TNG,
+                HP_OPENVIEW
+            ],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(API_TEST, 65535);
+        assert_eq!(MENU_LOCAL_BOOT, 0);
+        for t in [9u16, 100, 32767] {
+            assert!(is_reserved(t), "{t}");
+        }
+        for t in [0u16, 8, 32768, 0x8001, 65534, 65535] {
+            assert!(!is_reserved(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn arch_numbers_above_nine_match_the_iana_registry() {
+        // IANA DHCPv6 "Processor Architecture Types", read 2026-12-05 from
+        // https://www.iana.org/assignments/dhcpv6-parameters/processor-architecture.csv
+        assert_eq!(Arch::EFI_IA32.0, 6); // x86 UEFI
+        assert_eq!(Arch::EFI_X86_64.0, 7); // x64 UEFI
+        assert_eq!(Arch::EFI_BC.0, 9); // EBC
+        assert_eq!(Arch::ARM32_UEFI.0, 0x0A);
+        assert_eq!(Arch::ARM64_UEFI.0, 0x0B);
+        assert_eq!(Arch::X86_UEFI_HTTP.0, 0x0F);
+        assert_eq!(Arch::X64_UEFI_HTTP.0, 0x10);
+        assert_eq!(Arch::EBC_HTTP.0, 0x11);
+        assert_eq!(Arch::ARM32_UEFI_HTTP.0, 0x12);
+        assert_eq!(Arch::ARM64_UEFI_HTTP.0, 0x13);
+        assert_eq!(Arch::BIOS_HTTP.0, 0x14);
+        // Every registry entry whose name says "boot from http".
+        let http = [
+            0x0Fu16, 0x10, 0x11, 0x12, 0x13, 0x14, 0x17, 0x18, 0x1A, 0x1C, 0x1E, 0x26, 0x28,
+        ];
+        for n in 0u16..0x30 {
+            assert_eq!(Arch(n).is_http_boot(), http.contains(&n), "{n:#x}");
+        }
     }
 }

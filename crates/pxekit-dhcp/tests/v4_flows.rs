@@ -10,7 +10,7 @@ mod common;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use common::*;
-use pxekit_dhcp::pxe::{BootItem, PxeVendorOptions, discovery};
+use pxekit_dhcp::pxe::{BootItem, PxeVendorOptions, discovery, server_type};
 use pxekit_dhcp::v4::{MIN_PACKET, MenuConfig};
 use pxekit_dhcp::v4::{MessageType, Mode, Op, PROXY_PORT, ProxyConfig, Server, ServerConfig, code};
 
@@ -646,7 +646,9 @@ fn proxy_acks_requests_on_port_4011() {
     assert_eq!(dg.src_port, PROXY_PORT);
     assert_eq!(a.message_type(), Some(MessageType::Ack));
     assert_eq!(a.yiaddr, Ipv4Addr::UNSPECIFIED);
-    assert_eq!(a.ciaddr, r.ciaddr);
+    // Intel PXE 2.1 Table 2-5 (p.28): the boot server "always sets" ciaddr to
+    // 0.0.0.0, whatever the client put in its request.
+    assert_eq!(a.ciaddr, Ipv4Addr::UNSPECIFIED);
     assert_eq!(a.siaddr, SERVER_IP);
     assert_eq!(a.file, b"snp.efi");
     assert_eq!(text(&a, code::VENDOR_CLASS).as_deref(), Some("PXEClient"));
@@ -696,7 +698,8 @@ fn two_step_proxy_offers_a_menu_then_acks_the_file() {
     assert!(o.file.is_empty());
     assert!(!o.options.contains(code::BOOTFILE_NAME));
     let v = PxeVendorOptions::decode(o.options.get(code::VENDOR_SPECIFIC).unwrap()).unwrap();
-    assert_eq!(v.discovery_control, None);
+    // Not the bit 3 shortcut: the menu flow wants the 4011 exchange.
+    assert_eq!(v.discovery_control.unwrap() & discovery::USE_BOOTFILE, 0);
     assert_eq!(v.boot_servers.len(), 1);
     assert_eq!(v.boot_servers[0].kind, 0x8001);
     assert_eq!(v.boot_servers[0].addrs, vec![SERVER_IP]);
@@ -741,4 +744,198 @@ fn proxy_state_is_independent_of_time_and_pool() {
     let a = only(send_at(&mut s, &d, from(0), 67, 0)).1;
     let b = only(send_at(&mut s, &d, from(0), 67, 1_000_000)).1;
     assert_eq!(a, b);
+}
+
+// ------------------------------------------- Intel PXE 2.1 boot-server ACK
+
+fn boot_request(layer: Option<u16>, n: u8) -> pxekit_dhcp::v4::Message {
+    let mut r = pxe_client(MessageType::Request, n, 7);
+    if let Some(layer) = layer {
+        let v = PxeVendorOptions {
+            boot_item: Some(BootItem { kind: 0, layer }),
+            ..Default::default()
+        };
+        r.options.set(code::VENDOR_SPECIFIC, v.encode().unwrap());
+    }
+    r
+}
+
+const CLIENT_4011: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 77), 4011);
+
+#[test]
+fn boot_server_ack_carries_boot_item_and_both_uuid_options() {
+    // Intel PXE 2.1 Table 2-5 and the text under it (p.28): the ACK must
+    // include 53, 54, "97 & 61", 60 "PXEClient" and option 43 holding
+    // PXE_BOOT_ITEM (71, type and layer) and PXE_END.
+    let mut s = proxy();
+    let (_, a) = only(send_at(
+        &mut s,
+        &boot_request(Some(0), 1),
+        CLIENT_4011,
+        PROXY_PORT,
+        0,
+    ));
+    let v = PxeVendorOptions::decode(a.options.get(code::VENDOR_SPECIFIC).unwrap()).unwrap();
+    assert_eq!(
+        v.boot_item,
+        Some(BootItem {
+            kind: server_type::PXE_BOOTSTRAP,
+            layer: 0
+        })
+    );
+    assert_eq!(
+        a.options.get(code::CLIENT_UUID),
+        a.options.get(code::CLIENT_ID)
+    );
+    assert!(a.options.contains(code::CLIENT_ID));
+    assert_eq!(a.options.get_ipv4(code::SERVER_ID), Some(SERVER_IP));
+    assert_eq!(text(&a, code::VENDOR_CLASS).as_deref(), Some("PXEClient"));
+    // "If this tag is missing, type 0 and layer 0 is assumed" (Table 2-1).
+    let (_, a) = only(send_at(
+        &mut s,
+        &boot_request(None, 1),
+        CLIENT_4011,
+        PROXY_PORT,
+        0,
+    ));
+    let v = PxeVendorOptions::decode(a.options.get(code::VENDOR_SPECIFIC).unwrap()).unwrap();
+    assert_eq!(v.boot_item, Some(BootItem { kind: 0, layer: 0 }));
+}
+
+#[test]
+fn boot_server_stays_silent_for_layers_and_credentials_it_does_not_have() {
+    // Intel PXE 2.1 Table 2-1 Note #6 (p.22): a boot server that cannot
+    // provide the requested boot item must not respond. The layer MSB marks a
+    // credentials request (2.5.3, p.36); this server has no credentials and
+    // only layer 0.
+    let mut s = proxy();
+    for layer in [1u16, 0x8000, 0x8001] {
+        let r = boot_request(Some(layer), 1);
+        assert!(
+            send_at(&mut s, &r, CLIENT_4011, PROXY_PORT, 0).is_empty(),
+            "layer {layer:#x}"
+        );
+    }
+    assert_eq!(
+        send_at(
+            &mut s,
+            &boot_request(Some(0), 1),
+            CLIENT_4011,
+            PROXY_PORT,
+            0
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn inform_on_4011_is_acked_to_the_client_source_port_from_4011() {
+    // Intel PXE 2.1 2.2.1 step 6 and 2.5 (p.14, p.35): the boot service
+    // answers DHCPREQUEST and DHCPINFORM alike, and the ACK goes back to the
+    // client's source port.
+    let mut s = proxy();
+    let mut i = pxe_client(MessageType::Inform, 1, 0);
+    i.ciaddr = *CLIENT_4011.ip();
+    let (dg, a) = only(send_at(&mut s, &i, CLIENT_4011, PROXY_PORT, 0));
+    assert_eq!(dg.dst, CLIENT_4011);
+    assert_eq!(dg.src_port, PROXY_PORT);
+    assert_eq!(a.ciaddr, Ipv4Addr::UNSPECIFIED);
+    assert_eq!(a.file, b"undionly.kpxe");
+}
+
+#[test]
+fn menu_offer_steers_the_client_to_unicast_discovery_of_the_listed_server() {
+    // Intel PXE 2.1 Table 2-1 Note #3 (p.22): without discovery-control bits
+    // the client also tries broadcast to port 67, where a proxy that does not
+    // answer REQUESTs gives it nothing. Disable broadcast and multicast and
+    // accept only the listed server so the client unicasts to 4011.
+    let mut s = menu_proxy();
+    let (_, o) = only(send(&mut s, &pxe_client(MessageType::Discover, 1, 7)));
+    let v = PxeVendorOptions::decode(o.options.get(code::VENDOR_SPECIFIC).unwrap()).unwrap();
+    assert_eq!(
+        v.discovery_control,
+        Some(discovery::NO_BROADCAST | discovery::NO_MULTICAST | discovery::ONLY_LISTED_SERVERS)
+    );
+}
+
+#[test]
+fn menu_server_type_must_be_usable_in_a_menu() {
+    // Intel PXE 2.1 Table 2-1 (p.20): in PXE_BOOT_MENU type 0 is "local boot",
+    // and types 9 to 32767 are reserved.
+    for kind in [0u16, 9, 100, 32767] {
+        let r = Server::new(ServerConfig {
+            server_ip: SERVER_IP,
+            next_server: SERVER_IP,
+            mode: Mode::Proxy(ProxyConfig {
+                answer_http: false,
+                menu: Some(MenuConfig {
+                    boot_server_type: kind,
+                    menu_text: "x".into(),
+                    prompt: "y".into(),
+                    timeout: 1,
+                }),
+            }),
+            boot: boot_table(),
+            max_reply_len: 1472,
+        });
+        assert!(r.is_err(), "type {kind}");
+    }
+    for kind in [1u16, 8, 32768, 0x8001, 65535] {
+        let r = Server::new(ServerConfig {
+            server_ip: SERVER_IP,
+            next_server: SERVER_IP,
+            mode: Mode::Proxy(ProxyConfig {
+                answer_http: false,
+                menu: Some(MenuConfig {
+                    boot_server_type: kind,
+                    menu_text: "x".into(),
+                    prompt: "y".into(),
+                    timeout: 1,
+                }),
+            }),
+            boot: boot_table(),
+            max_reply_len: 1472,
+        });
+        assert!(r.is_ok(), "type {kind}");
+    }
+}
+
+#[test]
+fn menu_text_cannot_be_empty() {
+    // Table 2-1: "desclen cannot be 0", so an empty menu text cannot be sent.
+    let r = Server::new(ServerConfig {
+        server_ip: SERVER_IP,
+        next_server: SERVER_IP,
+        mode: Mode::Proxy(ProxyConfig {
+            answer_http: false,
+            menu: Some(MenuConfig {
+                boot_server_type: 1,
+                menu_text: String::new(),
+                prompt: "y".into(),
+                timeout: 1,
+            }),
+        }),
+        boot: boot_table(),
+        max_reply_len: 1472,
+    });
+    assert!(r.is_err());
+}
+
+#[test]
+fn options_128_to_135_requested_by_pxe_roms_are_not_answered() {
+    // Intel PXE 2.1 Table 2-1 (p.19): a PXE ROM's parameter request list
+    // holds 1, 3, 43, 60 and vendor options 128 through 135, which the
+    // specification gives no meaning ("Vendor NBP specific"). A server with
+    // nothing to say about them must not invent content.
+    let want = [1u8, 3, 43, 60, 128, 129, 130, 131, 132, 133, 134, 135];
+    let mut servers = [full_server(10, 20), proxy()];
+    for s in &mut servers {
+        let mut d = pxe_client(MessageType::Discover, 1, 0);
+        d.options.set(code::PARAM_REQUEST_LIST, want);
+        let (_, o) = only(send(s, &d));
+        for c in 128u8..=135 {
+            assert!(!o.options.contains(c), "option {c}");
+        }
+    }
 }
