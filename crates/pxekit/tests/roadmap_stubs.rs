@@ -89,21 +89,13 @@ fn httpboot_uri() {}
 #[ignore = "httpboot.options: not built; see ROADMAP.md"]
 fn httpboot_options() {}
 
-#[test]
-#[ignore = "http.request-line: not built; see ROADMAP.md"]
-fn http_request_line() {}
+// http.request-line: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "http.fields: not built; see ROADMAP.md"]
-fn http_fields() {}
+// http.fields: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "http.get-head: not built; see ROADMAP.md"]
-fn http_get_head() {}
+// http.get-head: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "http.length: not built; see ROADMAP.md"]
-fn http_length() {}
+// http.length: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "http.range: not built; see ROADMAP.md"]
@@ -121,9 +113,7 @@ fn http_status() {}
 #[ignore = "http.target.map: not built; see ROADMAP.md"]
 fn http_target_map() {}
 
-#[test]
-#[ignore = "http.tls.refused: not built; see ROADMAP.md"]
-fn http_tls_refused() {}
+// http.tls.refused: built; the real tests are named in ROADMAP.md.
 
 // dhcp6.message: built; the real tests are named in ROADMAP.md.
 
@@ -187,13 +177,9 @@ fn tftp_rollover() {}
 #[ignore = "tftp.firmware-quirks: not built; see ROADMAP.md"]
 fn tftp_firmware_quirks() {}
 
-#[test]
-#[ignore = "boot.hostile.truncate: not built; see ROADMAP.md"]
-fn boot_hostile_truncate() {}
+// boot.hostile.truncate: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "boot.hostile.alloc: not built; see ROADMAP.md"]
-fn boot_hostile_alloc() {}
+// boot.hostile.alloc: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "boot.hostile.noio: not built; see ROADMAP.md"]
@@ -203,9 +189,7 @@ fn boot_hostile_noio() {}
 #[ignore = "boot.hostile.fuzz: not built; see ROADMAP.md"]
 fn boot_hostile_fuzz() {}
 
-#[test]
-#[ignore = "boot.hostile.amplify: not built; see ROADMAP.md"]
-fn boot_hostile_amplify() {}
+// boot.hostile.amplify: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "hv.fixtures: not built; see ROADMAP.md"]
@@ -235,29 +219,17 @@ fn hv_bootorder() {}
 #[ignore = "hv.nbp: not built; see ROADMAP.md"]
 fn hv_nbp() {}
 
-#[test]
-#[ignore = "srv.bind: not built; see ROADMAP.md"]
-fn srv_bind() {}
+// srv.bind: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "srv.dhcp.guard: not built; see ROADMAP.md"]
-fn srv_dhcp_guard() {}
+// srv.dhcp.guard: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "srv.ports: not built; see ROADMAP.md"]
-fn srv_ports() {}
+// srv.ports: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "srv.sandbox: not built; see ROADMAP.md"]
-fn srv_sandbox() {}
+// srv.sandbox: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "srv.config: not built; see ROADMAP.md"]
-fn srv_config() {}
+// srv.config: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "srv.log: not built; see ROADMAP.md"]
-fn srv_log() {}
+// srv.log: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "srv.limits: not built; see ROADMAP.md"]
