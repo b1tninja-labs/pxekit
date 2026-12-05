@@ -10,6 +10,8 @@ publish = false
 [dependencies]
 pxekit-dhcp = { path = "../pxekit-dhcp" }
 pxekit-tftp = { path = "../pxekit-tftp" }
+# The server serves HTTP boot: the HTTP core is the session driven per connection.
+pxekit-http = { path = "../pxekit-http" }
 
 [lints]
 workspace = true
