@@ -1,0 +1,332 @@
+//! The `DHCPv6` boot-options responder: one UDP socket per specific IPv6 bind address, driven by
+//! `pxekit_dhcp::v6::Server` (stateless: Information-request and the Solicit and Request
+//! replies that carry boot options only; no addresses are ever assigned, and there is no
+//! proxy `DHCPv6`, owner decision D3).
+//!
+//! # Gap: multicast
+//!
+//! A real client sends its Solicit and Information-request to `ff02::1:2`. `std` can join a
+//! group only with an interface index (`UdpSocket::join_multicast_v6`), and the configuration
+//! names addresses, not interfaces, so no group is joined here and the responder hears
+//! unicast datagrams only. Guessing an index would join the wrong link, so this does not.
+
+use std::io;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::sync::Arc;
+
+use pxekit_dhcp::pxe::Arch;
+use pxekit_dhcp::v6::{
+    Datagram, Message, MessageType, Server as Core, ServerConfig, V6BootTable, code,
+};
+
+use super::common::{MAX_DATAGRAM, POLL, Shared, bad_source, decide, transient};
+use crate::config::Config;
+use crate::limits::RateLimiter;
+use crate::logging::{Decision, Direction, Protocol, Record};
+
+/// The port clients listen on (RFC 9915 section 7.2); replies go here unless told otherwise.
+pub(super) const CLIENT_PORT: u16 = 546;
+/// Largest request taken. Client messages are small; anything bigger is junk.
+pub(super) const MAX_REQUEST: usize = 1500;
+/// A reply may be this multiple of its request, or [`REPLY_FLOOR`], whichever is larger: a
+/// ten-octet Information-request must still be able to draw a reply with a URL in it.
+pub(super) const AMPLIFY_FACTOR: usize = 4;
+/// The smallest reply budget, in octets.
+pub(super) const REPLY_FLOOR: usize = 512;
+/// The enterprise number of the server DUID: 32473 is reserved for documentation (RFC 5612
+/// section 2), which is the honest choice for a lab server that has no registered number.
+const DUID_ENTERPRISE: u32 = 32473;
+
+/// Startup note: what the unicast-only responder does not hear.
+pub(super) const MULTICAST_NOTE: &str = "DHCPv6 on {ip} is unicast only: no multicast group is \
+     joined (std needs an interface index and the configuration names none), so a client that \
+     sends to ff02::1:2 is not heard";
+
+/// Whether a reply of `reply_len` octets may answer a request of `request_len` octets.
+pub(super) fn reply_allowed(request_len: usize, reply_len: usize) -> bool {
+    reply_len <= request_len.saturating_mul(AMPLIFY_FACTOR).max(REPLY_FLOOR)
+}
+
+/// The server DUID for a bind address: DUID-EN (type 2, RFC 9915 section 11.3), the
+/// documentation enterprise number, then the address octets as the identifier, so it is stable
+/// from one run to the next.
+pub(super) fn server_duid(ip: Ipv6Addr) -> Vec<u8> {
+    let mut d = vec![0, 2];
+    d.extend_from_slice(&DUID_ENTERPRISE.to_be_bytes());
+    d.extend_from_slice(&ip.octets());
+    d
+}
+
+/// Percent-encode a path for a URL: everything but unreserved characters and `/`.
+fn encode_path(path: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The boot URL table: the configured HTTP-boot URL of an architecture, else the configured
+/// TFTP file as `tftp://[server]/file`. The core cannot tell an HTTP client from a PXE client,
+/// so where both are configured for one architecture the HTTP URL wins.
+pub(super) fn boot_table(config: &Config, server: Ipv6Addr) -> V6BootTable {
+    let mut archs: Vec<u16> = config
+        .boot_files
+        .keys()
+        .chain(config.http_boot_urls.keys())
+        .copied()
+        .collect();
+    archs.sort_unstable();
+    archs.dedup();
+    let rules = archs
+        .into_iter()
+        .filter_map(|a| {
+            let url = config.http_boot_urls.get(&a).cloned().or_else(|| {
+                config.boot_files.get(&a).map(|f| {
+                    let name = f.name.replace('\\', "/");
+                    format!("tftp://[{server}]/{}", encode_path(&name))
+                })
+            })?;
+            Some((vec![Arch(a)], url))
+        })
+        .collect();
+    V6BootTable {
+        rules,
+        default_url: None,
+    }
+}
+
+/// One socket and everything its loop needs.
+pub(super) struct Responder {
+    shared: Arc<Shared>,
+    socket: UdpSocket,
+    core: Core,
+    client_port: u16,
+    limiter: Arc<RateLimiter>,
+}
+
+impl Responder {
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        socket: UdpSocket,
+        ip: Ipv6Addr,
+        config: &Config,
+        client_port: u16,
+        limiter: Arc<RateLimiter>,
+    ) -> io::Result<Self> {
+        let core = Core::new(ServerConfig {
+            server_duid: server_duid(ip),
+            boot: boot_table(config, ip),
+            params: Vec::new(),
+            preference: None,
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        Ok(Self {
+            shared,
+            socket,
+            core,
+            client_port,
+            limiter,
+        })
+    }
+
+    pub(super) fn run(self) {
+        let mut buf = vec![0u8; MAX_DATAGRAM];
+        let _ = self.socket.set_read_timeout(Some(POLL));
+        while !self.shared.stopping() {
+            match self.socket.recv_from(&mut buf) {
+                Ok((n, SocketAddr::V6(src))) => self.datagram(&buf[..n], src),
+                Ok((n, src)) => self.log(
+                    src,
+                    Decision::Dropped,
+                    "not an IPv6 source",
+                    Direction::In,
+                    &buf[..n],
+                ),
+                Err(e) if transient(&e) => {}
+                Err(_) => std::thread::sleep(POLL),
+            }
+        }
+    }
+
+    fn log(&self, peer: SocketAddr, d: Decision, reason: &str, dir: Direction, raw: &[u8]) {
+        decide(&self.shared.log, Protocol::Dhcp6, peer, d, reason, dir, raw);
+    }
+
+    fn drop_in(&self, src: SocketAddrV6, reason: &str, raw: &[u8]) {
+        self.log(
+            SocketAddr::V6(src),
+            Decision::Dropped,
+            reason,
+            Direction::In,
+            raw,
+        );
+    }
+
+    fn datagram(&self, data: &[u8], src: SocketAddrV6) {
+        let peer = SocketAddr::V6(src);
+        if bad_source(IpAddr::V6(*src.ip())) || src.port() == 0 {
+            self.drop_in(src, "source address cannot be answered", data);
+            return;
+        }
+        if !self.limiter.allow(IpAddr::V6(*src.ip())) {
+            self.drop_in(src, "rate limited", data);
+            return;
+        }
+        if data.len() > MAX_REQUEST {
+            self.drop_in(
+                src,
+                &format!("oversize datagram ({} bytes)", data.len()),
+                data,
+            );
+            return;
+        }
+        let msg = match Message::decode(data) {
+            Ok(m) => m,
+            Err(e) => {
+                self.drop_in(src, &format!("malformed: {e}"), data);
+                return;
+            }
+        };
+        let identify = |rec: Record| describe(rec, &msg);
+        let replies = self.core.handle(data, src);
+        if replies.is_empty() {
+            let rec = identify(Record::new(
+                Protocol::Dhcp6,
+                peer.to_string(),
+                Decision::Dropped,
+                format!(
+                    "not answered: {:?} is not a valid stateless boot query for this server",
+                    msg.msg_type
+                ),
+            ));
+            self.shared
+                .log
+                .log_packet(&rec, Direction::In, data, &rec.reason);
+            return;
+        }
+        for dg in replies {
+            self.send_reply(&dg, data.len(), peer, &identify);
+        }
+    }
+
+    fn send_reply(
+        &self,
+        dg: &Datagram,
+        request_len: usize,
+        peer: SocketAddr,
+        identify: &dyn Fn(Record) -> Record,
+    ) {
+        let log = &self.shared.log;
+        if !reply_allowed(request_len, dg.payload.len()) {
+            let rec = identify(Record::new(
+                Protocol::Dhcp6,
+                peer.to_string(),
+                Decision::Refused,
+                format!(
+                    "reply of {} bytes exceeds the {request_len} byte request budget",
+                    dg.payload.len()
+                ),
+            ));
+            log.log(&rec);
+            return;
+        }
+        let dst = SocketAddrV6::new(*dg.dst.ip(), self.client_port, 0, dg.dst.scope_id());
+        let reply = Message::decode(&dg.payload).ok();
+        let what = match reply.as_ref().map(|r| r.msg_type) {
+            Some(MessageType::Advertise) => "ADVERTISE",
+            Some(MessageType::Reply) => "REPLY",
+            _ => "reply",
+        };
+        let url = reply
+            .as_ref()
+            .and_then(|r| r.get(code::BOOTFILE_URL))
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let reason = match url {
+            Some(u) => format!("{what} to {dst} with boot file URL {u}"),
+            None => format!("{what} to {dst} without boot options"),
+        };
+        match self.socket.send_to(&dg.payload, SocketAddr::V6(dst)) {
+            Ok(_) => {
+                let rec = identify(Record::new(
+                    Protocol::Dhcp6,
+                    peer.to_string(),
+                    Decision::Offered,
+                    reason,
+                ));
+                log.log(&rec);
+                log.capture(
+                    Protocol::Dhcp6,
+                    &rec.peer,
+                    Direction::Out,
+                    &dg.payload,
+                    &rec.reason,
+                );
+            }
+            Err(e) => {
+                let rec = identify(Record::new(
+                    Protocol::Dhcp6,
+                    peer.to_string(),
+                    Decision::Dropped,
+                    format!("send to {dst} failed: {e}"),
+                ));
+                log.log(&rec);
+            }
+        }
+    }
+}
+
+/// Add what the request says about itself to a record.
+fn describe(mut rec: Record, msg: &Message) -> Record {
+    rec = rec.with_xid(u32::from_be_bytes([0, msg.xid[0], msg.xid[1], msg.xid[2]]));
+    if let Some(a) = msg
+        .client_arch()
+        .ok()
+        .flatten()
+        .and_then(|l| l.first().copied())
+    {
+        rec = rec.with_arch(a.0.to_string());
+    }
+    rec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_budget_has_a_floor_and_a_multiple() {
+        assert!(reply_allowed(10, REPLY_FLOOR));
+        assert!(!reply_allowed(10, REPLY_FLOOR + 1));
+        assert!(reply_allowed(1000, 4000));
+        assert!(!reply_allowed(1000, 4001));
+    }
+
+    #[test]
+    fn duid_is_stable_and_en_typed() {
+        let ip: Ipv6Addr = "fd00::7".parse().unwrap();
+        let d = server_duid(ip);
+        assert_eq!(&d[..2], &[0, 2]);
+        assert_eq!(&d[2..6], &32473u32.to_be_bytes());
+        assert_eq!(&d[6..], &ip.octets());
+        assert_eq!(d, server_duid(ip));
+    }
+
+    #[test]
+    fn sources_that_must_not_be_answered() {
+        let multi: Ipv6Addr = "ff02::1:2".parse().unwrap();
+        assert!(bad_source(IpAddr::V6(multi)));
+        assert!(bad_source(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(!bad_source(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn paths_are_percent_encoded_but_slashes_stay() {
+        assert_eq!(encode_path("boot/a b#c.efi"), "boot/a%20b%23c.efi");
+    }
+}

@@ -1,0 +1,396 @@
+//! Loopback tests for the `DHCPv6` boot-options responder of `pxeserve`: a real server bound to
+//! `[::1]` with OS-chosen ports, driven by `pxekit-dhcp` v6 encoders and plain std sockets. A
+//! host that cannot bind `[::1]` skips every test with a message on stderr.
+//!
+//! The responder never joins a multicast group, so every datagram here is unicast. Real
+//! Hyper-V IPv6 behaviour is not exercised and stays unverified.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use pxekit_dhcp::pxe::Arch;
+use pxekit_dhcp::v6::{Message, MessageType, Opt, code};
+use pxeserve::config::{BootFile, Config, Mode, Ports};
+use pxeserve::limits::{Limits, SystemClock};
+use pxeserve::logging::{HexCapture, PacketLog};
+use pxeserve::server::{RunningServer, Server, ServerOptions};
+
+const LOCAL6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+const WAIT: Duration = Duration::from_secs(20);
+const QUIET: Duration = Duration::from_millis(400);
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// A scratch root with the two boot files the config names.
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new() -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("pxeserve-d6-{}-{n}", std::process::id()));
+        fs::create_dir_all(base.join("boot")).unwrap();
+        fs::write(base.join("boot").join("bootx64.efi"), b"UEFI-NBP").unwrap();
+        Self(base)
+    }
+
+    fn config(&self, binds: Vec<IpAddr>) -> Config {
+        let root = fs::canonicalize(&self.0).unwrap();
+        let mut boot_files = BTreeMap::new();
+        boot_files.insert(
+            7,
+            BootFile {
+                name: "boot\\bootx64.efi".to_owned(),
+                path: root.join("boot").join("bootx64.efi"),
+            },
+        );
+        let mut http_boot_urls = BTreeMap::new();
+        http_boot_urls.insert(16, "http://[::1]/boot/bootx64.efi".to_owned());
+        Config {
+            binds,
+            allow_wildcard: false,
+            mode: Mode::ProxyDhcp,
+            switch: None,
+            root,
+            log_file: None,
+            ports: Ports {
+                dhcp: 0,
+                dhcp_client: 68,
+                tftp: 0,
+                proxy: 0,
+                http: 0,
+                dhcp6: 0,
+            },
+            boot_files,
+            http_boot_urls,
+            limits: Vec::new(),
+        }
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ipv6_loopback_works() -> bool {
+    let ok = UdpSocket::bind("[::1]:0").is_ok();
+    if !ok {
+        eprintln!("SKIP: cannot bind [::1] on this host; DHCPv6 loopback test not run");
+    }
+    ok
+}
+
+fn roomy() -> Limits {
+    Limits::default()
+        .with_rate_burst(10_000)
+        .with_rate_per_sec(10_000)
+}
+
+struct Rig {
+    server: RunningServer,
+    log: Arc<PacketLog>,
+    client: UdpSocket,
+    target: SocketAddr,
+    _tree: Tree,
+}
+
+fn rig(limits: Limits) -> Option<Rig> {
+    if !ipv6_loopback_works() {
+        return None;
+    }
+    let tree = Tree::new();
+    let client = UdpSocket::bind("[::1]:0").unwrap();
+    client.set_read_timeout(Some(QUIET)).unwrap();
+    let options = ServerOptions {
+        dhcp6_client_port: client.local_addr().unwrap().port(),
+        ..ServerOptions::default()
+    };
+    let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
+    let server = Server::start_with(
+        &tree.config(vec![LOCAL6]),
+        Arc::clone(&log),
+        limits,
+        &options,
+    )
+    .expect("server starts");
+    let target = server.addrs().dhcp6[0];
+    Some(Rig {
+        server,
+        log,
+        client,
+        target,
+        _tree: tree,
+    })
+}
+
+fn info_request(xid: [u8; 3], archs: &[u16], oro: &[u16]) -> Message {
+    let mut m = Message::new(MessageType::InformationRequest, xid);
+    m.set(code::CLIENTID, vec![0, 3, 0, 1, 2, 2, 2, 2, 2, 2]);
+    if !oro.is_empty() {
+        m.set_oro(oro);
+    }
+    if !archs.is_empty() {
+        let a: Vec<Arch> = archs.iter().map(|&n| Arch(n)).collect();
+        m.set_client_arch(&a);
+    }
+    m
+}
+
+impl Rig {
+    fn send(&self, bytes: &[u8]) {
+        self.client.send_to(bytes, self.target).unwrap();
+    }
+
+    fn recv(&self) -> Option<Message> {
+        let mut buf = vec![0u8; 70_000];
+        let end = Instant::now() + WAIT;
+        loop {
+            match self.client.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    assert_eq!(from, self.target, "reply comes from the bound address");
+                    return Some(Message::decode(&buf[..n]).expect("reply decodes"));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return None;
+                }
+                // Windows reports an earlier ICMP error on a UDP socket as a reset.
+                Err(_) if Instant::now() < end => {}
+                Err(e) => panic!("recv: {e}"),
+            }
+        }
+    }
+
+    fn has_line(&self, pred: impl Fn(&str) -> bool) -> bool {
+        self.log.lines().iter().any(|l| pred(l))
+    }
+
+    fn wait_line(&self, what: &str, pred: impl Fn(&str) -> bool) -> String {
+        let end = Instant::now() + WAIT;
+        loop {
+            if let Some(l) = self.log.lines().into_iter().find(|l| pred(l)) {
+                return l;
+            }
+            assert!(
+                Instant::now() < end,
+                "no log line for {what}; log:\n{}",
+                self.log.lines().join("\n")
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn url_of(m: &Message) -> Option<String> {
+    m.get(code::BOOTFILE_URL)
+        .map(|v| String::from_utf8(v.to_vec()).unwrap())
+}
+
+#[test]
+fn information_request_gets_the_boot_file_url_per_architecture() {
+    let Some(r) = rig(roomy()) else { return };
+    r.send(
+        &info_request([1, 2, 3], &[7], &[code::BOOTFILE_URL])
+            .encode()
+            .unwrap(),
+    );
+    let reply = r.recv().expect("a reply");
+    assert_eq!(reply.msg_type, MessageType::Reply);
+    assert_eq!(reply.xid, [1, 2, 3]);
+    assert!(reply.server_id().is_some());
+    assert_eq!(reply.client_id(), Some(&[0, 3, 0, 1, 2, 2, 2, 2, 2, 2][..]));
+    assert_eq!(
+        url_of(&reply).as_deref(),
+        Some("tftp://[::1]/boot/bootx64.efi")
+    );
+
+    r.send(
+        &info_request([4, 5, 6], &[16], &[code::BOOTFILE_URL])
+            .encode()
+            .unwrap(),
+    );
+    let reply = r.recv().expect("a reply");
+    assert_eq!(
+        url_of(&reply).as_deref(),
+        Some("http://[::1]/boot/bootx64.efi")
+    );
+
+    let line = r.wait_line("tftp decision", |l| {
+        l.contains("proto=dhcp6") && l.contains("tftp://[::1]/boot/bootx64.efi")
+    });
+    assert!(
+        line.contains("decision=offered")
+            && line.contains("arch=\"7\"")
+            && line.contains("xid=0x00010203"),
+        "{line}"
+    );
+    let line = r.wait_line("http decision", |l| {
+        l.contains("proto=dhcp6") && l.contains("http://[::1]/boot")
+    });
+    assert!(line.contains("arch=\"16\""), "{line}");
+}
+
+#[test]
+fn no_url_unless_requested_or_for_an_unconfigured_architecture() {
+    let Some(r) = rig(roomy()) else { return };
+    // Boot options are only sent when the Option Request option asks for them.
+    r.send(&info_request([1, 1, 1], &[7], &[]).encode().unwrap());
+    let reply = r.recv().expect("a reply");
+    assert_eq!(url_of(&reply), None);
+    // An architecture with no configured file gets a reply without a URL.
+    r.send(
+        &info_request([2, 2, 2], &[9], &[code::BOOTFILE_URL])
+            .encode()
+            .unwrap(),
+    );
+    assert_eq!(url_of(&r.recv().expect("a reply")), None);
+}
+
+#[test]
+fn solicit_is_advertised_without_addresses() {
+    let Some(r) = rig(roomy()) else { return };
+    let mut m = Message::new(MessageType::Solicit, [9, 9, 9]);
+    m.set(code::CLIENTID, vec![0, 3, 0, 1, 2, 2, 2, 2, 2, 2]);
+    m.set_oro(&[code::BOOTFILE_URL]);
+    m.set_client_arch(&[Arch(7)]);
+    r.send(&m.encode().unwrap());
+    let reply = r.recv().expect("an advertise");
+    assert_eq!(reply.msg_type, MessageType::Advertise);
+    assert!(url_of(&reply).is_some());
+    assert_eq!(reply.ia_nas().len(), 0);
+}
+
+#[test]
+fn hostile_datagrams_are_dropped_and_logged_and_the_server_keeps_answering() {
+    let Some(r) = rig(roomy()) else { return };
+    let good = info_request([7, 7, 7], &[7], &[code::BOOTFILE_URL])
+        .encode()
+        .unwrap();
+
+    // Garbage and every prefix shorter than a header.
+    r.send(&[]);
+    r.send(&[0xff; 3]);
+    r.send(&good[..3]);
+    // A truncated option.
+    r.send(&good[..good.len() - 1]);
+    // Oversize datagram.
+    r.send(&vec![11u8; 1501]);
+    // A Client Identifier over 130 octets: the sweep's reflection case.
+    let mut big = Message::new(MessageType::InformationRequest, [8, 8, 8]);
+    big.options.push(Opt::new(code::CLIENTID, vec![1u8; 131]));
+    big.set_oro(&[code::BOOTFILE_URL]);
+    r.send(&big.encode().unwrap());
+    // An Information-request with an IA_NA is not a stateless query.
+    let mut ia = info_request([6, 6, 6], &[7], &[code::BOOTFILE_URL]);
+    ia.options.push(Opt::new(code::IA_NA, vec![0; 12]));
+    r.send(&ia.encode().unwrap());
+    // A server-only message type and a Reply sent to a server.
+    r.send(
+        &Message::new(MessageType::Reply, [1, 0, 1])
+            .encode()
+            .unwrap(),
+    );
+    // Information-request addressed to some other server.
+    let mut other = info_request([5, 5, 5], &[7], &[code::BOOTFILE_URL]);
+    other.set(code::SERVERID, vec![0, 2, 9, 9, 9, 9, 1]);
+    r.send(&other.encode().unwrap());
+
+    assert!(r.recv().is_none(), "hostile input drew a reply");
+    r.wait_line("oversize drop", |l| {
+        l.contains("oversize datagram (1501 bytes)")
+    });
+    r.wait_line("malformed drop", |l| l.contains("malformed"));
+    let dropped = r
+        .log
+        .lines()
+        .iter()
+        .filter(|l| l.contains("proto=dhcp6") && l.contains("dropped"))
+        .count();
+    assert!(
+        dropped >= 8,
+        "{dropped} drops logged:\n{}",
+        r.log.lines().join("\n")
+    );
+    assert!(
+        !r.has_line(|l| l.contains("offered")),
+        "something was offered"
+    );
+
+    // Still alive.
+    r.send(&good);
+    assert_eq!(
+        url_of(&r.recv().expect("a reply after the barrage")).as_deref(),
+        Some("tftp://[::1]/boot/bootx64.efi")
+    );
+}
+
+#[test]
+fn rate_limit_applies_per_source() {
+    let Some(r) = rig(Limits::default().with_rate_burst(2).with_rate_per_sec(1)) else {
+        return;
+    };
+    let good = info_request([3, 3, 3], &[7], &[code::BOOTFILE_URL])
+        .encode()
+        .unwrap();
+    for _ in 0..6 {
+        r.send(&good);
+    }
+    r.wait_line("rate limit", |l| {
+        l.contains("proto=dhcp6") && l.contains("rate limited")
+    });
+    let mut replies = 0;
+    while r.recv().is_some() {
+        replies += 1;
+    }
+    assert!((1..6).contains(&replies), "{replies} replies to 6 requests");
+}
+
+#[test]
+fn shutdown_joins_the_responder_and_frees_the_port() {
+    let Some(r) = rig(roomy()) else { return };
+    let target = r.target;
+    let started = Instant::now();
+    let report = r.server.shutdown();
+    assert_eq!(report.detached, 0, "{report:?}");
+    assert!(
+        report.joined >= 3,
+        "dhcp6, tftp and http threads: {report:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // The socket is closed: the same port binds again.
+    UdpSocket::bind(target).expect("port is free after shutdown");
+}
+
+#[test]
+fn ipv4_only_binds_start_no_dhcpv6_responder() {
+    let tree = Tree::new();
+    let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
+    let cfg = tree.config(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let server = Server::start(&cfg, log, roomy()).expect("starts");
+    assert_eq!(server.addrs().dhcp6.len(), 0);
+    assert!(!server.notes().iter().any(|n| n.contains("DHCPv6")));
+    let _ = server.shutdown();
+}
+
+#[test]
+fn startup_notes_state_the_multicast_gap() {
+    let Some(r) = rig(roomy()) else { return };
+    assert!(
+        r.server
+            .notes()
+            .iter()
+            .any(|n| n.contains("ff02::1:2") && n.contains("unicast only")),
+        "{:?}",
+        r.server.notes()
+    );
+}
