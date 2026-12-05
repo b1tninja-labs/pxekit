@@ -598,6 +598,79 @@ fn stop_file_stops_cleanly_and_is_the_reported_reason() {
 }
 
 #[test]
+fn a_stop_aborts_a_transfer_in_flight_tells_its_client_and_leaves_the_log_complete() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    fs::write(dir.0.join("root").join("big.bin"), vec![7u8; 5000]).unwrap();
+    let log_path = dir.0.join("server.log");
+    let stop = dir.0.join("stop-now");
+    let stop_text = stop.display().to_string();
+    let p = Proc::spawn(
+        &with(
+            base(&dir, &ports),
+            &["--quiet", "--log-file", &log_path.display().to_string()],
+        ),
+        &[("PXESERVE_STOP_FILE", &stop_text)],
+    );
+    assert_eq!(p.next_event().get("event").str(), "ready");
+    // A client that asks for the file and never acknowledges, so the transfer stays open.
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut request = vec![0u8, 1];
+    request.extend_from_slice(b"big.bin");
+    request.push(0);
+    request.extend_from_slice(b"octet");
+    request.push(0);
+    client.send_to(&request, ("127.0.0.1", ports.tftp)).unwrap();
+    let mut buf = [0u8; 2048];
+    let end = Instant::now() + WAIT;
+    loop {
+        assert!(Instant::now() < end, "no DATA from the server");
+        if let Ok((n, _)) = client.recv_from(&mut buf) {
+            assert_eq!(
+                &buf[..2],
+                &[0, 3],
+                "first answer is DATA, got {:?}",
+                &buf[..n]
+            );
+            break;
+        }
+    }
+    let asked = Instant::now();
+    fs::write(&stop, b"").unwrap();
+    let stopped = p.next_event();
+    assert_eq!(stopped.get("event").str(), "stopped");
+    assert_eq!(stopped.get("reason").str(), "stop_file");
+    assert_eq!(stopped.get("detached").num(), 0);
+    assert!(stopped.get("joined").num() >= 3, "{stopped:?}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "a transfer held the shutdown for {:?}",
+        asked.elapsed()
+    );
+    // The client was told: an ERROR datagram (opcode 5) is waiting for it.
+    let mut told = false;
+    while let Ok((n, _)) = client.recv_from(&mut buf) {
+        if n >= 2 && buf[..2] == [0, 5] {
+            told = true;
+            break;
+        }
+    }
+    assert!(told, "the aborted client got no ERROR");
+    let (code, rest, _err) = p.finish();
+    assert_eq!(code, 0);
+    assert!(rest.is_empty(), "{rest:?}");
+    // The decision line written during shutdown reached the file before the process ended.
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains("proto=tftp") && log.contains("cancelled: server shutting down"),
+        "{log}"
+    );
+}
+
+#[test]
 fn end_of_file_on_stdin_does_not_stop_the_server() {
     let dir = Dir::new("root");
     let ports = Ports::free();
@@ -633,6 +706,40 @@ fn a_second_quit_exits_at_once_with_code_one_and_no_stopped_line() {
         0 => assert_eq!(rest.len(), 1),
         other => panic!("unexpected exit code {other}"),
     }
+}
+
+#[test]
+fn a_second_quit_does_force_the_exit_code_one_in_practice() {
+    // The test above tolerates both outcomes because the two lines race the clean shutdown. This
+    // one fails if the forced path never wins: with the second request ignored, every run would
+    // end cleanly with code 0. A forced exit leaves no `stopped` line.
+    let mut forced = false;
+    for _ in 0..8 {
+        let dir = Dir::new("root");
+        let ports = Ports::free();
+        let mut p = Proc::spawn(&with(base(&dir, &ports), &["--quiet"]), &[]);
+        assert_eq!(p.next_event().get("event").str(), "ready");
+        let stdin = p.child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(
+                b"quit
+quit
+",
+            )
+            .unwrap();
+        stdin.flush().unwrap();
+        let (code, rest, _err) = p.finish();
+        assert!(code == 0 || code == 1, "exit code {code}");
+        if code == 1 {
+            assert!(
+                rest.is_empty(),
+                "a forced exit prints no stopped line: {rest:?}"
+            );
+            forced = true;
+            break;
+        }
+    }
+    assert!(forced, "eight double-quit runs and none was forced out");
 }
 
 // ---------------------------------------------------------------------------------------------

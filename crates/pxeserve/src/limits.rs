@@ -17,7 +17,7 @@
 //! | `max_tftp_transfers` | 16 | concurrent TFTP transfers |
 //! | `max_http_connections` | 32 | concurrent HTTP connections |
 //! | `max_http_head_bytes` | 8192 | request line plus headers, bytes |
-//! | `idle_timeout_secs` | 30 | no progress for this long ends a transfer or connection |
+//! | `idle_timeout_secs` | 30 | no progress for this long ends a transfer or connection; an HTTP request head that has not finished arriving this long after its first byte also ends the connection, however steadily it trickles in |
 //! | `total_transfer_secs` | 300 | wall-clock ceiling for one transfer |
 //! | `max_leases` | 1024 | DHCP leases held at once |
 //! | `rate_burst` | 20 | per-peer token bucket size |

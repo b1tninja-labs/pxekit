@@ -966,3 +966,243 @@ fn a_port_that_is_taken_fails_with_a_message_naming_it() {
     let got = tftp_fetch(first.addrs().tftp[0], ClientConfig::new("pxelinux.0"));
     assert_eq!(got.data, b"BIOS-NBP");
 }
+
+// ================================================================== time limits (`srv.limits`)
+//
+// The limits are real durations on the real clock, set to tens of milliseconds so the tests
+// take well under a second each; every wait polls against `WAIT`, so a slow machine only makes
+// a test slower, never wrong.
+
+/// Read from `stream` until it ends (EOF or a reset); `true` if that happened within `within`.
+fn closes_within(stream: &mut TcpStream, within: Duration) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let end = Instant::now() + within;
+    let mut buf = [0u8; 512];
+    while Instant::now() < end {
+        match stream.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) if is_timeout(&e) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+#[test]
+fn http_connection_idle_past_the_limit_is_closed_and_frees_its_slot() {
+    let tree = Tree::new();
+    let limits = roomy_limits()
+        .with_max_http_connections(1)
+        .with_idle_timeout(Duration::from_millis(150));
+    let (server, log) = start(&tree, limits);
+    let http = server.addrs().http[0];
+    let mut idle = connect(http);
+    let started = Instant::now();
+    assert!(
+        closes_within(&mut idle, WAIT),
+        "an idle connection was never closed"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "closed after {:?}, before the idle limit",
+        started.elapsed()
+    );
+    wait_for_line(&log, "idle close", |l| {
+        l.contains("proto=http") && l.contains("idle timeout")
+    });
+    // The single slot is free again.
+    let end = Instant::now() + WAIT;
+    loop {
+        let r = get(http, "/pxelinux.0", "");
+        if r.status == 200 {
+            break;
+        }
+        assert_eq!(r.status, 503);
+        assert!(Instant::now() < end, "slot never freed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn http_slow_head_is_cut_although_every_byte_is_progress() {
+    let tree = Tree::new();
+    let limits = roomy_limits().with_idle_timeout(Duration::from_millis(300));
+    let (server, log) = start(&tree, limits);
+    let mut slow = connect(server.addrs().http[0]);
+    // One byte every 30 ms never leaves the idle window, and the head never ends.
+    let started = Instant::now();
+    let mut head = b"GET /pxelinux.0 HTTP/1.1\r\nX-Slow: ".to_vec();
+    head.resize(head.len() + 4000, b'a');
+    let mut cut = false;
+    for b in head {
+        if slow.write_all(&[b]).is_err() {
+            cut = true;
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        cut || closes_within(&mut slow, Duration::from_secs(2)),
+        "a trickled head held the connection for {:?}",
+        started.elapsed()
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    wait_for_line(&log, "slow head", |l| {
+        l.contains("proto=http") && l.contains("request head too slow")
+    });
+}
+
+#[test]
+fn http_keep_alive_client_that_keeps_asking_is_not_cut_by_the_head_limit() {
+    let tree = Tree::new();
+    let limits = roomy_limits().with_idle_timeout(Duration::from_millis(300));
+    let (server, log) = start(&tree, limits);
+    let mut s = connect(server.addrs().http[0]);
+    // Ten requests 80 ms apart span 800 ms, well past the 300 ms limit; each is complete at
+    // once, so none is slow.
+    for _ in 0..10 {
+        write!(s, "GET /pxelinux.0 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let r = read_response(&mut s, false);
+        assert_eq!(r.status, 200);
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert_eq!(
+        count_lines(&log, |l| l.contains("too slow")
+            || l.contains("idle timeout")),
+        0
+    );
+}
+
+#[test]
+fn http_head_over_the_size_limit_is_answered_431_and_closed() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits().with_max_http_head_bytes(256));
+    let http = server.addrs().http[0];
+    // Many short lines: no single line is long, so only the cap on the whole head can refuse.
+    let lines = |n: usize| {
+        (0..n).fold(String::new(), |acc, i| {
+            format!("{acc}X-{i:02}: aaaaaaaaaaaa\r\n")
+        })
+    };
+    // 5 lines (about 120 bytes with the request line) are served.
+    let r = get(http, "/pxelinux.0", &lines(5));
+    assert_eq!(r.status, 200);
+    // 20 lines (about 400 bytes) are refused, and the connection ends.
+    let mut s = connect(http);
+    write!(
+        s,
+        "GET /pxelinux.0 HTTP/1.1\r\nHost: x\r\n{}\r\n",
+        lines(20)
+    )
+    .unwrap();
+    let r = read_response(&mut s, false);
+    assert_eq!(r.status, 431);
+    assert!(closes_within(&mut s, WAIT));
+    wait_for_line(&log, "431 logged", |l| l.contains("-> 431"));
+    // One long line is refused too.
+    let r = get(
+        http,
+        "/pxelinux.0",
+        &format!("X-Pad: {}\r\n", "a".repeat(1000)),
+    );
+    assert!(r.status == 431 || r.status == 414, "{}", r.status);
+}
+
+/// Ask for `name`, return the socket and the first DATA datagram's sender.
+fn tftp_start(listen: SocketAddr, name: &str) -> (UdpSocket, SocketAddr, Packet) {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(WAIT)).unwrap();
+    sock.send_to(&rrq(name).encode().unwrap(), listen).unwrap();
+    let mut buf = [0u8; 2048];
+    let (n, from) = sock.recv_from(&mut buf).unwrap();
+    (sock, from, Packet::decode(&buf[..n]).unwrap())
+}
+
+/// Read datagrams until an ERROR arrives or `within` passes.
+fn error_within(sock: &UdpSocket, within: Duration) -> bool {
+    sock.set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let end = Instant::now() + within;
+    let mut buf = [0u8; 2048];
+    while Instant::now() < end {
+        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            if matches!(Packet::decode(&buf[..n]), Ok(Packet::Error { .. })) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn tftp_transfer_with_no_traffic_past_the_idle_limit_is_aborted_and_logged() {
+    let tree = Tree::new();
+    let limits = roomy_limits()
+        .with_max_tftp_transfers(1)
+        .with_idle_timeout(Duration::from_millis(150));
+    let (server, log) = start(&tree, limits);
+    let listen = server.addrs().tftp[0];
+    let (sock, _from, first) = tftp_start(listen, "boot/payload.bin");
+    assert!(matches!(first, Packet::Data { block: 1, .. }));
+    // The client goes silent.
+    wait_for_line(&log, "idle abort", |l| {
+        l.contains("proto=tftp") && l.contains("cancelled: idle timeout")
+    });
+    assert!(error_within(&sock, WAIT), "the aborted client is told");
+    // The only slot was released: a new request is served, not refused as busy.
+    let end = Instant::now() + WAIT;
+    loop {
+        let (_s, _from, p) = tftp_start(listen, "pxelinux.0");
+        if matches!(p, Packet::Data { .. }) {
+            break;
+        }
+        assert!(Instant::now() < end, "slot never freed: {p:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn tftp_transfer_that_outlasts_the_total_time_is_aborted_even_while_the_client_acks() {
+    let tree = Tree::new();
+    // Idle is long, so only the total time can end this transfer: the client keeps acknowledging.
+    let limits = roomy_limits()
+        .with_idle_timeout(Duration::from_secs(10))
+        .with_total_transfer_time(Duration::from_millis(250));
+    let (server, log) = start(&tree, limits);
+    let (sock, from, mut packet) = tftp_start(server.addrs().tftp[0], "boot/payload.bin");
+    let started = Instant::now();
+    let mut buf = [0u8; 2048];
+    let mut blocks = 0u32;
+    let aborted = loop {
+        assert!(started.elapsed() < WAIT, "the transfer was never aborted");
+        match packet {
+            Packet::Data { block, .. } => {
+                blocks += 1;
+                // 11 blocks at 60 ms each cannot finish inside 250 ms.
+                std::thread::sleep(Duration::from_millis(60));
+                sock.send_to(&Packet::Ack { block }.encode().unwrap(), from)
+                    .unwrap();
+            }
+            Packet::Error { .. } => break true,
+            ref other => panic!("unexpected {other:?}"),
+        }
+        let (n, _) = sock.recv_from(&mut buf).unwrap();
+        packet = Packet::decode(&buf[..n]).unwrap();
+    };
+    assert!(aborted);
+    assert!(blocks < 11, "all {blocks} blocks were sent");
+    wait_for_line(&log, "total time abort", |l| {
+        l.contains("proto=tftp") && l.contains("cancelled: total transfer time exceeded")
+    });
+    assert_eq!(
+        count_lines(&log, |l| l.contains("decision=served")
+            && l.contains("payload.bin")),
+        0
+    );
+}

@@ -119,6 +119,8 @@ struct Connection {
 enum End {
     Shutdown,
     Idle,
+    /// A request head that did not finish within the idle time, however steadily it trickled in.
+    SlowHead,
     TotalTime,
     Io(io::Error),
 }
@@ -128,6 +130,7 @@ impl End {
         match self {
             Self::Shutdown => "server shutting down".to_owned(),
             Self::Idle => "idle timeout".to_owned(),
+            Self::SlowHead => "request head too slow".to_owned(),
             Self::TotalTime => "total transfer time exceeded".to_owned(),
             Self::Io(e) => format!("connection error: {e}"),
         }
@@ -149,6 +152,9 @@ impl Connection {
         let mut inbuf = vec![0u8; 16 * 1024];
         let mut outbuf = vec![0u8; 64 * 1024];
         let mut last_progress = Instant::now();
+        // When the request now being read began arriving; cleared once something was answered.
+        // Without it a peer sending one byte per interval never goes idle and holds a slot.
+        let mut head_started: Option<Instant> = None;
         let end = loop {
             if self.shared.stopping() {
                 break Some(End::Shutdown);
@@ -160,17 +166,27 @@ impl Connection {
                     if last_progress.elapsed() > self.shared.limits.idle_timeout {
                         break Some(End::Idle);
                     }
+                    if head_started.is_some_and(|t| t.elapsed() > self.shared.limits.idle_timeout) {
+                        break Some(End::SlowHead);
+                    }
                     continue;
                 }
                 Err(e) => break Some(End::Io(e)),
             };
+            let began = *head_started.get_or_insert_with(Instant::now);
             tracker.input(&inbuf[..n]);
+            let sent_before = tracker.out_bytes;
             match self.exchange(&mut session, &mut tracker, &inbuf[..n], &mut outbuf) {
                 Ok(true) => {}
                 Ok(false) => break None,
                 Err(e) => break Some(e),
             }
             last_progress = Instant::now();
+            if tracker.out_bytes > sent_before {
+                head_started = None;
+            } else if began.elapsed() > self.shared.limits.idle_timeout {
+                break Some(End::SlowHead);
+            }
         };
         if let Some(end) = end {
             self.log(Decision::Dropped, &end.text());
@@ -272,6 +288,9 @@ pub(super) struct Tracker {
     out_head: Vec<u8>,
     body_left: u64,
     lost: bool,
+    /// Response bytes seen so far; the connection loop reads it to see that something was
+    /// answered, whether or not the bookkeeping above could follow the response.
+    out_bytes: u64,
 }
 
 const MAX_LINE: usize = 200;
@@ -309,6 +328,7 @@ impl Tracker {
     /// Consume response bytes; returns one `(decision, reason)` per response head completed.
     pub(super) fn output(&mut self, mut data: &[u8]) -> Vec<(Decision, String)> {
         let mut out = Vec::new();
+        self.out_bytes += data.len() as u64;
         while !data.is_empty() && !self.lost {
             if self.body_left > 0 {
                 let skip = usize::try_from(self.body_left)
