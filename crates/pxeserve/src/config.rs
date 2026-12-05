@@ -60,6 +60,8 @@ pub const DEFAULT_TFTP_PORT: u16 = 69;
 pub const DEFAULT_PROXY_PORT: u16 = 4011;
 /// Default HTTP boot TCP port (80).
 pub const DEFAULT_HTTP_PORT: u16 = 80;
+/// The default UDP port of the `DHCPv6` server (RFC 9915 section 7.2).
+pub const DEFAULT_DHCP6_PORT: u16 = 547;
 
 /// A configuration error. `Display` names the offending key where there is one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +228,8 @@ pub struct Ports {
     pub proxy: u16,
     /// TCP, HTTP boot (80).
     pub http: u16,
+    /// UDP, `DHCPv6` server (547); used only on IPv6 bind addresses.
+    pub dhcp6: u16,
 }
 
 impl Default for Ports {
@@ -236,6 +240,7 @@ impl Default for Ports {
             tftp: DEFAULT_TFTP_PORT,
             proxy: DEFAULT_PROXY_PORT,
             http: DEFAULT_HTTP_PORT,
+            dhcp6: DEFAULT_DHCP6_PORT,
         }
     }
 }
@@ -291,7 +296,7 @@ pub struct RawConfig {
     pub root: Option<String>,
     /// `log_file`.
     pub log_file: Option<String>,
-    /// `[ports]` values by key (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`).
+    /// `[ports]` values by key (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`, `dhcp6`).
     pub ports: BTreeMap<String, String>,
     /// `[arch]` entries in order.
     pub arch: Vec<(String, String)>,
@@ -301,7 +306,7 @@ pub struct RawConfig {
     pub limits: Vec<(String, String)>,
 }
 
-const PORT_KEYS: [&str; 5] = ["dhcp", "dhcp_client", "tftp", "proxy", "http"];
+const PORT_KEYS: [&str; 6] = ["dhcp", "dhcp_client", "tftp", "proxy", "http", "dhcp6"];
 
 fn once(slot: &mut Option<String>, key: &str, value: &str) -> Result<(), ConfigError> {
     if slot.is_some() {
@@ -530,12 +535,13 @@ impl RawConfig {
 
     fn validate_ports(&self) -> Result<Ports, ConfigError> {
         let mut ports = Ports::default();
-        let slots: [(&str, &mut u16); 5] = [
+        let slots: [(&str, &mut u16); 6] = [
             ("dhcp", &mut ports.dhcp),
             ("dhcp_client", &mut ports.dhcp_client),
             ("tftp", &mut ports.tftp),
             ("proxy", &mut ports.proxy),
             ("http", &mut ports.http),
+            ("dhcp6", &mut ports.dhcp6),
         ];
         for (name, slot) in slots {
             if let Some(text) = self.ports.get(name) {
@@ -557,6 +563,7 @@ impl RawConfig {
             ("ports.dhcp_client", ports.dhcp_client),
             ("ports.tftp", ports.tftp),
             ("ports.proxy", ports.proxy),
+            ("ports.dhcp6", ports.dhcp6),
         ];
         for (i, (key, port)) in udp.iter().enumerate() {
             if let Some((other, _)) = udp[..i].iter().find(|(_, p)| p == port) {
@@ -808,8 +815,8 @@ impl Config {
         let p = &self.ports;
         let _ = writeln!(
             s,
-            "ports: udp dhcp {}, udp client {}, udp tftp {}, udp proxy {}, tcp http {}",
-            p.dhcp, p.dhcp_client, p.tftp, p.proxy, p.http
+            "ports: udp dhcp {}, udp client {}, udp tftp {}, udp proxy {}, tcp http {}, udp dhcp6 {}",
+            p.dhcp, p.dhcp_client, p.tftp, p.proxy, p.http, p.dhcp6
         );
         let _ = writeln!(s, "root: {}", self.root.display());
         let _ = match &self.log_file {

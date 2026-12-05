@@ -111,6 +111,8 @@ pub enum Protocol {
     Dhcp,
     /// `ProxyDHCP` on port 4011.
     ProxyDhcp,
+    /// `DHCPv6` boot options on UDP 547.
+    Dhcp6,
     /// TFTP.
     Tftp,
     /// HTTP.
@@ -124,6 +126,7 @@ impl Protocol {
         match self {
             Self::Dhcp => "dhcp",
             Self::ProxyDhcp => "proxydhcp",
+            Self::Dhcp6 => "dhcp6",
             Self::Tftp => "tftp",
             Self::Http => "http",
         }

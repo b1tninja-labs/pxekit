@@ -106,6 +106,7 @@ impl Tree {
                 tftp: 0,
                 proxy: 0,
                 http: 0,
+                dhcp6: 0,
             },
             boot_files,
             http_boot_urls,

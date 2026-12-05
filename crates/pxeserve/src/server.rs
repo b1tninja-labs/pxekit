@@ -30,17 +30,20 @@
 //!   broadcast instead: `std` cannot install the ARP entry such a unicast needs.
 //! * A wildcard bind address gets TFTP and HTTP but no DHCP responder, because the responder
 //!   must know which address to advertise ([`RunningServer::notes`] says so).
-//! * IPv6 bind addresses get TFTP and HTTP only; the DHCP responders are `DHCPv4`.
+//! * IPv6 bind addresses get TFTP, HTTP and a stateless `DHCPv6` boot-options responder
+//!   (`server/dhcp6.rs`), unicast only: no multicast group is joined, so a client that sends to
+//!   `ff02::1:2` is not heard. The Hyper-V behaviour is unverified.
 //! * On Linux a broadcast reply leaves by the interface the routing table picks, not
 //!   necessarily the one bound; Windows uses the bound address. Untested on both.
 
 mod common;
 mod dhcp;
+mod dhcp6;
 mod files;
 mod http;
 mod tftp;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -71,6 +74,8 @@ pub struct ServerOptions {
     pub pool: Option<PoolConfig>,
     /// The clock the rate limiters use.
     pub clock: Arc<dyn Clock>,
+    /// The port `DHCPv6` replies are sent to (546, RFC 9915 section 7.2); tests move it.
+    pub dhcp6_client_port: u16,
 }
 
 impl Default for ServerOptions {
@@ -80,6 +85,7 @@ impl Default for ServerOptions {
             http: pxekit_http::Config::default(),
             pool: None,
             clock: Arc::new(SystemClock),
+            dhcp6_client_port: dhcp6::CLIENT_PORT,
         }
     }
 }
@@ -92,6 +98,8 @@ pub struct BoundAddrs {
     pub dhcp: Vec<SocketAddr>,
     /// `ProxyDHCP` boot-server sockets (port 4011 by default); empty in full DHCP mode.
     pub proxy: Vec<SocketAddr>,
+    /// `DHCPv6` sockets (port 547 by default), one per specific IPv6 bind address.
+    pub dhcp6: Vec<SocketAddr>,
     /// TFTP listeners.
     pub tftp: Vec<SocketAddr>,
     /// HTTP listeners.
@@ -164,6 +172,7 @@ struct Plan {
     notes: Vec<String>,
     dhcp: Vec<(Ipv4Addr, UdpSocket)>,
     proxy: Vec<(Ipv4Addr, UdpSocket)>,
+    dhcp6: Vec<(Ipv6Addr, UdpSocket)>,
     tftp: Vec<UdpSocket>,
     http: Vec<TcpListener>,
 }
@@ -198,6 +207,7 @@ impl Plan {
             notes: Vec::new(),
             dhcp: Vec::new(),
             proxy: Vec::new(),
+            dhcp6: Vec::new(),
             tftp: Vec::new(),
             http: Vec::new(),
         };
@@ -215,7 +225,17 @@ impl Plan {
                         plan.proxy.push((v4, p));
                     }
                 }
-                _ => plan.notes.push(format!(
+                IpAddr::V6(v6) if !v6.is_unspecified() => {
+                    let d = bind_udp("DHCPv6", ip, ports.dhcp6, false)?;
+                    plan.addrs.dhcp6.push(d.local_addr()?);
+                    plan.dhcp6.push((v6, d));
+                    plan.notes
+                        .push(dhcp6::MULTICAST_NOTE.replace("{ip}", &ip.to_string()));
+                }
+                IpAddr::V6(_) => plan.notes.push(format!(
+                    "no DHCPv6 responder on {ip}: the boot URL needs a specific IPv6 address"
+                )),
+                IpAddr::V4(_) => plan.notes.push(format!(
                     "no DHCP responder on {ip}: the DHCPv4 responder needs a specific IPv4 \
                      address to advertise"
                 )),
@@ -328,6 +348,18 @@ impl RunningServer {
                     limiter: Arc::clone(&dhcp_limiter),
                 });
             }
+        }
+        let dhcp6_limiter = Arc::new(RateLimiter::from_limits(Arc::clone(&options.clock), limits));
+        for (ip, socket) in plan.dhcp6 {
+            let r = dhcp6::Responder::new(
+                Arc::clone(&shared),
+                socket,
+                ip,
+                config,
+                options.dhcp6_client_port,
+                Arc::clone(&dhcp6_limiter),
+            )?;
+            self.service("pxeserve-dhcp6", move || r.run())?;
         }
         let mut http_cfg = options.http;
         http_cfg.limits.max_head = limits.max_http_head_bytes;
