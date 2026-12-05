@@ -1,0 +1,66 @@
+[package]
+name = "pxekit-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+description = "cargo-fuzz targets for the pxekit parsers; not part of the main workspace and not built in CI"
+
+[package.metadata]
+cargo-fuzz = true
+
+# An empty table makes this its own workspace root: `crates/*` does not include it, `cargo test` at the
+# repository root never builds it, and CI (which runs at the root) never sees it.
+[workspace]
+
+[dependencies]
+# libfuzzer-sys is the glue cargo-fuzz requires: it supplies the `fuzz_target!` macro and links LLVM's
+# libFuzzer. It is the only external dependency and exists only here.
+libfuzzer-sys = "0.4"
+pxekit-dhcp = { path = "../crates/pxekit-dhcp" }
+pxekit-tftp = { path = "../crates/pxekit-tftp" }
+pxekit-http = { path = "../crates/pxekit-http" }
+pxekit-fixtures = { path = "../crates/pxekit-fixtures" }
+
+[[bin]]
+name = "dhcp4_message"
+path = "fuzz_targets/dhcp4_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dhcp6_message"
+path = "fuzz_targets/dhcp6_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pxe_option43"
+path = "fuzz_targets/pxe_option43.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tftp_packet"
+path = "fuzz_targets/tftp_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_request_head"
+path = "fuzz_targets/http_request_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fixture_parse"
+path = "fuzz_targets/fixture_parse.rs"
+test = false
+doc = false
+bench = false
