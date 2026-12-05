@@ -1,0 +1,449 @@
+//! Public-API tests for `pxeserve::config`.
+
+use std::fs;
+use std::io;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use pxeserve::config::{
+    ConfigError, DHCP_ACK_TEXT, Mode, RawConfig, Transport, bind_failure_message, full_dhcp_warning,
+};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// A scratch tree under the system temp directory, removed on drop.
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new() -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("pxeserve-cfg-{}-{n}", std::process::id()));
+        fs::create_dir_all(base.join("root").join("boot")).unwrap();
+        fs::create_dir_all(base.join("logs")).unwrap();
+        fs::write(base.join("root").join("pxelinux.0"), b"x").unwrap();
+        fs::write(base.join("root").join("boot").join("bootx64.efi"), b"y").unwrap();
+        Self(base)
+    }
+    fn root(&self) -> PathBuf {
+        self.0.join("root")
+    }
+    fn logs(&self) -> PathBuf {
+        self.0.join("logs")
+    }
+    /// Config text with a valid root and one bind; `extra` is appended.
+    fn text(&self, extra: &str) -> String {
+        format!(
+            "bind = 192.168.50.1\nroot = {}\n{extra}",
+            self.root().display()
+        )
+    }
+    fn raw(&self, extra: &str) -> RawConfig {
+        RawConfig::parse(&self.text(extra), "test").unwrap()
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn err_of(raw: &RawConfig) -> ConfigError {
+    raw.validate().expect_err("expected a validation error")
+}
+
+fn msg(e: &ConfigError) -> String {
+    e.to_string()
+}
+
+#[test]
+fn minimal_config_validates_with_defaults() {
+    let t = Tree::new();
+    let c = t.raw("").validate().unwrap();
+    assert_eq!(c.binds, vec!["192.168.50.1".parse::<IpAddr>().unwrap()]);
+    assert_eq!(c.mode, Mode::ProxyDhcp);
+    assert_eq!(
+        (
+            c.ports.dhcp,
+            c.ports.dhcp_client,
+            c.ports.tftp,
+            c.ports.proxy,
+            c.ports.http
+        ),
+        (67, 68, 69, 4011, 80)
+    );
+    assert!(c.log_file.is_none());
+    assert!(c.dhcp_warning().is_none());
+}
+
+#[test]
+fn no_bind_refuses_to_start() {
+    let t = Tree::new();
+    let raw = RawConfig::parse(&format!("root = {}\n", t.root().display()), "t").unwrap();
+    assert_eq!(err_of(&raw), ConfigError::NoBind);
+    assert!(msg(&ConfigError::NoBind).contains("bind"));
+}
+
+#[test]
+fn wildcard_needs_explicit_flag() {
+    let t = Tree::new();
+    for w in ["0.0.0.0", "::"] {
+        let text = format!("bind = {w}\nroot = {}\n", t.root().display());
+        let raw = RawConfig::parse(&text, "t").unwrap();
+        let e = err_of(&raw);
+        assert!(matches!(e, ConfigError::WildcardNotAllowed { .. }), "{e}");
+        assert!(msg(&e).contains("--allow-wildcard"));
+        let allowed = RawConfig::parse(&format!("allow_wildcard = true\n{text}"), "t").unwrap();
+        assert!(allowed.validate().unwrap().allow_wildcard);
+    }
+}
+
+#[test]
+fn bind_must_be_an_ip_not_a_name_or_duplicate() {
+    let t = Tree::new();
+    let mut raw = t.raw("");
+    raw.bind = vec!["eth0".to_owned()];
+    assert!(msg(&err_of(&raw)).contains("`bind`"));
+    raw.bind = vec!["10.0.0.1".to_owned(), "10.0.0.1".to_owned()];
+    assert!(matches!(err_of(&raw), ConfigError::DuplicateKey { .. }));
+    raw.bind = vec!["224.0.0.1".to_owned()];
+    assert!(msg(&err_of(&raw)).contains("multicast"));
+}
+
+#[test]
+fn full_dhcp_needs_mode_ack_and_switch() {
+    let t = Tree::new();
+    // mode alone
+    let mut raw = t.raw("mode = dhcp\nswitch = LabSwitch\n");
+    let e = err_of(&raw);
+    assert!(msg(&e).contains("i-am-the-only-dhcp-server"), "{e}");
+    // wrong ack
+    raw.dhcp_ack = Some("yes".to_owned());
+    assert!(matches!(err_of(&raw), ConfigError::DhcpGuard { .. }));
+    // right ack, no switch
+    let mut no_switch = t.raw("mode = dhcp\n");
+    no_switch.dhcp_ack = Some(DHCP_ACK_TEXT.to_owned());
+    assert!(msg(&err_of(&no_switch)).contains("`switch`"));
+    // all present
+    raw.dhcp_ack = Some(DHCP_ACK_TEXT.to_owned());
+    let c = raw.validate().unwrap();
+    assert_eq!(
+        c.mode,
+        Mode::Dhcp {
+            switch: "LabSwitch".to_owned()
+        }
+    );
+    let warning = c.dhcp_warning().unwrap();
+    assert!(warning.contains("WARNING") && warning.contains("LabSwitch"));
+    assert_eq!(warning, full_dhcp_warning("LabSwitch"));
+    let start = c.startup_message();
+    assert!(start.contains("FULL DHCP") && start.contains("192.168.50.1"));
+}
+
+#[test]
+fn ack_without_dhcp_mode_is_refused_and_wildcard_dhcp_too() {
+    let t = Tree::new();
+    let mut raw = t.raw("");
+    raw.dhcp_ack = Some(DHCP_ACK_TEXT.to_owned());
+    assert!(matches!(err_of(&raw), ConfigError::DhcpGuard { .. }));
+    let mut w = t.raw("mode = dhcp\nswitch = S\nallow_wildcard = true\n");
+    w.bind = vec!["0.0.0.0".to_owned()];
+    w.dhcp_ack = Some(DHCP_ACK_TEXT.to_owned());
+    assert!(msg(&err_of(&w)).contains("wildcard"));
+}
+
+#[test]
+fn ack_text_cannot_come_from_a_file() {
+    let e = RawConfig::parse("i_am_the_only_dhcp_server = x\n", "t").unwrap_err();
+    assert!(matches!(e, ConfigError::UnknownKey { .. }));
+}
+
+#[test]
+fn unknown_mode_is_named() {
+    let t = Tree::new();
+    let e = err_of(&t.raw("mode = turbo\n"));
+    assert!(msg(&e).contains("`mode`"));
+}
+
+#[test]
+fn proxy_startup_message_states_mode_and_interface() {
+    let t = Tree::new();
+    let c = t.raw("switch = LabSwitch\n").validate().unwrap();
+    let s = c.startup_message();
+    assert!(s.contains("ProxyDHCP"), "{s}");
+    assert!(s.contains("192.168.50.1") && s.contains("LabSwitch"), "{s}");
+}
+
+#[test]
+fn ports_are_configurable_and_checked() {
+    let t = Tree::new();
+    let c = t
+        .raw("[ports]\ndhcp = 6767\ndhcp_client = 6868\ntftp = 6969\nproxy = 4012\nhttp = 8080\n")
+        .validate()
+        .unwrap();
+    assert_eq!(
+        (
+            c.ports.dhcp,
+            c.ports.dhcp_client,
+            c.ports.tftp,
+            c.ports.proxy,
+            c.ports.http
+        ),
+        (6767, 6868, 6969, 4012, 8080)
+    );
+    for bad in ["0", "65536", "-1", "abc"] {
+        let e = err_of(&t.raw(&format!("[ports]\ntftp = {bad}\n")));
+        assert!(msg(&e).contains("ports.tftp"), "{bad}: {e}");
+    }
+    // UDP collision names the second key; TCP may equal a UDP number.
+    let e = err_of(&t.raw("[ports]\ntftp = 67\n"));
+    assert!(
+        msg(&e).contains("ports.tftp") && msg(&e).contains("ports.dhcp"),
+        "{e}"
+    );
+    assert!(t.raw("[ports]\nhttp = 69\n").validate().is_ok());
+}
+
+#[test]
+fn unknown_keys_sections_and_duplicates_are_errors_naming_the_key() {
+    let e = RawConfig::parse("rooot = x\n", "t").unwrap_err();
+    assert_eq!(
+        e,
+        ConfigError::UnknownKey {
+            key: "rooot".into()
+        }
+    );
+    assert!(msg(&e).contains("rooot"));
+    let e = RawConfig::parse("[ports]\nftp = 21\n", "t").unwrap_err();
+    assert!(msg(&e).contains("ports.ftp"));
+    let e = RawConfig::parse("[nope]\n", "t").unwrap_err();
+    assert!(matches!(e, ConfigError::UnknownSection { .. }));
+    let e = RawConfig::parse("root = a\nroot = b\n", "t").unwrap_err();
+    assert!(msg(&e).contains("`root`"));
+    let e = RawConfig::parse("[arch]\n7 = a\n7 = b\n", "t").unwrap_err();
+    assert!(msg(&e).contains("arch.7"));
+    let e = RawConfig::parse("[ports]\ntftp = 1\ntftp = 2\n", "t").unwrap_err();
+    assert!(msg(&e).contains("ports.tftp"));
+}
+
+#[test]
+fn syntax_errors_carry_line_numbers() {
+    for (text, line) in [
+        ("root = a\njunk\n", 2),
+        ("[ports\n", 1),
+        ("\n\n= v\n", 3),
+        ("root =\n", 1),
+    ] {
+        let e = RawConfig::parse(text, "f.conf").unwrap_err();
+        assert!(
+            matches!(&e, ConfigError::Syntax { line: l, .. } if *l == line),
+            "{text}: {e}"
+        );
+        assert!(msg(&e).starts_with(&format!("f.conf:{line}:")));
+    }
+}
+
+#[test]
+fn comments_blank_lines_and_hash_in_values() {
+    let raw = RawConfig::parse("# c\n; c\n\n root = D:\\a#b \n", "t").unwrap();
+    assert_eq!(raw.root.as_deref(), Some("D:\\a#b"));
+}
+
+#[test]
+fn root_is_required_and_must_be_a_directory() {
+    let t = Tree::new();
+    let raw = RawConfig::parse("bind = 10.0.0.1\n", "t").unwrap();
+    assert!(matches!(err_of(&raw), ConfigError::Missing { .. }));
+    let missing = t.0.join("nope");
+    let raw = RawConfig::parse(
+        &format!("bind = 10.0.0.1\nroot = {}\n", missing.display()),
+        "t",
+    )
+    .unwrap();
+    let e = err_of(&raw);
+    assert!(matches!(e, ConfigError::PathMissing { .. }));
+    assert!(msg(&e).contains("`root`"));
+    let file = t.root().join("pxelinux.0");
+    let raw = RawConfig::parse(
+        &format!("bind = 10.0.0.1\nroot = {}\n", file.display()),
+        "t",
+    )
+    .unwrap();
+    assert!(matches!(err_of(&raw), ConfigError::PathMissing { .. }));
+}
+
+#[test]
+fn log_file_must_be_outside_root() {
+    let t = Tree::new();
+    let ok = t.logs().join("a.log");
+    let c = t
+        .raw(&format!("log_file = {}\n", ok.display()))
+        .validate()
+        .unwrap();
+    assert!(c.log_file.unwrap().ends_with("a.log"));
+    for inside in [
+        t.root().join("a.log"),
+        t.root().join("boot").join("a.log"),
+        t.root().join("boot").join("..").join("a.log"),
+    ] {
+        let e = err_of(&t.raw(&format!("log_file = {}\n", inside.display())));
+        assert!(matches!(e, ConfigError::LogInsideRoot { .. }), "{e}");
+        assert!(msg(&e).contains("log_file"));
+    }
+    // A missing directory is an error too.
+    let e = err_of(&t.raw(&format!(
+        "log_file = {}\n",
+        t.0.join("gone").join("a.log").display()
+    )));
+    assert!(matches!(e, ConfigError::PathMissing { .. }));
+}
+
+#[test]
+fn arch_entries_must_name_existing_files_inside_the_root() {
+    let t = Tree::new();
+    let c = t
+        .raw("[arch]\n0 = pxelinux.0\n7 = boot/bootx64.efi\n")
+        .validate()
+        .unwrap();
+    assert_eq!(c.boot_files[&0].name, "pxelinux.0");
+    assert!(c.boot_files[&7].path.is_file());
+
+    let e = err_of(&t.raw("[arch]\n7 = missing.efi\n"));
+    assert!(matches!(e, ConfigError::PathMissing { .. }));
+    assert!(msg(&e).contains("arch.7"));
+
+    // A directory is not a boot file.
+    assert!(msg(&err_of(&t.raw("[arch]\n7 = boot\n"))).contains("arch.7"));
+    for escape in ["../logs/x", "/etc/passwd", "boot/../pxelinux.0", "C:/x"] {
+        let e = err_of(&t.raw(&format!("[arch]\n7 = {escape}\n")));
+        assert!(msg(&e).contains("arch.7"), "{escape}: {e}");
+    }
+    for bad in ["x", "-1", "65536", ""] {
+        let mut raw = t.raw("");
+        raw.arch = vec![(bad.to_owned(), "pxelinux.0".to_owned())];
+        assert!(msg(&err_of(&raw)).contains(&format!("arch.{bad}")), "{bad}");
+    }
+}
+
+#[test]
+fn arch_numbers_equal_after_parsing_are_duplicates() {
+    let t = Tree::new();
+    let mut raw = t.raw("");
+    raw.arch = vec![
+        ("7".to_owned(), "pxelinux.0".to_owned()),
+        ("07".to_owned(), "pxelinux.0".to_owned()),
+    ];
+    assert!(matches!(err_of(&raw), ConfigError::DuplicateKey { .. }));
+}
+
+#[test]
+fn http_boot_urls_are_separate_and_checked() {
+    let t = Tree::new();
+    let c = t
+        .raw("[http_boot]\n7 = http://192.168.50.1/boot/bootx64.efi\n")
+        .validate()
+        .unwrap();
+    assert_eq!(c.http_boot_urls[&7], "http://192.168.50.1/boot/bootx64.efi");
+    assert!(c.boot_files.is_empty());
+    for bad in [
+        "https://h/x",
+        "ftp://h/x",
+        "h/x",
+        "http:///x",
+        "http://h/a b",
+    ] {
+        let e = err_of(&t.raw(&format!("[http_boot]\n7 = {bad}\n")));
+        assert!(msg(&e).contains("http_boot.7"), "{bad}: {e}");
+        if bad.starts_with("https") {
+            assert!(msg(&e).contains("HTTPS"), "{e}");
+        }
+    }
+}
+
+#[test]
+fn limits_pass_through_raw_and_in_order() {
+    let t = Tree::new();
+    let c = t
+        .raw("[limits]\nb = 2\na = hello world\n")
+        .validate()
+        .unwrap();
+    assert_eq!(
+        c.limits,
+        vec![("b".into(), "2".into()), ("a".into(), "hello world".into())]
+    );
+}
+
+#[test]
+fn bad_bool_is_named() {
+    let t = Tree::new();
+    assert!(msg(&err_of(&t.raw("allow_wildcard = maybe\n"))).contains("allow_wildcard"));
+}
+
+#[test]
+fn merge_lets_the_command_line_win() {
+    let t = Tree::new();
+    let mut file = t.raw("[ports]\ntftp = 6969\n[arch]\n0 = pxelinux.0\n");
+    let mut cli = RawConfig {
+        bind: vec!["10.9.9.9".to_owned()],
+        ..RawConfig::default()
+    };
+    cli.ports.insert("tftp".to_owned(), "7070".to_owned());
+    cli.arch
+        .push(("0".to_owned(), "boot/bootx64.efi".to_owned()));
+    file.merge(cli);
+    let c = file.validate().unwrap();
+    assert_eq!(c.binds, vec!["10.9.9.9".parse::<IpAddr>().unwrap()]);
+    assert_eq!(c.ports.tftp, 7070);
+    assert_eq!(c.boot_files[&0].name, "boot/bootx64.efi");
+}
+
+#[test]
+fn from_file_reports_io_and_reads_text() {
+    let t = Tree::new();
+    let e = RawConfig::from_file(&t.0.join("absent.conf")).unwrap_err();
+    assert!(matches!(e, ConfigError::Io { .. }));
+    let p = t.0.join("ok.conf");
+    fs::write(&p, t.text("")).unwrap();
+    assert!(RawConfig::from_file(&p).unwrap().validate().is_ok());
+}
+
+#[test]
+fn bind_failure_message_names_port_and_causes() {
+    let addr: IpAddr = "192.168.50.1".parse().unwrap();
+    let in_use = io::Error::from(io::ErrorKind::AddrInUse);
+    let m = bind_failure_message("TFTP", Transport::Udp, addr, 69, &in_use);
+    assert!(
+        m.contains("UDP 192.168.50.1:69") && m.contains("TFTP"),
+        "{m}"
+    );
+    assert!(m.contains("another") && m.contains("service"), "{m}");
+    let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+    let m = bind_failure_message("HTTP", Transport::Tcp, addr, 80, &denied);
+    assert!(m.contains("TCP") && m.contains("Windows firewall"), "{m}");
+    let other = io::Error::other("x");
+    assert!(bind_failure_message("DHCP", Transport::Udp, addr, 67, &other).contains("67"));
+}
+
+#[test]
+fn garbage_never_panics() {
+    let samples = [
+        "",
+        "=",
+        "[",
+        "[]",
+        "]=[",
+        "\0\0\0",
+        "a=b=c",
+        "[ports]\n[ports]\n",
+        "bind = \u{feff}",
+        "root = é\n[arch]\n999999999999999999999 = x\n",
+        "\r\n\r\n",
+    ];
+    for s in samples {
+        if let Ok(raw) = RawConfig::parse(s, "g") {
+            let _ = raw.validate();
+        }
+    }
+    let _ = Path::new("");
+}

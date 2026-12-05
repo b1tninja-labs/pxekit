@@ -1,1 +1,263 @@
-//! The `cli` module of pxeserve (skeleton; filled in by its owning change).
+//! Hand-written command-line parsing for `pxeserve` (std only, no argument-parser dependency).
+//!
+//! Options take their value as the next argument or as `--name=value`. Command-line settings are
+//! overlaid on the config file ([`crate::config::RawConfig::merge`]), so a flag wins over the file.
+//! Parsing only collects text; every check on the values happens in
+//! [`crate::config::RawConfig::validate`], before any socket is opened.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use crate::config::{Config, ConfigError, DHCP_ACK_TEXT, RawConfig};
+
+/// A command-line error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliError {
+    /// An option this program does not have.
+    UnknownOption(String),
+    /// An option that needs a value was last, or the value was empty.
+    MissingValue(String),
+    /// A flag that takes no value was given one (`--allow-wildcard=...`).
+    UnexpectedValue(String),
+    /// A positional argument; there are none.
+    UnexpectedArgument(String),
+    /// An option that may be given once was repeated.
+    Repeated(String),
+    /// A `KEY=VALUE` option without an `=`.
+    BadPair {
+        /// The option.
+        option: String,
+        /// The text given.
+        value: String,
+    },
+    /// An argument that is not valid Unicode.
+    NotUnicode,
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownOption(o) => write!(f, "unknown option `{o}` (see --help)"),
+            Self::MissingValue(o) => write!(f, "option `{o}` needs a value"),
+            Self::UnexpectedValue(o) => write!(f, "option `{o}` takes no value"),
+            Self::UnexpectedArgument(a) => write!(f, "unexpected argument `{a}` (see --help)"),
+            Self::Repeated(o) => write!(f, "option `{o}` was given more than once"),
+            Self::BadPair { option, value } => {
+                write!(f, "option `{option}`: expected KEY=VALUE, got `{value}`")
+            }
+            Self::NotUnicode => write!(f, "an argument is not valid Unicode"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+/// What the command line asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Print the usage text and exit successfully.
+    Help,
+    /// Validate the configuration and run.
+    Run(Box<Invocation>),
+}
+
+/// A parsed command line that wants the server run.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Invocation {
+    /// The `--config` file, when given.
+    pub config_path: Option<PathBuf>,
+    /// Settings from flags, overlaid on the file.
+    pub overrides: RawConfig,
+}
+
+impl Invocation {
+    /// Read the config file (when named), overlay the flags and validate the result.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ConfigError`]; nothing has been bound when this returns.
+    pub fn into_config(self) -> Result<Config, ConfigError> {
+        let mut raw = match &self.config_path {
+            Some(path) => RawConfig::from_file(path)?,
+            None => RawConfig::default(),
+        };
+        raw.merge(self.overrides);
+        raw.validate()
+    }
+}
+
+/// The usage text.
+#[must_use]
+pub fn usage() -> String {
+    format!(
+        "\
+pxeserve: lab network-boot server
+
+usage: pxeserve [--config FILE] --bind IP [--bind IP ...] --root DIR [options]
+
+addresses (nothing is bound unless named):
+  --bind IP                     bind this interface address (repeatable)
+  --allow-wildcard              permit 0.0.0.0 or :: as a bind address
+
+DHCP mode (default: ProxyDHCP, which never competes with a real DHCP server):
+  --mode proxydhcp|dhcp         answer as the DHCP server only with `dhcp`
+  --switch NAME                 the switch or interface the lab runs on (needed for dhcp)
+  --i-am-the-only-dhcp-server TEXT
+                                required for --mode dhcp; TEXT must be exactly
+                                {DHCP_ACK_TEXT}
+
+files:
+  --root DIR                    directory to serve (must exist)
+  --log-file FILE               log file (must be outside the root)
+  --arch N=FILE                 boot file for client architecture N, relative to the root
+  --http-boot-url N=URL         HTTP-boot URL for client architecture N
+  --limit KEY=VALUE             pass a limit through to the limits module
+
+ports:
+  --dhcp-port N (67)  --dhcp-client-port N (68)  --tftp-port N (69)
+  --proxy-port N (4011)  --http-port N (80, TCP)
+
+other:
+  --config FILE                 read key = value settings from FILE; flags override it
+  -h, --help                    print this text
+"
+    )
+}
+
+const VALUE_OPTIONS: [&str; 15] = [
+    "config",
+    "bind",
+    "mode",
+    "switch",
+    "i-am-the-only-dhcp-server",
+    "root",
+    "log-file",
+    "arch",
+    "http-boot-url",
+    "limit",
+    "dhcp-port",
+    "dhcp-client-port",
+    "tftp-port",
+    "proxy-port",
+    "http-port",
+];
+
+/// Parse the arguments after the program name.
+///
+/// # Errors
+///
+/// A [`CliError`] for any option or shape this program does not accept. Values are not checked here.
+pub fn parse<I>(args: I) -> Result<Command, CliError>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = args.into_iter();
+    let mut inv = Invocation::default();
+    while let Some(arg) = args.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(Command::Help);
+        }
+        let Some(body) = arg.strip_prefix("--") else {
+            return Err(if arg.starts_with('-') && arg.len() > 1 {
+                CliError::UnknownOption(arg)
+            } else {
+                CliError::UnexpectedArgument(arg)
+            });
+        };
+        let (name, inline) = match body.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_owned())),
+            None => (body, None),
+        };
+        let option = format!("--{name}");
+        if name == "allow-wildcard" {
+            if inline.is_some() {
+                return Err(CliError::UnexpectedValue(option));
+            }
+            if inv
+                .overrides
+                .allow_wildcard
+                .replace("true".to_owned())
+                .is_some()
+            {
+                return Err(CliError::Repeated(option));
+            }
+            continue;
+        }
+        if !VALUE_OPTIONS.contains(&name) {
+            return Err(CliError::UnknownOption(option));
+        }
+        let value = match inline {
+            Some(v) => v,
+            None => args
+                .next()
+                .ok_or_else(|| CliError::MissingValue(option.clone()))?,
+        };
+        if value.is_empty() {
+            return Err(CliError::MissingValue(option));
+        }
+        apply(&mut inv, name, &option, value)?;
+    }
+    Ok(Command::Run(Box::new(inv)))
+}
+
+fn single(slot: &mut Option<String>, option: &str, value: String) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(CliError::Repeated(option.to_owned()));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn pair(list: &mut Vec<(String, String)>, option: &str, value: &str) -> Result<(), CliError> {
+    let bad = || CliError::BadPair {
+        option: option.to_owned(),
+        value: value.to_owned(),
+    };
+    let (k, v) = value.split_once('=').ok_or_else(bad)?;
+    let (k, v) = (k.trim(), v.trim());
+    if k.is_empty() || v.is_empty() {
+        return Err(bad());
+    }
+    if list.iter().any(|(key, _)| key == k) {
+        return Err(CliError::Repeated(format!("{option} {k}")));
+    }
+    list.push((k.to_owned(), v.to_owned()));
+    Ok(())
+}
+
+fn port(inv: &mut Invocation, option: &str, key: &str, value: String) -> Result<(), CliError> {
+    if inv.overrides.ports.insert(key.to_owned(), value).is_some() {
+        return Err(CliError::Repeated(option.to_owned()));
+    }
+    Ok(())
+}
+
+fn apply(inv: &mut Invocation, name: &str, option: &str, value: String) -> Result<(), CliError> {
+    let o = &mut inv.overrides;
+    match name {
+        "config" => {
+            if inv.config_path.replace(PathBuf::from(value)).is_some() {
+                return Err(CliError::Repeated(option.to_owned()));
+            }
+            Ok(())
+        }
+        "bind" => {
+            o.bind.push(value);
+            Ok(())
+        }
+        "mode" => single(&mut o.mode, option, value),
+        "switch" => single(&mut o.switch, option, value),
+        "i-am-the-only-dhcp-server" => single(&mut o.dhcp_ack, option, value),
+        "root" => single(&mut o.root, option, value),
+        "log-file" => single(&mut o.log_file, option, value),
+        "arch" => pair(&mut o.arch, option, &value),
+        "http-boot-url" => pair(&mut o.http_boot, option, &value),
+        "limit" => pair(&mut o.limits, option, &value),
+        "dhcp-port" => port(inv, option, "dhcp", value),
+        "dhcp-client-port" => port(inv, option, "dhcp_client", value),
+        "tftp-port" => port(inv, option, "tftp", value),
+        "proxy-port" => port(inv, option, "proxy", value),
+        "http-port" => port(inv, option, "http", value),
+        _ => Err(CliError::UnknownOption(option.to_owned())),
+    }
+}

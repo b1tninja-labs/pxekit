@@ -1,1 +1,895 @@
-//! The `config` module of pxeserve (skeleton; filled in by its owning change).
+//! Configuration of `pxeserve`: parsing, merging and validation, all before any socket is opened.
+//!
+//! # Format
+//!
+//! The file format is a tiny hand-written `key = value` line format with `[section]` headers. TOML was
+//! not adopted (owner decision D8) to avoid a parser dependency; this crate has no third-party
+//! dependency. Rules:
+//!
+//! - Blank lines and lines starting with `#` or `;` are ignored. There are no inline comments, because
+//!   Windows paths may contain `#` and `;`.
+//! - Keys before the first section header are top-level keys. `[ports]`, `[arch]`, `[http_boot]` and
+//!   `[limits]` are the only sections.
+//! - A key may appear once, except `bind`, which may repeat (one address per line).
+//! - Values are taken verbatim after trimming; there is no quoting.
+//!
+//! ```text
+//! root = D:\lab\tftproot
+//! log_file = D:\lab\pxeserve.log
+//! bind = 192.168.50.1
+//! mode = proxydhcp
+//!
+//! [ports]
+//! tftp = 69
+//!
+//! [arch]
+//! 0 = pxelinux.0
+//! 7 = boot\bootx64.efi
+//!
+//! [http_boot]
+//! 7 = http://192.168.50.1/boot/bootx64.efi
+//!
+//! [limits]
+//! max_tftp_transfers = 8
+//! ```
+//!
+//! Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `mode`, `switch`. Full DHCP is
+//! acknowledged only on the command line (`--i-am-the-only-dhcp-server`), never in a file, so a copied
+//! config cannot switch a lab server into answering as the DHCP server.
+//!
+//! The `[arch]` keys are client architecture numbers (`u16`) as they appear in DHCP option 93. This
+//! crate carries no table of those numbers: they come from the config text, so the file is the record.
+//! The `[limits]` section is passed through as raw key/value pairs for the limits module.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::net::IpAddr;
+use std::path::{Component, Path, PathBuf};
+
+/// The exact acknowledgement text `--i-am-the-only-dhcp-server` must carry for full DHCP mode.
+pub const DHCP_ACK_TEXT: &str = "no-other-dhcp-server-on-this-switch";
+
+/// Default DHCP server port (67).
+pub const DEFAULT_DHCP_PORT: u16 = 67;
+/// Default DHCP client port (68).
+pub const DEFAULT_DHCP_CLIENT_PORT: u16 = 68;
+/// Default TFTP port (69).
+pub const DEFAULT_TFTP_PORT: u16 = 69;
+/// Default `ProxyDHCP` boot-server port (4011).
+pub const DEFAULT_PROXY_PORT: u16 = 4011;
+/// Default HTTP boot TCP port (80).
+pub const DEFAULT_HTTP_PORT: u16 = 80;
+
+/// A configuration error. `Display` names the offending key where there is one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// A line is neither blank, a comment, a section header nor `key = value`.
+    Syntax {
+        /// Where the line came from.
+        source: String,
+        /// One-based line number.
+        line: usize,
+        /// What is wrong.
+        reason: String,
+    },
+    /// A key that no section defines.
+    UnknownKey {
+        /// The full key, `section.key` or `key`.
+        key: String,
+    },
+    /// A section header that is not one of the known sections.
+    UnknownSection {
+        /// The header text.
+        section: String,
+    },
+    /// A key given more than once.
+    DuplicateKey {
+        /// The full key.
+        key: String,
+    },
+    /// A value that does not parse or is out of range.
+    InvalidValue {
+        /// The full key.
+        key: String,
+        /// The value as given.
+        value: String,
+        /// Why it was rejected.
+        reason: String,
+    },
+    /// A required key is absent.
+    Missing {
+        /// The full key.
+        key: String,
+        /// What to do about it.
+        hint: String,
+    },
+    /// No address named: refuse to start.
+    NoBind,
+    /// A wildcard address without `--allow-wildcard`.
+    WildcardNotAllowed {
+        /// The key (`bind`).
+        key: String,
+        /// The address.
+        addr: IpAddr,
+    },
+    /// A path that must exist does not (or is the wrong kind).
+    PathMissing {
+        /// The full key.
+        key: String,
+        /// The path as resolved.
+        path: PathBuf,
+        /// What was expected.
+        expected: &'static str,
+    },
+    /// A path escapes the served root where it must stay inside.
+    PathEscapesRoot {
+        /// The full key.
+        key: String,
+        /// The offending path as given.
+        path: String,
+    },
+    /// The log file lies inside the served root, where a guest could fetch it.
+    LogInsideRoot {
+        /// The log path.
+        path: PathBuf,
+        /// The root.
+        root: PathBuf,
+    },
+    /// Full DHCP was requested without all its guards, or the guard is inconsistent.
+    DhcpGuard {
+        /// The full key concerned.
+        key: String,
+        /// What is wrong.
+        reason: String,
+    },
+    /// A configuration file could not be read.
+    Io {
+        /// The path.
+        path: PathBuf,
+        /// The system message.
+        message: String,
+    },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax {
+                source,
+                line,
+                reason,
+            } => write!(f, "{source}:{line}: {reason}"),
+            Self::UnknownKey { key } => write!(f, "unknown key `{key}`"),
+            Self::UnknownSection { section } => write!(f, "unknown section `[{section}]`"),
+            Self::DuplicateKey { key } => write!(f, "key `{key}` is set more than once"),
+            Self::InvalidValue { key, value, reason } => {
+                write!(f, "key `{key}`: invalid value `{value}`: {reason}")
+            }
+            Self::Missing { key, hint } => write!(f, "key `{key}` is required: {hint}"),
+            Self::NoBind => write!(
+                f,
+                "key `bind`: no address named; pxeserve binds only what it is told to \
+                 (give --bind <ip> or `bind = <ip>`)"
+            ),
+            Self::WildcardNotAllowed { key, addr } => write!(
+                f,
+                "key `{key}`: `{addr}` is a wildcard address; it listens on every interface, \
+                 so it needs --allow-wildcard (or `allow_wildcard = true`)"
+            ),
+            Self::PathMissing {
+                key,
+                path,
+                expected,
+            } => write!(f, "key `{key}`: {} is not {expected}", path.display()),
+            Self::PathEscapesRoot { key, path } => write!(
+                f,
+                "key `{key}`: `{path}` must be a relative path inside the root \
+                 (no `..`, no drive or leading slash)"
+            ),
+            Self::LogInsideRoot { path, root } => write!(
+                f,
+                "key `log_file`: {} is inside the served root {}; a guest could download the log",
+                path.display(),
+                root.display()
+            ),
+            Self::DhcpGuard { key, reason } => write!(f, "key `{key}`: {reason}"),
+            Self::Io { path, message } => write!(f, "cannot read {}: {message}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// How the server answers DHCP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    /// Answer only the PXE part, beside the real DHCP server. The default.
+    ProxyDhcp,
+    /// Answer as the DHCP server on the named switch or interface.
+    Dhcp {
+        /// The named switch or interface the operator vouches for.
+        switch: String,
+    },
+}
+
+/// The configured port numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ports {
+    /// UDP, DHCP server port (67).
+    pub dhcp: u16,
+    /// UDP, DHCP client port (68).
+    pub dhcp_client: u16,
+    /// UDP, TFTP (69).
+    pub tftp: u16,
+    /// UDP, `ProxyDHCP` boot server (4011).
+    pub proxy: u16,
+    /// TCP, HTTP boot (80).
+    pub http: u16,
+}
+
+impl Default for Ports {
+    fn default() -> Self {
+        Self {
+            dhcp: DEFAULT_DHCP_PORT,
+            dhcp_client: DEFAULT_DHCP_CLIENT_PORT,
+            tftp: DEFAULT_TFTP_PORT,
+            proxy: DEFAULT_PROXY_PORT,
+            http: DEFAULT_HTTP_PORT,
+        }
+    }
+}
+
+/// A boot file entry of the architecture table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootFile {
+    /// The name as written, relative to the root; this is what is sent to clients.
+    pub name: String,
+    /// The file on disk (root joined with the name); it existed at validation time.
+    pub path: PathBuf,
+}
+
+/// A fully validated configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// The addresses to bind, non-empty.
+    pub binds: Vec<IpAddr>,
+    /// Whether wildcard addresses were explicitly allowed.
+    pub allow_wildcard: bool,
+    /// `ProxyDHCP` (default) or full DHCP.
+    pub mode: Mode,
+    /// The named switch or interface, when given (required for full DHCP).
+    pub switch: Option<String>,
+    /// The served root, an existing directory (canonical).
+    pub root: PathBuf,
+    /// The log file, outside the root, when configured.
+    pub log_file: Option<PathBuf>,
+    /// Port numbers.
+    pub ports: Ports,
+    /// Client architecture number to boot file.
+    pub boot_files: BTreeMap<u16, BootFile>,
+    /// Client architecture number to HTTP-boot URL.
+    pub http_boot_urls: BTreeMap<u16, String>,
+    /// Raw `[limits]` pairs in file order, interpreted by the limits module.
+    pub limits: Vec<(String, String)>,
+}
+
+/// An unvalidated configuration: text values exactly as given by file or command line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawConfig {
+    /// `bind` values, in order.
+    pub bind: Vec<String>,
+    /// `allow_wildcard`.
+    pub allow_wildcard: Option<String>,
+    /// `mode`.
+    pub mode: Option<String>,
+    /// `switch`.
+    pub switch: Option<String>,
+    /// The acknowledgement text (command line only).
+    pub dhcp_ack: Option<String>,
+    /// `root`.
+    pub root: Option<String>,
+    /// `log_file`.
+    pub log_file: Option<String>,
+    /// `[ports]` values by key (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`).
+    pub ports: BTreeMap<String, String>,
+    /// `[arch]` entries in order.
+    pub arch: Vec<(String, String)>,
+    /// `[http_boot]` entries in order.
+    pub http_boot: Vec<(String, String)>,
+    /// `[limits]` entries in order.
+    pub limits: Vec<(String, String)>,
+}
+
+const PORT_KEYS: [&str; 5] = ["dhcp", "dhcp_client", "tftp", "proxy", "http"];
+
+fn once(slot: &mut Option<String>, key: &str, value: &str) -> Result<(), ConfigError> {
+    if slot.is_some() {
+        return Err(ConfigError::DuplicateKey {
+            key: key.to_owned(),
+        });
+    }
+    *slot = Some(value.to_owned());
+    Ok(())
+}
+
+fn push_unique(
+    list: &mut Vec<(String, String)>,
+    section: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), ConfigError> {
+    if list.iter().any(|(k, _)| k == key) {
+        return Err(ConfigError::DuplicateKey {
+            key: format!("{section}.{key}"),
+        });
+    }
+    list.push((key.to_owned(), value.to_owned()));
+    Ok(())
+}
+
+impl RawConfig {
+    /// Parse config text. `source` names the text in syntax errors (a file name, say).
+    ///
+    /// # Errors
+    ///
+    /// Syntax errors, unknown sections or keys and duplicate keys; nothing is read from disk.
+    pub fn parse(text: &str, source: &str) -> Result<Self, ConfigError> {
+        let mut raw = Self::default();
+        let mut section = String::new();
+        for (index, line) in text.lines().enumerate() {
+            let line_no = index + 1;
+            let syntax = |reason: &str| ConfigError::Syntax {
+                source: source.to_owned(),
+                line: line_no,
+                reason: reason.to_owned(),
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix('[') {
+                let Some(name) = rest.strip_suffix(']') else {
+                    return Err(syntax("section header is missing `]`"));
+                };
+                let name = name.trim();
+                if !matches!(name, "ports" | "arch" | "http_boot" | "limits") {
+                    return Err(ConfigError::UnknownSection {
+                        section: name.to_owned(),
+                    });
+                }
+                name.clone_into(&mut section);
+                continue;
+            }
+            let Some((key, value)) = trimmed.split_once('=') else {
+                return Err(syntax("expected `key = value`"));
+            };
+            let (key, value) = (key.trim(), value.trim());
+            if key.is_empty() {
+                return Err(syntax("empty key"));
+            }
+            if value.is_empty() {
+                return Err(syntax("empty value"));
+            }
+            raw.set(&section, key, value)?;
+        }
+        Ok(raw)
+    }
+
+    fn set(&mut self, section: &str, key: &str, value: &str) -> Result<(), ConfigError> {
+        match (section, key) {
+            ("", "bind") => self.bind.push(value.to_owned()),
+            ("", "allow_wildcard") => once(&mut self.allow_wildcard, key, value)?,
+            ("", "mode") => once(&mut self.mode, key, value)?,
+            ("", "switch") => once(&mut self.switch, key, value)?,
+            ("", "root") => once(&mut self.root, key, value)?,
+            ("", "log_file") => once(&mut self.log_file, key, value)?,
+            ("ports", k) if PORT_KEYS.contains(&k) => {
+                if self.ports.insert(k.to_owned(), value.to_owned()).is_some() {
+                    return Err(ConfigError::DuplicateKey {
+                        key: format!("ports.{k}"),
+                    });
+                }
+            }
+            ("arch", k) => push_unique(&mut self.arch, section, k, value)?,
+            ("http_boot", k) => push_unique(&mut self.http_boot, section, k, value)?,
+            ("limits", k) => push_unique(&mut self.limits, section, k, value)?,
+            ("", k) => {
+                return Err(ConfigError::UnknownKey { key: k.to_owned() });
+            }
+            (s, k) => {
+                return Err(ConfigError::UnknownKey {
+                    key: format!("{s}.{k}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Read and parse a config file.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Io`] when unreadable, or any parse error.
+    pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Io {
+            path: path.to_owned(),
+            message: e.to_string(),
+        })?;
+        Self::parse(&text, &path.display().to_string())
+    }
+
+    /// Overlay `other` (the command line) on `self` (the file): scalars in `other` win, a
+    /// non-empty `bind` list replaces the file's, and table entries replace entries with the same key.
+    pub fn merge(&mut self, other: Self) {
+        if !other.bind.is_empty() {
+            self.bind = other.bind;
+        }
+        let scalars = [
+            (&mut self.allow_wildcard, other.allow_wildcard),
+            (&mut self.mode, other.mode),
+            (&mut self.switch, other.switch),
+            (&mut self.dhcp_ack, other.dhcp_ack),
+            (&mut self.root, other.root),
+            (&mut self.log_file, other.log_file),
+        ];
+        for (slot, new) in scalars {
+            if new.is_some() {
+                *slot = new;
+            }
+        }
+        self.ports.extend(other.ports);
+        for (mine, theirs) in [
+            (&mut self.arch, other.arch),
+            (&mut self.http_boot, other.http_boot),
+            (&mut self.limits, other.limits),
+        ] {
+            for (k, v) in theirs {
+                if let Some(slot) = mine.iter_mut().find(|(key, _)| *key == k) {
+                    slot.1 = v;
+                } else {
+                    mine.push((k, v));
+                }
+            }
+        }
+    }
+
+    /// Validate everything, touching the file system only to stat the root, the log directory and
+    /// the boot files. No socket is opened.
+    ///
+    /// # Errors
+    ///
+    /// The first problem found, as a [`ConfigError`] naming the key.
+    pub fn validate(&self) -> Result<Config, ConfigError> {
+        let allow_wildcard = parse_bool("allow_wildcard", self.allow_wildcard.as_deref())?;
+        let binds = self.validate_binds(allow_wildcard)?;
+        let ports = self.validate_ports()?;
+        let (mode, switch) = self.validate_mode(&binds)?;
+        let root = self.validate_root()?;
+        let log_file = self.validate_log(&root)?;
+        let boot_files = self.validate_boot_files(&root)?;
+        let http_boot_urls = self.validate_http_urls()?;
+        for (k, v) in &self.limits {
+            if v.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    key: format!("limits.{k}"),
+                    value: v.clone(),
+                    reason: "empty".to_owned(),
+                });
+            }
+        }
+        Ok(Config {
+            binds,
+            allow_wildcard,
+            mode,
+            switch,
+            root,
+            log_file,
+            ports,
+            boot_files,
+            http_boot_urls,
+            limits: self.limits.clone(),
+        })
+    }
+
+    fn validate_binds(&self, allow_wildcard: bool) -> Result<Vec<IpAddr>, ConfigError> {
+        if self.bind.is_empty() {
+            return Err(ConfigError::NoBind);
+        }
+        let mut out: Vec<IpAddr> = Vec::new();
+        for text in &self.bind {
+            let addr: IpAddr =
+                text.parse()
+                    .map_err(|e: std::net::AddrParseError| ConfigError::InvalidValue {
+                        key: "bind".to_owned(),
+                        value: text.clone(),
+                        reason: format!("{e} (an interface IP address is required, not a name)"),
+                    })?;
+            if addr.is_unspecified() && !allow_wildcard {
+                return Err(ConfigError::WildcardNotAllowed {
+                    key: "bind".to_owned(),
+                    addr,
+                });
+            }
+            if addr.is_multicast() {
+                return Err(ConfigError::InvalidValue {
+                    key: "bind".to_owned(),
+                    value: text.clone(),
+                    reason: "a multicast address cannot be bound as an interface".to_owned(),
+                });
+            }
+            if out.contains(&addr) {
+                return Err(ConfigError::DuplicateKey {
+                    key: format!("bind ({addr})"),
+                });
+            }
+            out.push(addr);
+        }
+        Ok(out)
+    }
+
+    fn validate_ports(&self) -> Result<Ports, ConfigError> {
+        let mut ports = Ports::default();
+        let slots: [(&str, &mut u16); 5] = [
+            ("dhcp", &mut ports.dhcp),
+            ("dhcp_client", &mut ports.dhcp_client),
+            ("tftp", &mut ports.tftp),
+            ("proxy", &mut ports.proxy),
+            ("http", &mut ports.http),
+        ];
+        for (name, slot) in slots {
+            if let Some(text) = self.ports.get(name) {
+                match text.parse::<u16>() {
+                    Ok(p) if p != 0 => *slot = p,
+                    _ => {
+                        return Err(ConfigError::InvalidValue {
+                            key: format!("ports.{name}"),
+                            value: text.clone(),
+                            reason: "expected a port number from 1 to 65535".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        // The four UDP listeners must not collide. The TCP port is a different namespace.
+        let udp = [
+            ("ports.dhcp", ports.dhcp),
+            ("ports.dhcp_client", ports.dhcp_client),
+            ("ports.tftp", ports.tftp),
+            ("ports.proxy", ports.proxy),
+        ];
+        for (i, (key, port)) in udp.iter().enumerate() {
+            if let Some((other, _)) = udp[..i].iter().find(|(_, p)| p == port) {
+                return Err(ConfigError::InvalidValue {
+                    key: (*key).to_owned(),
+                    value: port.to_string(),
+                    reason: format!("same UDP port as `{other}`"),
+                });
+            }
+        }
+        Ok(ports)
+    }
+
+    fn validate_mode(&self, binds: &[IpAddr]) -> Result<(Mode, Option<String>), ConfigError> {
+        if let Some(s) = &self.switch
+            && s.trim().is_empty()
+        {
+            return Err(ConfigError::InvalidValue {
+                key: "switch".to_owned(),
+                value: s.clone(),
+                reason: "empty".to_owned(),
+            });
+        }
+        let switch = self.switch.clone();
+        let guard = |key: &str, reason: String| ConfigError::DhcpGuard {
+            key: key.to_owned(),
+            reason,
+        };
+        match self.mode.as_deref() {
+            None | Some("proxydhcp") => {
+                if self.dhcp_ack.is_some() {
+                    return Err(guard(
+                        "i-am-the-only-dhcp-server",
+                        "given without `--mode dhcp`; the default mode is ProxyDHCP".to_owned(),
+                    ));
+                }
+                Ok((Mode::ProxyDhcp, switch))
+            }
+            Some("dhcp") => {
+                let Some(switch) = switch else {
+                    return Err(guard(
+                        "switch",
+                        "full DHCP mode needs a named switch or interface (--switch <name>)"
+                            .to_owned(),
+                    ));
+                };
+                match self.dhcp_ack.as_deref() {
+                    Some(DHCP_ACK_TEXT) => {}
+                    Some(_) => {
+                        return Err(guard(
+                            "i-am-the-only-dhcp-server",
+                            format!("acknowledgement text must be exactly `{DHCP_ACK_TEXT}`"),
+                        ));
+                    }
+                    None => {
+                        return Err(guard(
+                            "i-am-the-only-dhcp-server",
+                            format!(
+                                "full DHCP mode needs `--i-am-the-only-dhcp-server {DHCP_ACK_TEXT}`"
+                            ),
+                        ));
+                    }
+                }
+                if binds.iter().any(IpAddr::is_unspecified) {
+                    return Err(guard(
+                        "bind",
+                        "full DHCP mode must not use a wildcard address; name the interface address"
+                            .to_owned(),
+                    ));
+                }
+                Ok((
+                    Mode::Dhcp {
+                        switch: switch.clone(),
+                    },
+                    Some(switch),
+                ))
+            }
+            Some(other) => Err(ConfigError::InvalidValue {
+                key: "mode".to_owned(),
+                value: other.to_owned(),
+                reason: "expected `proxydhcp` or `dhcp`".to_owned(),
+            }),
+        }
+    }
+
+    fn validate_root(&self) -> Result<PathBuf, ConfigError> {
+        let Some(text) = &self.root else {
+            return Err(ConfigError::Missing {
+                key: "root".to_owned(),
+                hint: "name the directory to serve (--root <dir>)".to_owned(),
+            });
+        };
+        let path = PathBuf::from(text);
+        match std::fs::canonicalize(&path) {
+            Ok(canon) if canon.is_dir() => Ok(canon),
+            _ => Err(ConfigError::PathMissing {
+                key: "root".to_owned(),
+                path,
+                expected: "an existing directory",
+            }),
+        }
+    }
+
+    fn validate_log(&self, root: &Path) -> Result<Option<PathBuf>, ConfigError> {
+        let Some(text) = &self.log_file else {
+            return Ok(None);
+        };
+        let path = PathBuf::from(text);
+        let missing = |p: PathBuf| ConfigError::PathMissing {
+            key: "log_file".to_owned(),
+            path: p,
+            expected: "inside an existing directory",
+        };
+        let Some(name) = path.file_name() else {
+            return Err(missing(path));
+        };
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_owned(),
+            _ => PathBuf::from("."),
+        };
+        let Ok(parent_canon) = std::fs::canonicalize(&parent) else {
+            return Err(missing(path));
+        };
+        if !parent_canon.is_dir() {
+            return Err(missing(path));
+        }
+        let resolved = parent_canon.join(name);
+        // The file itself may already exist as a link into the root; resolve it when it does.
+        let effective = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        if effective.starts_with(root) || resolved.starts_with(root) {
+            return Err(ConfigError::LogInsideRoot {
+                path: resolved,
+                root: root.to_owned(),
+            });
+        }
+        Ok(Some(resolved))
+    }
+
+    fn validate_boot_files(&self, root: &Path) -> Result<BTreeMap<u16, BootFile>, ConfigError> {
+        let mut out = BTreeMap::new();
+        for (k, name) in &self.arch {
+            let key = format!("arch.{k}");
+            let arch = parse_arch(&key, k)?;
+            if out.contains_key(&arch) {
+                return Err(ConfigError::DuplicateKey { key });
+            }
+            let rel = Path::new(name);
+            let clean = !name.contains('\0')
+                && !rel.has_root()
+                && rel.components().all(|c| matches!(c, Component::Normal(_)));
+            if !clean {
+                return Err(ConfigError::PathEscapesRoot {
+                    key,
+                    path: name.clone(),
+                });
+            }
+            let path = root.join(rel);
+            if !path.is_file() {
+                return Err(ConfigError::PathMissing {
+                    key,
+                    path,
+                    expected: "an existing file",
+                });
+            }
+            out.insert(
+                arch,
+                BootFile {
+                    name: name.clone(),
+                    path,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    fn validate_http_urls(&self) -> Result<BTreeMap<u16, String>, ConfigError> {
+        let mut out = BTreeMap::new();
+        for (k, url) in &self.http_boot {
+            let key = format!("http_boot.{k}");
+            let arch = parse_arch(&key, k)?;
+            if out.contains_key(&arch) {
+                return Err(ConfigError::DuplicateKey { key });
+            }
+            let bad = |reason: &str| ConfigError::InvalidValue {
+                key: key.clone(),
+                value: url.clone(),
+                reason: reason.to_owned(),
+            };
+            let lower = url.to_ascii_lowercase();
+            if lower.starts_with("https://") {
+                return Err(bad("HTTPS is not supported; use an http:// URL"));
+            }
+            let Some(rest) = lower.strip_prefix("http://") else {
+                return Err(bad("expected an http:// URL"));
+            };
+            let host = rest.split('/').next().unwrap_or_default();
+            if host.is_empty() || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
+                return Err(bad(
+                    "expected http://host/path with no spaces or control characters",
+                ));
+            }
+            out.insert(arch, url.clone());
+        }
+        Ok(out)
+    }
+}
+
+fn parse_bool(key: &str, value: Option<&str>) -> Result<bool, ConfigError> {
+    match value {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(other) => Err(ConfigError::InvalidValue {
+            key: key.to_owned(),
+            value: other.to_owned(),
+            reason: "expected `true` or `false`".to_owned(),
+        }),
+    }
+}
+
+fn parse_arch(key: &str, text: &str) -> Result<u16, ConfigError> {
+    text.parse::<u16>().map_err(|_| ConfigError::InvalidValue {
+        key: key.to_owned(),
+        value: text.to_owned(),
+        reason: "expected a client architecture number (0 to 65535)".to_owned(),
+    })
+}
+
+impl Config {
+    /// The startup message: mode, interfaces, ports, root and tables, one fact per line.
+    #[must_use]
+    pub fn startup_message(&self) -> String {
+        use fmt::Write as _;
+        let mut s = String::new();
+        let binds: Vec<String> = self.binds.iter().map(ToString::to_string).collect();
+        let binds = binds.join(", ");
+        let _ = match &self.mode {
+            Mode::ProxyDhcp => writeln!(
+                s,
+                "mode: ProxyDHCP (answers PXE requests beside the real DHCP server) on interface {binds}{}",
+                self.switch
+                    .as_ref()
+                    .map_or_else(String::new, |sw| format!(" (switch {sw})"))
+            ),
+            Mode::Dhcp { switch } => writeln!(
+                s,
+                "mode: FULL DHCP (answers as the DHCP server) on switch {switch}, interface {binds}"
+            ),
+        };
+        let p = &self.ports;
+        let _ = writeln!(
+            s,
+            "ports: udp dhcp {}, udp client {}, udp tftp {}, udp proxy {}, tcp http {}",
+            p.dhcp, p.dhcp_client, p.tftp, p.proxy, p.http
+        );
+        let _ = writeln!(s, "root: {}", self.root.display());
+        let _ = match &self.log_file {
+            Some(l) => writeln!(s, "log: {}", l.display()),
+            None => writeln!(s, "log: (none)"),
+        };
+        for (arch, f) in &self.boot_files {
+            let _ = writeln!(s, "boot file: arch {arch} -> {}", f.name);
+        }
+        for (arch, u) in &self.http_boot_urls {
+            let _ = writeln!(s, "http boot: arch {arch} -> {u}");
+        }
+        for (k, v) in &self.limits {
+            let _ = writeln!(s, "limit: {k} = {v}");
+        }
+        s
+    }
+
+    /// The loud warning printed when full DHCP is active; `None` in `ProxyDHCP` mode.
+    #[must_use]
+    pub fn dhcp_warning(&self) -> Option<String> {
+        match &self.mode {
+            Mode::ProxyDhcp => None,
+            Mode::Dhcp { switch } => Some(full_dhcp_warning(switch)),
+        }
+    }
+}
+
+/// The warning text for full DHCP mode on the named switch or interface.
+#[must_use]
+pub fn full_dhcp_warning(switch: &str) -> String {
+    format!(
+        "*** WARNING: FULL DHCP MODE ***\n\
+         pxeserve will hand out IP leases on `{switch}`. If another DHCP server answers on this \
+         network, clients will get conflicting leases and the network may break.\n\
+         You asserted that this is the only DHCP server there. Stop now if that is not true."
+    )
+}
+
+/// Which transport a failed bind was for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// A UDP socket.
+    Udp,
+    /// A TCP listener.
+    Tcp,
+}
+
+/// Explain a bind failure: names the port, the address and the likely causes.
+#[must_use]
+pub fn bind_failure_message(
+    service: &str,
+    transport: Transport,
+    addr: IpAddr,
+    port: u16,
+    err: &io::Error,
+) -> String {
+    let proto = match transport {
+        Transport::Udp => "UDP",
+        Transport::Tcp => "TCP",
+    };
+    let cause = match err.kind() {
+        io::ErrorKind::AddrInUse => {
+            "another program already uses this port (another DHCP, TFTP or HTTP service, or a \
+             second copy of pxeserve); stop it or choose another port"
+        }
+        io::ErrorKind::PermissionDenied => {
+            "permission denied: the Windows firewall or security software may be blocking it, \
+             the port may be reserved by the system, or this needs an elevated prompt"
+        }
+        io::ErrorKind::AddrNotAvailable => {
+            "that address is not assigned to any interface on this machine; check the `bind` address"
+        }
+        _ => {
+            "likely causes: another DHCP or TFTP service holds the port, or the Windows firewall \
+             blocks it"
+        }
+    };
+    format!(
+        "cannot bind {service} on {proto} {addr}:{port}: {err}\n  {cause}\n  \
+         (ports can be changed with the matching --*-port option or the [ports] section)"
+    )
+}

@@ -1,0 +1,209 @@
+//! Public-API tests for `pxeserve::cli`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use pxeserve::cli::{CliError, Command, Invocation, parse, usage};
+use pxeserve::config::{ConfigError, DHCP_ACK_TEXT, Mode};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("pxeserve-cli-{}-{n}", std::process::id()));
+        fs::create_dir_all(d.join("root")).unwrap();
+        fs::write(d.join("root").join("boot.bin"), b"x").unwrap();
+        Self(d)
+    }
+    fn root(&self) -> String {
+        self.0.join("root").display().to_string()
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn args(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn run(list: &[&str]) -> Invocation {
+    match parse(args(list)).unwrap() {
+        Command::Run(i) => *i,
+        Command::Help => panic!("unexpected help"),
+    }
+}
+
+#[test]
+fn help_flags() {
+    assert_eq!(parse(args(&["--help"])).unwrap(), Command::Help);
+    assert_eq!(
+        parse(args(&["--bind", "1.2.3.4", "-h"])).unwrap(),
+        Command::Help
+    );
+    assert!(usage().contains("--allow-wildcard") && usage().contains(DHCP_ACK_TEXT));
+}
+
+#[test]
+fn both_value_syntaxes_work() {
+    let a = run(&["--bind", "10.0.0.1", "--root=/x", "--tftp-port", "6969"]);
+    assert_eq!(a.overrides.bind, vec!["10.0.0.1"]);
+    assert_eq!(a.overrides.root.as_deref(), Some("/x"));
+    assert_eq!(a.overrides.ports["tftp"], "6969");
+}
+
+#[test]
+fn parse_errors() {
+    let e = |list: &[&str]| parse(args(list)).unwrap_err();
+    assert_eq!(e(&["--nope"]), CliError::UnknownOption("--nope".into()));
+    assert_eq!(e(&["-x"]), CliError::UnknownOption("-x".into()));
+    assert_eq!(e(&["file"]), CliError::UnexpectedArgument("file".into()));
+    assert_eq!(e(&["--bind"]), CliError::MissingValue("--bind".into()));
+    assert_eq!(e(&["--bind="]), CliError::MissingValue("--bind".into()));
+    assert_eq!(
+        e(&["--allow-wildcard=yes"]),
+        CliError::UnexpectedValue("--allow-wildcard".into())
+    );
+    assert_eq!(
+        e(&["--root", "a", "--root", "b"]),
+        CliError::Repeated("--root".into())
+    );
+    assert_eq!(
+        e(&["--allow-wildcard", "--allow-wildcard"]),
+        CliError::Repeated("--allow-wildcard".into())
+    );
+    assert!(matches!(e(&["--arch", "7"]), CliError::BadPair { .. }));
+    assert!(matches!(e(&["--arch", "=x"]), CliError::BadPair { .. }));
+    assert!(
+        e(&["--arch", "7=a", "--arch", "7=b"])
+            .to_string()
+            .contains("--arch 7")
+    );
+    assert!(
+        e(&["--tftp-port", "1", "--tftp-port", "2"])
+            .to_string()
+            .contains("--tftp-port")
+    );
+}
+
+#[test]
+fn pairs_and_wildcard_collect() {
+    let a = run(&[
+        "--arch",
+        "7=boot.bin",
+        "--http-boot-url",
+        "7=http://h/boot.bin",
+        "--limit",
+        "max=3",
+        "--allow-wildcard",
+    ]);
+    assert_eq!(
+        a.overrides.arch,
+        vec![("7".to_owned(), "boot.bin".to_owned())]
+    );
+    assert_eq!(a.overrides.http_boot.len(), 1);
+    assert_eq!(a.overrides.limits, vec![("max".to_owned(), "3".to_owned())]);
+    assert_eq!(a.overrides.allow_wildcard.as_deref(), Some("true"));
+}
+
+#[test]
+fn no_arguments_refuses_to_start_naming_bind() {
+    let e = run(&[]).into_config().unwrap_err();
+    assert_eq!(e, ConfigError::NoBind);
+}
+
+#[test]
+fn end_to_end_valid_and_default_proxy() {
+    let d = Dir::new();
+    let c = run(&[
+        "--bind",
+        "10.1.1.1",
+        "--root",
+        &d.root(),
+        "--arch",
+        "7=boot.bin",
+    ])
+    .into_config()
+    .unwrap();
+    assert_eq!(c.mode, Mode::ProxyDhcp);
+    assert_eq!(c.boot_files[&7].name, "boot.bin");
+}
+
+#[test]
+fn wildcard_flag_gates_wildcard() {
+    let d = Dir::new();
+    let without = run(&["--bind", "0.0.0.0", "--root", &d.root()]).into_config();
+    assert!(matches!(
+        without,
+        Err(ConfigError::WildcardNotAllowed { .. })
+    ));
+    let with = run(&["--bind", "0.0.0.0", "--allow-wildcard", "--root", &d.root()]).into_config();
+    assert!(with.is_ok());
+}
+
+#[test]
+fn full_dhcp_needs_every_guard_on_the_command_line() {
+    let d = Dir::new();
+    let base = ["--bind", "10.1.1.1", "--root"];
+    let root = d.root();
+    let mut ok = base.to_vec();
+    ok.extend([root.as_str(), "--mode", "dhcp", "--switch", "Lab"]);
+    assert!(run(&ok).into_config().is_err());
+    ok.extend(["--i-am-the-only-dhcp-server", DHCP_ACK_TEXT]);
+    let c = run(&ok).into_config().unwrap();
+    assert_eq!(
+        c.mode,
+        Mode::Dhcp {
+            switch: "Lab".into()
+        }
+    );
+}
+
+#[test]
+fn config_file_is_read_and_flags_override() {
+    let d = Dir::new();
+    let file = d.0.join("p.conf");
+    fs::write(
+        &file,
+        format!(
+            "bind = 10.2.2.2\nroot = {}\n[ports]\ntftp = 6969\n",
+            d.root()
+        ),
+    )
+    .unwrap();
+    let f = file.display().to_string();
+    let c = run(&["--config", &f]).into_config().unwrap();
+    assert_eq!(
+        (c.ports.tftp, c.binds[0].to_string()),
+        (6969, "10.2.2.2".into())
+    );
+    let c = run(&["--config", &f, "--tftp-port", "7070", "--bind", "10.3.3.3"])
+        .into_config()
+        .unwrap();
+    assert_eq!(
+        (c.ports.tftp, c.binds[0].to_string()),
+        (7070, "10.3.3.3".into())
+    );
+    let e = run(&["--config", &d.0.join("none.conf").display().to_string()])
+        .into_config()
+        .unwrap_err();
+    assert!(matches!(e, ConfigError::Io { .. }));
+}
+
+#[test]
+fn unknown_key_in_file_is_reported_through_the_cli() {
+    let d = Dir::new();
+    let file = d.0.join("bad.conf");
+    fs::write(&file, "bogus = 1\n").unwrap();
+    let e = run(&["--config", &file.display().to_string()])
+        .into_config()
+        .unwrap_err();
+    assert!(e.to_string().contains("bogus"));
+}
