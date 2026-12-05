@@ -90,6 +90,7 @@ impl Tree {
             allow_wildcard: false,
             mode: Mode::ProxyDhcp,
             switch: None,
+            interface: None,
             root,
             log_file: None,
             ports: Ports {

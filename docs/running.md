@@ -16,6 +16,7 @@ At least `--bind` and `--root` are needed. Nothing is bound unless named: with n
 | Flag | Meaning |
 |---|---|
 | `--bind IP` | Interface address to bind; repeatable. A name is not accepted, only an IP. |
+| `--interface N` | IPv6 interface index (`ifIndex`, a non-zero number, not a name). With it the DHCPv6 responder joins `ff02::1:2` on that interface and a link-local (`fe80::/10`) `--bind` is bound with it as scope id. Needs a specific IPv6 `--bind`; a link-local bind without it is an error naming `interface`. See the IPv6 section below. |
 | `--allow-wildcard` | Permit `0.0.0.0` or `::` as a bind address. A wildcard bind gets TFTP and HTTP but no DHCP responder (the responder must know which address to advertise). Not allowed with full DHCP. |
 | `--mode proxydhcp\|dhcp` | `proxydhcp` (default) never hands out addresses. `dhcp` answers as the DHCP server. |
 | `--switch NAME` | Free text naming the switch or interface the lab runs on. Required for `--mode dhcp`; shown in the startup text and the JSON lines. |
@@ -56,7 +57,7 @@ A hand-written `key = value` format with `[section]` headers (owner decision D8:
     [limits]
     max_tftp_transfers = 8
 
-Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `mode`, `switch`. Sections: `ports` (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`), `arch`, `http_boot`, `limits`. An unknown key or section is an error that names it. Full DHCP cannot be switched on from a file.
+Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `mode`, `switch`, `interface`. Sections: `ports` (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`), `arch`, `http_boot`, `limits`. An unknown key or section is an error that names it. Full DHCP cannot be switched on from a file.
 
 Limits (all at least 1 except `rate_per_sec`, at most 1 000 000): `max_tftp_transfers` (16), `max_http_connections` (32), `max_http_head_bytes` (8192), `idle_timeout_secs` (30), `total_transfer_secs` (300), `max_leases` (1024), `rate_burst` (20), `rate_per_sec` (10; 0 never refills), `rate_table_entries` (1024).
 
@@ -64,7 +65,22 @@ Limits (all at least 1 except `rate_per_sec`, at most 1 000 000): `max_tftp_tran
 
 For each `--bind` address the server binds: UDP DHCP (67) on a specific IPv4 address, UDP 4011 (ProxyDHCP mode only), UDP TFTP (69) and TCP HTTP (80). The client port 68 is a destination for replies, not a listener. A bind failure on any one stops the start: every socket is bound before any thread starts, so a failed start leaves nothing running.
 
-IPv6 bind addresses get TFTP and HTTP only; there is no DHCPv6 responder in the binary yet. DHCP replies that the core would address to the offered address are sent as broadcasts, because `std` cannot install the ARP entry a unicast needs.
+A specific IPv6 bind address gets TFTP, HTTP and a stateless DHCPv6 boot-options responder on UDP 547 (`docs/dhcp6-wire.md`); a wildcard `::` gets TFTP and HTTP only. DHCP replies that the core would address to the offered address are sent as broadcasts, because `std` cannot install the ARP entry a unicast needs.
+
+## IPv6: interface index, multicast and link-local binds
+
+A real DHCPv6 client sends to the link-scoped group `ff02::1:2`, All_DHCP_Relay_Agents_and_Servers (RFC 9915 sections 5 and 7.1), on UDP port 547 (section 7.2). Joining a group needs an interface index, and `std` has no way to look one up by name, so the operator supplies the number:
+
+    interface = 12            (config file)
+    --interface 12            (command line)
+
+Find it, as text to run yourself (not run by this repository):
+
+    Get-NetAdapter | Select Name,ifIndex
+
+Rules, all checked before a socket opens: the value is a non-zero 32-bit number; it needs at least one specific IPv6 `bind` address (not `::`, not IPv4), since the index is used for IPv6 only; a link-local `bind` (`fe80::/10`) needs it, and without it the error names the key `interface`. With it, each specific IPv6 bind address's DHCPv6 socket joins `ff02::1:2` on that index, and a link-local address is bound with the index as its scope id (TFTP and HTTP too). A join the host refuses stops the start (exit 3) with a message naming `interface`. Without `interface` nothing is joined, only unicast DHCPv6 is heard, and a startup note says so.
+
+A link-local bind makes the generated `tftp://[fe80::...]/file` boot URL unusable for a client (no zone), so the startup note suggests `[http_boot]` URLs or a ULA or global address as well. The multicast join is tested on loopback only; reception on a real Hyper-V switch is **unverified**. On Windows a socket bound to a unicast address hears the group it joined; that was not tried on Linux, where it may not.
 
 ## ProxyDHCP versus full DHCP, and the guard
 

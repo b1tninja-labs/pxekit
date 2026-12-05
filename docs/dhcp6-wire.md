@@ -1,6 +1,6 @@
 # DHCPv6 boot options in pxeserve
 
-Status: built and loopback-tested on `[::1]`; not run against Hyper-V or any real IPv6 client.
+Status: built and loopback-tested on `[::1]`; not run against Hyper-V or any real IPv6 client. Multicast (`interface`) is loopback-tested only.
 
 ## What it does
 
@@ -23,10 +23,14 @@ only; there is no proxy DHCPv6 (owner decision D3).
 
 ## Gaps
 
-- **No multicast.** Real clients send to `ff02::1:2`. `UdpSocket::join_multicast_v6` needs an
-  interface index and the configuration names addresses only, so no group is joined and only
-  unicast datagrams are heard. A startup note says so. Serving real clients needs an interface
-  setting (a later change).
-- Link-local binds (`fe80::`) need a scope id that `bind` cannot express; use a global or ULA address.
+- **Multicast needs `interface`.** Real clients send to `ff02::1:2` (RFC 9915 sections 5 and 7.1).
+  With `interface = <ifIndex>` (or `--interface`) each responder joins that group on the index
+  with `UdpSocket::join_multicast_v6`; without it nothing is joined, only unicast is heard and a
+  startup note says so. The join is tested on loopback only; reception on a Hyper-V switch is
+  unverified. A socket bound to a unicast address hears the group on Windows; Linux not tried.
+- Link-local binds (`fe80::`) are accepted when `interface` is set, and are bound with the index as
+  scope id; without it the configuration is refused naming `interface`. The generated
+  `tftp://[fe80::...]` boot URL has no zone, so clients cannot use it: give `[http_boot]` URLs.
+  See `docs/running.md` for how to find the index.
 - No `--dhcp6-port` command-line flag (`cli.rs` was out of scope); set `[ports] dhcp6` in the config file.
 - Real Hyper-V Generation 2 IPv6 PXE behaviour is unverified (see `docs/research/hyperv-network-boot.md`).

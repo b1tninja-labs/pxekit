@@ -207,3 +207,54 @@ fn unknown_key_in_file_is_reported_through_the_cli() {
         .unwrap_err();
     assert!(e.to_string().contains("bogus"));
 }
+
+#[test]
+fn interface_flag_takes_an_index_in_both_syntaxes() {
+    assert_eq!(
+        run(&["--interface", "12"]).overrides.interface.as_deref(),
+        Some("12")
+    );
+    assert_eq!(
+        run(&["--interface=7"]).overrides.interface.as_deref(),
+        Some("7")
+    );
+    let e = |list: &[&str]| parse(args(list)).unwrap_err();
+    assert_eq!(
+        e(&["--interface"]),
+        CliError::MissingValue("--interface".into())
+    );
+    assert_eq!(
+        e(&["--interface", "1", "--interface", "2"]),
+        CliError::Repeated("--interface".into())
+    );
+    assert!(usage().contains("--interface"));
+}
+
+#[test]
+fn interface_flag_is_validated_with_the_file_and_overrides_it() {
+    let d = Dir::new();
+    let file = d.0.join("v6.conf");
+    fs::write(
+        &file,
+        format!("bind = fe80::1\ninterface = 12\nroot = {}\n", d.root()),
+    )
+    .unwrap();
+    let f = file.display().to_string();
+    assert_eq!(
+        run(&["--config", &f]).into_config().unwrap().interface,
+        Some(12)
+    );
+    let c = run(&["--config", &f, "--interface", "9"])
+        .into_config()
+        .unwrap();
+    assert_eq!(c.interface, Some(9));
+    // Flags alone: a link-local bind without an interface is an error naming the key.
+    let e = run(&["--bind", "fe80::1", "--root", &d.root()])
+        .into_config()
+        .unwrap_err();
+    assert!(e.to_string().contains("`interface`"), "{e}");
+    let e = run(&["--bind", "fd00::1", "--root", &d.root(), "--interface", "0"])
+        .into_config()
+        .unwrap_err();
+    assert!(e.to_string().contains("`interface`"), "{e}");
+}

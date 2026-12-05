@@ -33,7 +33,8 @@
 //! max_tftp_transfers = 8
 //! ```
 //!
-//! Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `mode`, `switch`. Full DHCP is
+//! Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `mode`, `switch`, `interface` (the
+//! IPv6 interface index, see [`Config::interface`]). Full DHCP is
 //! acknowledged only on the command line (`--i-am-the-only-dhcp-server`), never in a file, so a copied
 //! config cannot switch a lab server into answering as the DHCP server.
 //!
@@ -265,6 +266,10 @@ pub struct Config {
     pub mode: Mode,
     /// The named switch or interface, when given (required for full DHCP).
     pub switch: Option<String>,
+    /// The IPv6 interface index (`ifIndex`), non-zero. With it the `DHCPv6` responder joins the
+    /// servers multicast group on that interface and link-local binds are scoped to it; it needs a
+    /// specific IPv6 bind address, and a link-local bind needs it. `None` keeps `DHCPv6` unicast only.
+    pub interface: Option<u32>,
     /// The served root, an existing directory (canonical).
     pub root: PathBuf,
     /// The log file, outside the root, when configured.
@@ -290,6 +295,8 @@ pub struct RawConfig {
     pub mode: Option<String>,
     /// `switch`.
     pub switch: Option<String>,
+    /// `interface`: the IPv6 interface index.
+    pub interface: Option<String>,
     /// The acknowledgement text (command line only).
     pub dhcp_ack: Option<String>,
     /// `root`.
@@ -387,6 +394,7 @@ impl RawConfig {
             ("", "allow_wildcard") => once(&mut self.allow_wildcard, key, value)?,
             ("", "mode") => once(&mut self.mode, key, value)?,
             ("", "switch") => once(&mut self.switch, key, value)?,
+            ("", "interface") => once(&mut self.interface, key, value)?,
             ("", "root") => once(&mut self.root, key, value)?,
             ("", "log_file") => once(&mut self.log_file, key, value)?,
             ("ports", k) if PORT_KEYS.contains(&k) => {
@@ -434,6 +442,7 @@ impl RawConfig {
             (&mut self.allow_wildcard, other.allow_wildcard),
             (&mut self.mode, other.mode),
             (&mut self.switch, other.switch),
+            (&mut self.interface, other.interface),
             (&mut self.dhcp_ack, other.dhcp_ack),
             (&mut self.root, other.root),
             (&mut self.log_file, other.log_file),
@@ -468,6 +477,7 @@ impl RawConfig {
     pub fn validate(&self) -> Result<Config, ConfigError> {
         let allow_wildcard = parse_bool("allow_wildcard", self.allow_wildcard.as_deref())?;
         let binds = self.validate_binds(allow_wildcard)?;
+        let interface = self.validate_interface(&binds)?;
         let ports = self.validate_ports()?;
         let (mode, switch) = self.validate_mode(&binds)?;
         let root = self.validate_root()?;
@@ -488,6 +498,7 @@ impl RawConfig {
             allow_wildcard,
             mode,
             switch,
+            interface,
             root,
             log_file,
             ports,
@@ -531,6 +542,45 @@ impl RawConfig {
             out.push(addr);
         }
         Ok(out)
+    }
+
+    fn validate_interface(&self, binds: &[IpAddr]) -> Result<Option<u32>, ConfigError> {
+        let Some(text) = &self.interface else {
+            let link_local = binds
+                .iter()
+                .find(|b| matches!(b, IpAddr::V6(v) if v.is_unicast_link_local()));
+            return match link_local {
+                Some(addr) => Err(ConfigError::Missing {
+                    key: "interface".to_owned(),
+                    hint: format!(
+                        "bind address {addr} is link-local (fe80::/10) and needs the interface                          index as its scope id (`interface = <ifIndex>` or --interface <ifIndex>)"
+                    ),
+                }),
+                None => Ok(None),
+            };
+        };
+        let invalid = |reason: &str| ConfigError::InvalidValue {
+            key: "interface".to_owned(),
+            value: text.clone(),
+            reason: reason.to_owned(),
+        };
+        let index = match text.parse::<u32>() {
+            Ok(n) if n != 0 => n,
+            _ => {
+                return Err(invalid(
+                    "expected an interface index, a non-zero number (not a name)",
+                ));
+            }
+        };
+        if !binds
+            .iter()
+            .any(|b| matches!(b, IpAddr::V6(v) if !v.is_unspecified()))
+        {
+            return Err(invalid(
+                "the interface index is used for IPv6 only and needs a specific IPv6 `bind`                  address (not :: and not IPv4)",
+            ));
+        }
+        Ok(Some(index))
     }
 
     fn validate_ports(&self) -> Result<Ports, ConfigError> {
@@ -812,6 +862,9 @@ impl Config {
                 "mode: FULL DHCP (answers as the DHCP server) on switch {switch}, interface {binds}"
             ),
         };
+        if let Some(index) = self.interface {
+            let _ = writeln!(s, "interface: IPv6 interface index {index}");
+        }
         let p = &self.ports;
         let _ = writeln!(
             s,

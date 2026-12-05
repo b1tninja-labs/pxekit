@@ -104,6 +104,8 @@ usage: pxeserve [--config FILE] --bind IP [--bind IP ...] --root DIR [options]
 addresses (nothing is bound unless named):
   --bind IP                     bind this interface address (repeatable)
   --allow-wildcard              permit 0.0.0.0 or :: as a bind address
+  --interface N                 IPv6 interface index (ifIndex): DHCPv6 joins ff02::1:2 on it and
+                                fe80:: binds take it as scope id (see docs/running.md)
 
 DHCP mode (default: ProxyDHCP, which never competes with a real DHCP server):
   --mode proxydhcp|dhcp         answer as the DHCP server only with `dhcp`
@@ -138,9 +140,10 @@ docs/hyperward-contract.md. exit codes: 0 clean stop, 1 forced exit (second stop
     )
 }
 
-const VALUE_OPTIONS: [&str; 15] = [
+const VALUE_OPTIONS: [&str; 16] = [
     "config",
     "bind",
+    "interface",
     "mode",
     "switch",
     "i-am-the-only-dhcp-server",
@@ -265,6 +268,7 @@ fn apply(inv: &mut Invocation, name: &str, option: &str, value: String) -> Resul
         }
         "mode" => single(&mut o.mode, option, value),
         "switch" => single(&mut o.switch, option, value),
+        "interface" => single(&mut o.interface, option, value),
         "i-am-the-only-dhcp-server" => single(&mut o.dhcp_ack, option, value),
         "root" => single(&mut o.root, option, value),
         "log-file" => single(&mut o.log_file, option, value),

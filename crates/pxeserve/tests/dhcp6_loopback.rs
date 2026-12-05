@@ -2,12 +2,15 @@
 //! `[::1]` with OS-chosen ports, driven by `pxekit-dhcp` v6 encoders and plain std sockets. A
 //! host that cannot bind `[::1]` skips every test with a message on stderr.
 //!
-//! The responder never joins a multicast group, so every datagram here is unicast. Real
-//! Hyper-V IPv6 behaviour is not exercised and stays unverified.
+//! Without `interface` the responder joins no multicast group, so the datagrams of the first
+//! tests are unicast. The `multicast_*` tests join `ff02::1:2` on an interface index (loopback,
+//! index 1, unless `PXESERVE_TEST_IFINDEX` says otherwise) and skip with a message on stderr when
+//! the host will not loop the group back. `PXESERVE_TEST_LINKLOCAL=<fe80 address>@<index>` turns
+//! on the link-local bind test. Real Hyper-V IPv6 behaviour is not exercised and stays unverified.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,6 +58,7 @@ impl Tree {
             allow_wildcard: false,
             mode: Mode::ProxyDhcp,
             switch: None,
+            interface: None,
             root,
             log_file: None,
             ports: Ports {
@@ -393,4 +397,182 @@ fn startup_notes_state_the_multicast_gap() {
         "{:?}",
         r.server.notes()
     );
+}
+
+/// `All_DHCP_Relay_Agents_and_Servers`, written out here on purpose: RFC 9915 section 7.1.
+const GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
+
+fn test_ifindex() -> u32 {
+    std::env::var("PXESERVE_TEST_IFINDEX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+}
+
+/// Whether a datagram sent to [`GROUP`] on `index` reaches a plain socket bound to `addr` that
+/// joined it. When it does not, the server cannot be expected to hear it either.
+fn group_loops_back(addr: SocketAddrV6, index: u32) -> bool {
+    let Ok(rx) = UdpSocket::bind(addr) else {
+        return false;
+    };
+    if rx.join_multicast_v6(&GROUP, index).is_err() {
+        return false;
+    }
+    rx.set_read_timeout(Some(QUIET)).unwrap();
+    let port = rx.local_addr().unwrap().port();
+    let Ok(tx) = UdpSocket::bind(SocketAddrV6::new(*addr.ip(), 0, 0, addr.scope_id())) else {
+        return false;
+    };
+    let dst = SocketAddrV6::new(GROUP, port, 0, index);
+    tx.send_to(b"probe", dst).is_ok() && rx.recv_from(&mut [0u8; 16]).is_ok()
+}
+
+/// A server on `bind` (scope id `scope`) with `interface`, and a client socket on the same address.
+fn mc_server(
+    bind: Ipv6Addr,
+    scope: u32,
+    interface: Option<u32>,
+) -> (RunningServer, UdpSocket, Tree) {
+    let tree = Tree::new();
+    let client = UdpSocket::bind(SocketAddrV6::new(bind, 0, 0, scope)).unwrap();
+    client.set_read_timeout(Some(QUIET)).unwrap();
+    let options = ServerOptions {
+        dhcp6_client_port: client.local_addr().unwrap().port(),
+        ..ServerOptions::default()
+    };
+    let mut config = tree.config(vec![IpAddr::V6(bind)]);
+    config.interface = interface;
+    let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
+    let server = Server::start_with(&config, log, roomy(), &options).expect("server starts");
+    (server, client, tree)
+}
+
+/// Send an Information-request to the group on `index` and return the reply, if one comes.
+fn ask_group(server: &RunningServer, client: &UdpSocket, index: u32) -> Option<Message> {
+    let port = server.addrs().dhcp6[0].port();
+    let request = info_request([0xab, 0xcd, 0xef], &[7], &[code::BOOTFILE_URL])
+        .encode()
+        .unwrap();
+    client
+        .send_to(&request, SocketAddrV6::new(GROUP, port, 0, index))
+        .unwrap();
+    let mut buf = vec![0u8; 2000];
+    for _ in 0..3 {
+        match client.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                assert_eq!(
+                    from,
+                    server.addrs().dhcp6[0],
+                    "reply comes from the bound address"
+                );
+                return Some(Message::decode(&buf[..n]).expect("reply decodes"));
+            }
+            // Windows reports an earlier ICMP error on a UDP socket as a reset.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[test]
+fn multicast_information_request_is_answered_only_when_the_group_is_joined() {
+    let index = test_ifindex();
+    let bind = Ipv6Addr::LOCALHOST;
+    if !group_loops_back(SocketAddrV6::new(bind, 0, 0, 0), index) {
+        eprintln!(
+            "SKIP: this host does not loop ff02::1:2 on interface index {index} to a socket \
+             bound to ::1 (set PXESERVE_TEST_IFINDEX); DHCPv6 multicast test not run"
+        );
+        return;
+    }
+    // With the interface: the group is joined and the request to ff02::1:2 is answered.
+    let (server, client, _tree) = mc_server(bind, 0, Some(index));
+    assert!(
+        server
+            .notes()
+            .iter()
+            .any(|n| n.contains("joined ff02::1:2") && n.contains(&format!("index {index}"))),
+        "{:?}",
+        server.notes()
+    );
+    assert!(!server.notes().iter().any(|n| n.contains("unicast only")));
+    let reply = ask_group(&server, &client, index).expect("a reply to the multicast request");
+    assert_eq!(reply.msg_type, MessageType::Reply);
+    assert_eq!(reply.xid, [0xab, 0xcd, 0xef]);
+    assert_eq!(
+        url_of(&reply).as_deref(),
+        Some("tftp://[::1]/boot/bootx64.efi")
+    );
+    drop(server);
+
+    // Control: without the interface nothing is joined, the same datagram is not heard, and the
+    // startup note says so. This is what makes the assertion above able to fail.
+    let (server, client, _tree) = mc_server(bind, 0, None);
+    assert!(server.notes().iter().any(|n| n.contains("unicast only")));
+    assert!(ask_group(&server, &client, index).is_none());
+}
+
+#[test]
+fn a_join_that_the_host_refuses_stops_startup_and_names_the_key() {
+    let tree = Tree::new();
+    let mut config = tree.config(vec![LOCAL6]);
+    // No host has two billion interfaces.
+    config.interface = Some(2_000_000_000);
+    let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
+    match Server::start_with(&config, log, roomy(), &ServerOptions::default()) {
+        Err(e) => {
+            let m = e.to_string();
+            assert!(
+                m.contains("`interface`") && m.contains("ff02::1:2") && m.contains("2000000000"),
+                "{m}"
+            );
+        }
+        Ok(_) => eprintln!("SKIP: this host joined a group on a nonexistent interface index"),
+    }
+}
+
+#[test]
+fn link_local_bind_takes_its_scope_id_from_the_interface() {
+    let Ok(spec) = std::env::var("PXESERVE_TEST_LINKLOCAL") else {
+        eprintln!(
+            "SKIP: set PXESERVE_TEST_LINKLOCAL=<fe80 address>@<ifIndex> to bind a link-local \
+             address; link-local bind test not run"
+        );
+        return;
+    };
+    let (addr, index) = spec
+        .split_once('@')
+        .and_then(|(a, i)| Some((a.parse::<Ipv6Addr>().ok()?, i.parse::<u32>().ok()?)))
+        .expect("PXESERVE_TEST_LINKLOCAL is <fe80 address>@<ifIndex>");
+    assert!(addr.is_unicast_link_local(), "{addr} is not in fe80::/10");
+    let (server, client, _tree) = mc_server(addr, index, Some(index));
+    let bound = server.addrs().dhcp6[0];
+    assert_eq!(bound.ip(), IpAddr::V6(addr));
+    assert!(
+        matches!(bound, SocketAddr::V6(v) if v.scope_id() == index),
+        "{bound}"
+    );
+    // Unicast to the scoped address.
+    client
+        .send_to(
+            &info_request([1, 1, 1], &[7], &[code::BOOTFILE_URL])
+                .encode()
+                .unwrap(),
+            bound,
+        )
+        .unwrap();
+    let mut buf = vec![0u8; 2000];
+    let (n, _) = client.recv_from(&mut buf).expect("a unicast reply");
+    assert_eq!(
+        Message::decode(&buf[..n]).unwrap().msg_type,
+        MessageType::Reply
+    );
+    // And to the group, when this host loops it back.
+    if group_loops_back(SocketAddrV6::new(addr, 0, 0, index), index) {
+        let reply = ask_group(&server, &client, index).expect("a multicast reply");
+        assert_eq!(reply.msg_type, MessageType::Reply);
+    } else {
+        eprintln!("SKIP: the group is not looped back on {index}; multicast half not run");
+    }
 }
