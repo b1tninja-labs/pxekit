@@ -77,6 +77,7 @@ impl Tree {
             ports: Ports {
                 dhcp: 0,
                 dhcp_client: 68,
+                dhcp6: 0,
                 tftp: 0,
                 proxy: 0,
                 http: 0,
@@ -838,6 +839,7 @@ fn a_validated_full_config_starts_and_answers_and_a_wildcard_one_binds_no_dhcp_s
     config.ports = Ports {
         dhcp: 0,
         dhcp_client: 68,
+        dhcp6: 0,
         tftp: 0,
         proxy: 0,
         http: 0,
