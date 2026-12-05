@@ -1,0 +1,16 @@
+# Allowlist for tests/lint.rs (ROADMAP row boot.hostile.noio).
+#
+# One entry per line: `<path from the workspace root> | <rule> | <reason>`.
+# The rule is one of: net fs time thread process env random runtime unsafe.
+# An entry without a reason, or one that no longer matches a finding, fails the test.
+#
+# PLAN.md (Boundaries) says only `pxeserve` touches the file system. The first two entries are therefore
+# a recorded breach of that sentence, not an agreement with it: the TFTP crate ships a directory-backed
+# file provider and the sandbox that resolves names on disk. Resolution is to move both into `pxeserve`
+# (see `srv.sandbox`), after which these lines are deleted.
+
+crates/pxekit-tftp/src/fs.rs | fs | DirFiles, the directory-backed FileProvider; PLAN.md says pxeserve owns the file system, so this should move there
+crates/pxekit-tftp/src/sandbox.rs | fs | resolve_under canonicalizes and lstats paths on disk; same breach, same intended move to pxeserve
+crates/pxekit-fixtures/src/bin/pcap2fixture.rs | fs | developer command-line tool that converts a capture file; a binary, not the library the cores use
+crates/pxekit-fixtures/src/bin/pcap2fixture.rs | env | same tool: reads its command-line arguments
+crates/pxekit-fixtures/src/bin/pcap2fixture.rs | process | same tool: ExitCode
