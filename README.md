@@ -17,3 +17,10 @@ Status: scaffold. Nothing here is implemented beyond `name()`.
     cargo doc --no-deps
 
 Minimum supported Rust version: 1.85 (see `docs/msrv.md`). Contributing: `CONTRIBUTING.md`.
+
+## Plan
+
+- `PLAN.md`: scope, boundaries and what is deliberately not built (no TLS in v1, no kernel parsing, no iSCSI or NBP execution).
+- `ROADMAP.md`: the obligation matrix (`Status | Obligation | Anchor | Test`), milestones M0 to M5 and the owner decisions.
+- `docs/sources.md` and `docs/rfc-map.md`: every source with its status, and the RFC spine with status checked.
+- `docs/plan.md`: portfolio position (not yet registered in `PORTFOLIO.md`).

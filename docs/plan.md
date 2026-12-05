@@ -1,0 +1,37 @@
+# Portfolio position
+
+This file has the shape `projecthub shells generate` gives generated projects, written by hand because `pxekit` is **not
+yet registered** in `D:\code\PORTFOLIO.md`. When it is registered, regenerate this file from the portfolio plan and
+discard this one. Two documents govern this project and they govern different things: the obligation table in
+[../ROADMAP.md](../ROADMAP.md) governs protocol work - which rows exist, and what evidence closes one - and this file
+governs sequencing, which is which wave this project sits in, what has to exist before it can ship behaviour, and what
+must not be started while it is unfinished. `PORTFOLIO.md` at the workspace root is the authority on both.
+
+## Position
+
+**Tier: not assigned. Wave: not assigned.** Registration in `PORTFOLIO.md` has not happened and this branch does not edit
+the workspace root repository. The practical position is that of a lab tool for `hyperward`: it exists so Hyper-V
+network booting can be tested, which makes `hyperward` the first consumer.
+
+## Depends on
+
+- **No other project in the workspace.** The protocol crates are standalone and sans-I/O.
+- **Intel PXE Specification 2.1 as text** (`ROADMAP.md` row `src.intel-pxe`, owner decision D6). It blocks the rows that
+  need PXE sub-option codes and the ProxyDHCP exchange (`pxe.opt43.*`, `pxe.proxy.*`); DHCPv4, TFTP and HTTP rows do not
+  wait for it.
+- **A packet capture from a Hyper-V host** (`hv.fixtures`, owner decision D7). It blocks `pxe.arch-table` and the
+  `hv.gen*` rows.
+
+## Consumed by
+
+- **hyperward** - the Hyper-V automation project that wants a boot server for its network-boot tests. It owns boot-order
+  control and VM lifecycle.
+
+## Sequencing rules
+
+- At most two projects in the portfolio carry real effort at once; check `PORTFOLIO.md` before starting `pxeserve`.
+- Do not start M5 (`pxeserve`) before M1 to M3 rows it drives are `[ok]`: a server over unbuilt cores is a shell.
+- No row is closed on a source marked web-read in `docs/sources.md`; re-read it raw first (`src.recheck`).
+
+Protocol facts come from `docs/rfc-map.md` and the RFC Editor record, never from memory. This file positions the work; it
+is not a source for anything a row cites.
