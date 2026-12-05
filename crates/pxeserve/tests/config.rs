@@ -495,3 +495,91 @@ fn ipxe_script_url_must_be_plain_http() {
         assert!(msg(&e).contains("ipxe_script_url"), "{bad}: {e}");
     }
 }
+
+/// A config with an IPv4 bind from `Tree::text` plus the extra IPv6 lines.
+fn v6(t: &Tree, extra: &str) -> RawConfig {
+    t.raw(extra)
+}
+
+#[test]
+fn interface_is_an_index_beside_a_specific_ipv6_bind() {
+    let t = Tree::new();
+    assert_eq!(
+        v6(&t, "bind = fd00::1\n").validate().unwrap().interface,
+        None
+    );
+    let c = v6(&t, "bind = fd00::1\ninterface = 12\n")
+        .validate()
+        .unwrap();
+    assert_eq!(c.interface, Some(12));
+    let c = v6(&t, "bind = fd00::1\ninterface = 4294967295\n")
+        .validate()
+        .unwrap();
+    assert_eq!(c.interface, Some(u32::MAX));
+}
+
+#[test]
+fn interface_rejects_what_is_not_an_index() {
+    let t = Tree::new();
+    for bad in ["0", "Ethernet", "-1", "4294967296", "1.5", "0x10"] {
+        let m = msg(&err_of(&v6(
+            &t,
+            &format!("bind = fd00::1\ninterface = {bad}\n"),
+        )));
+        assert!(m.contains("`interface`") && m.contains(bad), "{bad}: {m}");
+    }
+    let e = RawConfig::parse("interface = 1\ninterface = 2\n", "t").unwrap_err();
+    assert!(msg(&e).contains("interface"));
+}
+
+#[test]
+fn interface_needs_a_specific_ipv6_bind_address() {
+    let t = Tree::new();
+    // Only the IPv4 bind from `Tree::text`.
+    let m = msg(&err_of(&t.raw("interface = 12\n")));
+    assert!(m.contains("`interface`") && m.contains("IPv6"), "{m}");
+    // A wildcard IPv6 bind is not specific either.
+    let m = msg(&err_of(
+        &t.raw("bind = ::\nallow_wildcard = true\ninterface = 12\n"),
+    ));
+    assert!(m.contains("`interface`") && m.contains("specific"), "{m}");
+}
+
+#[test]
+fn link_local_bind_needs_the_interface_and_names_the_key() {
+    let t = Tree::new();
+    let e = err_of(&v6(&t, "bind = fe80::1\n"));
+    assert!(
+        matches!(&e, ConfigError::Missing { key, .. } if key == "interface"),
+        "{e}"
+    );
+    assert!(msg(&e).contains("`interface`") && msg(&e).contains("fe80::1"));
+    // The top of fe80::/10 is still link-local; fec0::/10 (site-local, deprecated) is not.
+    assert!(matches!(
+        err_of(&v6(&t, "bind = febf::1\n")),
+        ConfigError::Missing { .. }
+    ));
+    assert_eq!(
+        v6(&t, "bind = fec0::1\n").validate().unwrap().interface,
+        None
+    );
+    let c = v6(&t, "bind = fe80::1\ninterface = 12\n")
+        .validate()
+        .unwrap();
+    assert_eq!(c.interface, Some(12));
+}
+
+#[test]
+fn interface_merge_lets_the_command_line_win() {
+    let t = Tree::new();
+    let mut file = v6(&t, "bind = fd00::1\ninterface = 12\n");
+    let cli = RawConfig {
+        interface: Some("7".to_owned()),
+        ..RawConfig::default()
+    };
+    file.merge(cli);
+    assert_eq!(file.validate().unwrap().interface, Some(7));
+    let mut file = v6(&t, "bind = fd00::1\ninterface = 12\n");
+    file.merge(RawConfig::default());
+    assert_eq!(file.validate().unwrap().interface, Some(12));
+}

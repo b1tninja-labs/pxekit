@@ -57,6 +57,7 @@ fn rig(client: &UdpSocket) -> (RunningServer, Tree) {
             path: root.join("chain.ipxe"),
         }),
         ipxe_script_url: None,
+        interface: None,
         root,
         log_file: None,
         ports: Ports {

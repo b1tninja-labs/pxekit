@@ -147,3 +147,13 @@ Stop pxeserve (section 3). Remove the firewall rules the operator created. hyper
 - Full DHCP mode with an HTTP Boot offer; the full-DHCP address pool (a derived /24 block, no router, no DNS) being enough for the guests.
 - Firewall behaviour for TFTP's ephemeral data ports; whether binding UDP 67 and 69 on the host adapter needs elevation; whether the host sees the guest's broadcasts on `vEthernet (pxelab)` in pktmon.
 - The exact cmdlet and WMI spellings from Microsoft Learn, which were not re-read for this runbook.
+
+## 11. IPv6 interface index for DHCPv6
+
+Only if a Generation 2 guest is to boot over IPv6. DHCPv6 clients send to `ff02::1:2` (RFC 9915 section 5), so the server must join that group on the lab interface, and for that it needs the interface index of the host adapter on the lab switch (for a Hyper-V Internal switch, the `vEthernet (pxelab)` adapter). List the indexes as text for the operator to run in PowerShell, not executed by this repository:
+
+    Get-NetAdapter | Select Name,ifIndex
+
+Then name the IPv6 address on that adapter and the index, for example `bind = fd00:77::1` and `interface = 12` in the config file, or `--bind fd00:77::1 --interface 12`. A link-local bind (`fe80::...`) works the same way and needs the index. `docs/running.md` has the rules.
+
+Unverified: that a Generation 2 guest on a Hyper-V switch sends a DHCPv6 Solicit or Information-request that `pxeserve` receives through the joined group. Only loopback delivery of `ff02::1:2` has been tested, on this repository's host, and only for a socket bound to `::1`.

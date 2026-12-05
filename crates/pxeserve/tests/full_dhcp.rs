@@ -72,6 +72,7 @@ impl Tree {
                 switch: "labswitch".to_owned(),
             },
             switch: Some("labswitch".to_owned()),
+            interface: None,
             root,
             log_file: None,
             ports: Ports {

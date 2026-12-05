@@ -31,8 +31,11 @@
 //! * A wildcard bind address gets TFTP and HTTP but no DHCP responder, because the responder
 //!   must know which address to advertise ([`RunningServer::notes`] says so).
 //! * IPv6 bind addresses get TFTP, HTTP and a stateless `DHCPv6` boot-options responder
-//!   (`server/dhcp6.rs`), unicast only: no multicast group is joined, so a client that sends to
-//!   `ff02::1:2` is not heard. The Hyper-V behaviour is unverified.
+//!   (`server/dhcp6.rs`). Without [`Config::interface`] it is unicast only: no multicast group is
+//!   joined, so a client that sends to `ff02::1:2` is not heard. With it the responder joins that
+//!   group on the interface and link-local binds carry it as their scope id. Reception on a real
+//!   Hyper-V switch is unverified, and a socket bound to a unicast address hears the group only
+//!   where the operating system delivers it (Windows does; this was not tried on Linux).
 //! * On Linux a broadcast reply leaves by the interface the routing table picks, not
 //!   necessarily the one bound; Windows uses the bound address. Untested on both.
 
@@ -43,7 +46,9 @@ mod files;
 mod http;
 mod tftp;
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket,
+};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -190,8 +195,24 @@ fn bind_error(
     )
 }
 
-fn bind_udp(service: &str, ip: IpAddr, port: u16, broadcast: bool) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(SocketAddr::new(ip, port))
+/// The socket address to bind: a link-local IPv6 address needs the interface index as its scope id.
+fn bind_addr(ip: IpAddr, port: u16, interface: Option<u32>) -> SocketAddr {
+    match (ip, interface) {
+        (IpAddr::V6(v6), Some(scope)) if v6.is_unicast_link_local() => {
+            SocketAddr::V6(SocketAddrV6::new(v6, port, 0, scope))
+        }
+        _ => SocketAddr::new(ip, port),
+    }
+}
+
+fn bind_udp(
+    service: &str,
+    ip: IpAddr,
+    port: u16,
+    broadcast: bool,
+    interface: Option<u32>,
+) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(bind_addr(ip, port, interface))
         .map_err(|e| bind_error(service, Transport::Udp, ip, port, &e))?;
     if broadcast {
         socket.set_broadcast(true)?;
@@ -216,21 +237,32 @@ impl Plan {
         for &ip in &config.binds {
             match ip {
                 IpAddr::V4(v4) if !v4.is_unspecified() => {
-                    let d = bind_udp("DHCP", ip, ports.dhcp, true)?;
+                    let d = bind_udp("DHCP", ip, ports.dhcp, true, None)?;
                     plan.addrs.dhcp.push(d.local_addr()?);
                     plan.dhcp.push((v4, d));
                     if proxy_mode {
-                        let p = bind_udp("ProxyDHCP boot server", ip, ports.proxy, true)?;
+                        let p = bind_udp("ProxyDHCP boot server", ip, ports.proxy, true, None)?;
                         plan.addrs.proxy.push(p.local_addr()?);
                         plan.proxy.push((v4, p));
                     }
                 }
                 IpAddr::V6(v6) if !v6.is_unspecified() => {
-                    let d = bind_udp("DHCPv6", ip, ports.dhcp6, false)?;
+                    let d = bind_udp("DHCPv6", ip, ports.dhcp6, false, config.interface)?;
                     plan.addrs.dhcp6.push(d.local_addr()?);
+                    match config.interface {
+                        Some(index) => {
+                            dhcp6::join_group(&d, index)?;
+                            plan.notes.push(dhcp6::joined_note(v6, index));
+                        }
+                        None => plan
+                            .notes
+                            .push(dhcp6::MULTICAST_NOTE.replace("{ip}", &ip.to_string())),
+                    }
+                    if v6.is_unicast_link_local() {
+                        plan.notes
+                            .push(dhcp6::LINK_LOCAL_URL_NOTE.replace("{ip}", &ip.to_string()));
+                    }
                     plan.dhcp6.push((v6, d));
-                    plan.notes
-                        .push(dhcp6::MULTICAST_NOTE.replace("{ip}", &ip.to_string()));
                 }
                 IpAddr::V6(_) => plan.notes.push(format!(
                     "no DHCPv6 responder on {ip}: the boot URL needs a specific IPv6 address"
@@ -240,10 +272,10 @@ impl Plan {
                      address to advertise"
                 )),
             }
-            let t = bind_udp("TFTP", ip, ports.tftp, false)?;
+            let t = bind_udp("TFTP", ip, ports.tftp, false, config.interface)?;
             plan.addrs.tftp.push(t.local_addr()?);
             plan.tftp.push(t);
-            let h = TcpListener::bind(SocketAddr::new(ip, ports.http))
+            let h = TcpListener::bind(bind_addr(ip, ports.http, config.interface))
                 .map_err(|e| bind_error("HTTP", Transport::Tcp, ip, ports.http, &e))?;
             plan.addrs.http.push(h.local_addr()?);
             plan.http.push(h);
@@ -510,6 +542,26 @@ mod tests {
         let q = derive_pool(Ipv4Addr::new(10, 0, 0, 1), 5);
         assert_eq!(q.first, Ipv4Addr::new(10, 0, 0, 100));
         assert_eq!(q.last, Ipv4Addr::new(10, 0, 0, 104));
+    }
+
+    #[test]
+    fn link_local_binds_carry_the_interface_as_scope_id() {
+        let scope =
+            |ip: &str, interface: Option<u32>| match bind_addr(ip.parse().unwrap(), 547, interface)
+            {
+                SocketAddr::V6(v6) => v6.scope_id(),
+                SocketAddr::V4(_) => panic!("not IPv6"),
+            };
+        assert_eq!(scope("fe80::1", Some(12)), 12);
+        assert_eq!(scope("febf::1", Some(12)), 12);
+        // Only fe80::/10 takes a scope; others and a missing interface leave it zero.
+        assert_eq!(scope("fec0::1", Some(12)), 0);
+        assert_eq!(scope("fd00::1", Some(12)), 0);
+        assert_eq!(scope("fe80::1", None), 0);
+        assert_eq!(
+            bind_addr("10.0.0.1".parse().unwrap(), 69, Some(12)).port(),
+            69
+        );
     }
 
     #[test]

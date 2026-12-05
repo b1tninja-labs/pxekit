@@ -3,12 +3,13 @@
 //! replies that carry boot options only; no addresses are ever assigned, and there is no
 //! proxy `DHCPv6`, owner decision D3).
 //!
-//! # Gap: multicast
+//! # Multicast
 //!
-//! A real client sends its Solicit and Information-request to `ff02::1:2`. `std` can join a
-//! group only with an interface index (`UdpSocket::join_multicast_v6`), and the configuration
-//! names addresses, not interfaces, so no group is joined here and the responder hears
-//! unicast datagrams only. Guessing an index would join the wrong link, so this does not.
+//! A real client sends its Solicit and Information-request to `All_DHCP_Relay_Agents_and_Servers`,
+//! `ff02::1:2` (RFC 9915 sections 5 and 7.1). `std` can join a group only with an interface index
+//! (`UdpSocket::join_multicast_v6`), so the responder joins it when the configuration names one
+//! (`interface`, [`crate::config::Config::interface`]) and hears unicast datagrams only when it
+//! does not. Guessing an index would join the wrong link, so nothing is guessed.
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
@@ -41,6 +42,35 @@ const DUID_ENTERPRISE: u32 = 32473;
 pub(super) const MULTICAST_NOTE: &str = "DHCPv6 on {ip} is unicast only: no multicast group is \
      joined (std needs an interface index and the configuration names none), so a client that \
      sends to ff02::1:2 is not heard";
+
+/// `All_DHCP_Relay_Agents_and_Servers`, the link-scoped group clients send to (RFC 9915 section
+/// 7.1); servers and relay agents are members.
+pub(super) const ALL_RELAY_AGENTS_AND_SERVERS: Ipv6Addr =
+    Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
+
+/// Startup note: a link-local bind makes boot URLs the clients cannot use.
+pub(super) const LINK_LOCAL_URL_NOTE: &str = "DHCPv6 on {ip}: a link-local address is the      host part of any generated tftp:// boot URL, and a client cannot use it without a zone;      configure [http_boot] URLs or bind a ULA or global address as well";
+
+/// Join [`ALL_RELAY_AGENTS_AND_SERVERS`] on interface `index`.
+pub(super) fn join_group(socket: &UdpSocket, index: u32) -> io::Result<()> {
+    socket
+        .join_multicast_v6(&ALL_RELAY_AGENTS_AND_SERVERS, index)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "DHCPv6: cannot join {ALL_RELAY_AGENTS_AND_SERVERS} on interface index                      {index} (key `interface`): {e}; list indexes with                      `Get-NetAdapter | Select Name,ifIndex`"
+                ),
+            )
+        })
+}
+
+/// Startup note: the group was joined.
+pub(super) fn joined_note(ip: Ipv6Addr, index: u32) -> String {
+    format!(
+        "DHCPv6 on {ip} joined {ALL_RELAY_AGENTS_AND_SERVERS} on interface index {index};          reception on a real Hyper-V switch is unverified"
+    )
+}
 
 /// Whether a reply of `reply_len` octets may answer a request of `request_len` octets.
 pub(super) fn reply_allowed(request_len: usize, reply_len: usize) -> bool {
