@@ -15,7 +15,8 @@ network booting can be tested, which makes `hyperward` the first consumer.
 
 ## Depends on
 
-- **No other project in the workspace.** The protocol crates are standalone and sans-I/O.
+- **`dhcpkit` and `tftpkit`**, sibling repositories in the workspace (`D:\code\dhcpkit`, `D:\code\tftpkit`), as path dependencies since the `switch` branch (`docs/layout.md`). The path dependency is the answer to `tftpkit` decision D4; both are `publish = false`, so a version dependency waits for their publication. A checkout of `pxekit` alone does not build. `pxekit-http` is still in this workspace until `httpkit` exists.
+- The remaining protocol crates are sans-I/O.
 - **Intel PXE Specification 2.1 as text** (`ROADMAP.md` row `src.intel-pxe`, owner decision D6). It blocks the rows that
   need PXE sub-option codes and the ProxyDHCP exchange (`pxe.opt43.*`, `pxe.proxy.*`); DHCPv4, TFTP and HTTP rows do not
   wait for it.

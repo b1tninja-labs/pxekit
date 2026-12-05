@@ -16,6 +16,8 @@ Status: scaffold. Nothing here is implemented beyond `name()`.
     cargo test
     cargo doc --no-deps
 
+Sibling checkouts: TFTP and the generic DHCP codecs are the path dependencies `../tftpkit` and `../dhcpkit` (beside this directory); see `docs/layout.md`. Without them nothing builds.
+
 Minimum supported Rust version: 1.85 (see `docs/msrv.md`). Contributing: `CONTRIBUTING.md`.
 
 ## Plan

@@ -12,7 +12,7 @@ use std::net::Ipv4Addr;
 
 use crate::error::{DecodeError, EncodeError};
 use crate::v4::Options;
-use crate::v4::options::parse_area;
+use dhcpkit::v4::options::parse_area;
 
 /// A client system architecture type (RFC 4578 section 2.1).
 ///

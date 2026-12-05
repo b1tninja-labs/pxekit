@@ -1,6 +1,6 @@
 # pxeserve
 
-The lab network-boot server of the pxekit workspace: it drives the sans-I/O cores (`pxekit-dhcp`, `pxekit-tftp`, `pxekit-http`) with `std::net` sockets and threads, and ships simulated BIOS PXE, UEFI PXE and UEFI HTTP Boot clients for tests that need no network. It exists so that `hyperward` can test Hyper-V network booting; it is not a production boot server.
+The lab network-boot server of the pxekit workspace: it drives the sans-I/O cores (`pxekit-dhcp`, the sibling crate `tftpkit`, `pxekit-http`) with `std::net` sockets and threads, and ships simulated BIOS PXE, UEFI PXE and UEFI HTTP Boot clients for tests that need no network. It exists so that `hyperward` can test Hyper-V network booting; it is not a production boot server.
 
     pxeserve --bind 192.168.77.1 --root D:\lab\root --arch 0=undionly.kpxe --arch 7=snponly.efi
 

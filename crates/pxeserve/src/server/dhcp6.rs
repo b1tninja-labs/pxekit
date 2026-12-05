@@ -16,6 +16,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::sync::Arc;
 
 use pxekit_dhcp::pxe::Arch;
+use pxekit_dhcp::v6::MessageArchExt;
 use pxekit_dhcp::v6::{
     Datagram, Message, MessageType, Server as Core, ServerConfig, V6BootTable, code,
 };

@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::files::DirFiles;
-use pxekit_tftp::packet::MAX_REQUEST_LEN;
-use pxekit_tftp::{
+use tftpkit::packet::{MAX_REQUEST_LEN, is_error_datagram};
+use tftpkit::{
     ErrorCode, FileError, FileProvider, FileReader, Outcome, Packet, ServerAction, ServerConfig,
     ServerEvent, ServerSession,
 };
@@ -325,7 +325,11 @@ impl Transfer {
                         }
                         break match Packet::decode(&buf[..n]) {
                             Ok(packet) => ServerEvent::Packet { from, packet },
-                            Err(error) => ServerEvent::Malformed { from, error },
+                            Err(error) => ServerEvent::Malformed {
+                                from,
+                                error,
+                                was_error: is_error_datagram(&buf[..n]),
+                            },
                         };
                     }
                     Err(e) if transient(&e) => {}

@@ -15,6 +15,7 @@ use pxekit_dhcp::pxe::{
 };
 use pxekit_dhcp::v4::{self, MessageType, ProxyConfig, Received};
 use pxekit_dhcp::v6;
+use pxekit_dhcp::v6::MessageArchExt;
 
 fn iterations() -> usize {
     std::env::var("PXEKIT_FUZZ_ITERATIONS")

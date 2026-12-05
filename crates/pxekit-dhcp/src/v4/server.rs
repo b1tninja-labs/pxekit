@@ -3,15 +3,15 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use super::lease::Leases;
-use super::message::{Message, MessageType, Op};
-use super::options::code;
+use super::code;
+use super::{Message, MessageType, Op};
 use crate::error::ConfigError;
 use crate::pxe::{
     Arch, BootItem, BootServer, ClientKind, MenuItem, MenuPrompt, PxeVendorOptions, VendorClass,
     discovery, parse_arch_list, server_type,
 };
 use crate::user_class::UserClasses;
+use dhcpkit::v4::Leases;
 
 const SERVER_PORT: u16 = 67;
 const CLIENT_PORT: u16 = 68;

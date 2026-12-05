@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pxekit_dhcp::pxe::Arch;
+use pxekit_dhcp::v6::MessageArchExt;
 use pxekit_dhcp::v6::{Message, MessageType, Opt, code};
 use pxeserve::config::{BootFile, Config, Mode, Ports};
 use pxeserve::limits::{Limits, SystemClock};

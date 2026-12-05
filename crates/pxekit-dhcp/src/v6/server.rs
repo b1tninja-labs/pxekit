@@ -7,7 +7,7 @@
 
 use std::net::SocketAddrV6;
 
-use super::message::{IaNa, Message, MessageType, Opt, StatusCode, code};
+use super::{IaNa, Message, MessageArchExt, MessageType, Opt, StatusCode, code};
 use crate::error::ConfigError;
 use crate::pxe::{Arch, encode_arch_list};
 
