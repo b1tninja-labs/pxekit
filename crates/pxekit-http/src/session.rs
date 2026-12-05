@@ -140,22 +140,30 @@ impl<P: FileProvider> Session<P> {
         };
         let end = pos + 4;
         let parsed = parse_head(&self.inbuf[..end], &self.cfg.limits);
+        let head_only = self.inbuf.starts_with(b"HEAD ");
         self.inbuf.drain(..end);
         self.skipped_blank = false;
         match parsed {
             Ok(req) => self.respond(&req),
-            Err(e) => self.fail(e),
+            Err(e) => self.fail_for(e, head_only),
         }
     }
 
     fn fail(&mut self, err: ParseError) {
+        let head_only = self.inbuf.starts_with(b"HEAD ");
+        self.fail_for(err, head_only);
+    }
+
+    /// Queues the refusal for `err`. The answer to HEAD carries no content (RFC 9110 section 9.3.2,
+    /// paragraph 1), errors included; the method is known from the first bytes of the request line.
+    fn fail_for(&mut self, err: ParseError, head_only: bool) {
         let status = Status::from_error_code(err.status());
         let extra: Vec<(&str, String)> = if status == Status::MethodNotAllowed {
             vec![("Allow", "GET, HEAD".to_owned())]
         } else {
             Vec::new()
         };
-        self.simple(status, &extra, true, false);
+        self.simple(status, &extra, true, head_only);
         self.inbuf.clear();
     }
 
@@ -204,10 +212,17 @@ impl<P: FileProvider> Session<P> {
             self.simple(Status::BadRequest, &[], true, head_only);
             return;
         };
+        let keep_alive_hdr = !close && req.version == Version::Http10;
+        let mut extra: Vec<(&str, String)> = Vec::new();
+        if keep_alive_hdr {
+            extra.push(("Connection", "keep-alive".to_owned()));
+        }
         let len = match self.provider.file_len(&path) {
             Ok(Some(l)) => l,
             Ok(None) => {
-                self.simple(Status::NotFound, &[], close, head_only);
+                // An HTTP/1.0 client that asked for keep-alive must be told it got it
+                // (RFC 9112 section 9.3, paragraph 6), a 404 included.
+                self.simple(Status::NotFound, &extra, close, head_only);
                 return;
             }
             Err(_) => {
@@ -226,11 +241,6 @@ impl<P: FileProvider> Session<P> {
         } else {
             None
         };
-        let keep_alive_hdr = !close && req.version == Version::Http10;
-        let mut extra: Vec<(&str, String)> = Vec::new();
-        if keep_alive_hdr {
-            extra.push(("Connection", "keep-alive".to_owned()));
-        }
         let ctype = content_type_for(&path, self.cfg.content_types);
         match evaluate_range(range_hdr, len) {
             RangeOutcome::Full => {
