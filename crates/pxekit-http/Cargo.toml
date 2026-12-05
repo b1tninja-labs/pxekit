@@ -1,0 +1,12 @@
+[package]
+name = "pxekit-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal sans-I/O HTTP/1.1 server core for UEFI HTTP Boot (GET/HEAD, Range, keep-alive, strict request parsing, path sandbox)"
+readme = "README.md"
+publish = false
+
+[lints]
+workspace = true
