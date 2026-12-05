@@ -1,0 +1,12 @@
+[package]
+name = "pxekit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sans-I/O PXE and network-boot toolkit (DHCP/ProxyDHCP, TFTP, UEFI HTTP Boot) with a lab server for testing Hyper-V network booting"
+readme = "../../README.md"
+publish = false # remove once the name is confirmed free: python names.py --crates pxekit
+
+[lints]
+workspace = true
