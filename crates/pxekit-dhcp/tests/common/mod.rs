@@ -180,3 +180,51 @@ pub fn acquire(s: &mut Server, n: u8, now: u64) -> Message {
     assert_eq!(ack.message_type(), Some(MessageType::Ack));
     ack
 }
+
+/// xorshift64* (Vigna), the seeded generator used by the hostile tests.
+/// The state must not be zero.
+pub struct Xorshift64(pub u64);
+
+impl Xorshift64 {
+    pub fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    pub fn byte(&mut self) -> u8 {
+        self.next().to_le_bytes()[3]
+    }
+
+    /// A value in `0..n` (`n` must be non-zero).
+    pub fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() % n as u64).unwrap()
+    }
+}
+
+/// Call `f` once for every single-bit flip of `seed`.
+pub fn for_each_bit_flip(seed: &[u8], mut f: impl FnMut(&[u8])) {
+    let mut b = seed.to_vec();
+    for i in 0..b.len() {
+        for bit in 0..8 {
+            b[i] ^= 1 << bit;
+            f(&b);
+            b[i] ^= 1 << bit;
+        }
+    }
+}
+
+/// A BOOTREQUEST header (op 1, Ethernet, hlen 6) with the magic cookie and
+/// `options` appended verbatim.
+pub fn raw_v4(options: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; 240];
+    b[0] = 1;
+    b[1] = 1;
+    b[2] = 6;
+    b[236..240].copy_from_slice(&pxekit_dhcp::v4::MAGIC_COOKIE);
+    b.extend_from_slice(options);
+    b
+}

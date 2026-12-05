@@ -20,6 +20,13 @@ const OPT_IA_PD: u16 = 25;
 /// option. The server still discards an Information-request that carries it,
 /// the conservative reading of section 16.12 ("includes an IA option").
 const OPT_IA_TA: u16 = 4;
+/// Longest Client Identifier the server accepts: a DUID is a 2-octet type and
+/// at most 128 octets (RFC 9915 section 11.1). The server echoes it, so an
+/// unchecked one is a 1:1 reflection of up to 64 KiB.
+const MAX_DUID_OPTION: usize = 130;
+/// Largest UDP payload (65535 less the IPv4 and UDP headers). A reply above it
+/// cannot be sent as one datagram, so it is not built.
+const MAX_REPLY: usize = 65_507;
 
 /// Boot URL selection by client architecture.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -93,6 +100,14 @@ impl Server {
         let Ok(msg) = Message::decode(data) else {
             return Vec::new();
         };
+        if src.ip().is_multicast() || src.ip().is_unspecified() {
+            // A client message never comes from these; answering one would
+            // reflect the reply to a group or to nobody.
+            return Vec::new();
+        }
+        if msg.client_id().is_some_and(|c| c.len() > MAX_DUID_OPTION) {
+            return Vec::new();
+        }
         let reply_type = match msg.msg_type {
             MessageType::Solicit => {
                 if msg.client_id().is_none() || msg.server_id().is_some() {
@@ -127,6 +142,9 @@ impl Server {
         let Ok(payload) = out.encode() else {
             return Vec::new();
         };
+        if payload.len() > MAX_REPLY {
+            return Vec::new();
+        }
         vec![Datagram {
             dst: SocketAddrV6::new(*src.ip(), CLIENT_PORT, 0, src.scope_id()),
             payload,
