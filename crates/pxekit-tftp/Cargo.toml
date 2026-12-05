@@ -1,0 +1,11 @@
+[package]
+name = "pxekit-tftp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sans-I/O TFTP (RFC 1350 with options RFC 2347/2348/2349/7440) for network booting"
+publish = false
+
+[lints]
+workspace = true
