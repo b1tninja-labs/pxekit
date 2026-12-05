@@ -4,9 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Minimal sans-I/O HTTP/1.1 server core for UEFI HTTP Boot (GET/HEAD, Range, keep-alive, strict request parsing, path sandbox)"
+description = "UEFI HTTP Boot layer over httpkit: boot-URL composer (DHCPv4 option 67, DHCPv6 option 59) and the opt-in UEFI Content-Type labels"
 readme = "README.md"
 publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+# The generic sans-I/O HTTP/1.1 core (request head, responses, Range, sandbox, Session) was extracted to the sibling
+# repository httpkit; this crate keeps only what is UEFI-specific (httpkit docs/migration.md). Sibling checkout:
+# D:\code\httpkit beside D:\code\pxekit.
+httpkit = { path = "../../../httpkit/crates/httpkit" }

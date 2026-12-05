@@ -20,7 +20,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 pxekit-dhcp = { path = "../crates/pxekit-dhcp" }
 tftpkit = { path = "../../tftpkit/crates/tftpkit" }
-pxekit-http = { path = "../crates/pxekit-http" }
+httpkit = { path = "../../httpkit/crates/httpkit" }
 pxekit-fixtures = { path = "../crates/pxekit-fixtures" }
 
 [[bin]]

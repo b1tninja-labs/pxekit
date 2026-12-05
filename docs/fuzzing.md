@@ -34,10 +34,10 @@ libFuzzer link; that is the only external dependency and it appears only there.
 | `dhcp6_message` | `v6::Message::decode`, `IaNa::decode`, `IaAddr::decode`, `StatusCode::decode`, `parse_bootfile_params` |
 | `pxe_option43` | `pxe::PxeVendorOptions::decode`, `pxe::parse_arch_list` |
 | `tftp_packet` | `tftpkit::packet::Packet::decode` (path dependency `../../tftpkit/crates/tftpkit`) |
-| `http_request_head` | `pxekit_http::parse_head` with `Limits::default()` |
+| `http_request_head` | `httpkit::parse_head` with `Limits::default()` (path dependency `../../httpkit/crates/httpkit`; the `pxekit_http` re-export is the same function) |
 | `fixture_parse` | `pxekit_fixtures::parse` |
 
-These are the entry points the `hostile_*.rs` and `fuzz.rs` tests of each crate call. Each target only asserts
+These are the entry points the `hostile_*.rs` and `fuzz.rs` tests of each crate call (for `http_request_head` that is `httpkit`'s `tests/fuzz.rs`, whose seeded loops read `HTTPKIT_FUZZ_ITERATIONS`). Each target only asserts
 that the call returns; the invariants the hostile tests add (re-encode round trips, bounded allocation) are not
 repeated.
 

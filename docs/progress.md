@@ -91,6 +91,34 @@ public paths are re-exported and `v6::MessageArchExt` carries the `Arch`-typed a
   tables; clippy here does not lint them. A path dependency on sibling repositories breaks any CI that checks out only
   `pxekit`.
 
+## 2026-12-05: `switch2`: pxekit onto `httpkit`
+
+Branch `switch2` (from `main` at `ba5ec21`), the same approach as `switch`. `pxekit-http` depends on the sibling crate
+`httpkit` (path `../../../httpkit/crates/httpkit`; `httpkit/docs/migration.md` says `../../../httpkit`, which is the
+workspace root, not the package) and keeps only what is about UEFI HTTP Boot: `bootfile` (`boot_url`, `dhcpv4_option67`,
+`dhcpv6_option59`) and `content_type` (`ContentTypePolicy`, `content_type_for`, plus the new `uefi_content_type`, the hook
+shaped for `httpkit::Config::content_types`). The modules `request`, `response`, `range`, `sandbox`, `session` and
+`provider` are deleted; `lib.rs` re-exports the `httpkit` names, so `pxeserve` is unchanged (`HttpFiles` over `DirFiles`
+stays in `pxeserve/src/server/files.rs`; `pxeserve` sets no `content_types`, so its bytes are as before).
+
+- **Tests.** `cargo test` on `main` was 483 passed, 39 ignored; on `switch2` it is 394 passed, 39 ignored. The
+  `pxekit-http` suite that moved with its code is in `httpkit` (parser, smuggling, session, range, response, sandbox, fuzz and
+  the `hostile_*` files, same file and function names; `httpkit` runs them with its own count). Kept or added here:
+  `boot_url.rs` (5 tests, including `boot_url_name_length_limit_is_inclusive`, moved from `hostile_sweep.rs`) and the new
+  `content_type.rs` (2 tests; `content_type_policy` is the old `session.rs` test driven through `httpkit::Session` with
+  `uefi_content_type`). `httpkit` suite, run from here with a scratch target directory: all green.
+- **Behaviour difference.** `httpkit` answers an over-limit request line that is one endless run of token characters
+  with `501`, not `414` (RFC 9112 section 3). Two moved tests expect that; `ROADMAP.md` row `http.status` says so.
+- **Pointers.** `[ok]` rows that named `crates/pxekit-http/tests/...` tests now name `../httpkit/crates/httpkit/tests/...`
+  with the same file and function names. The script outside the repository reports 44 `[ok]` rows, 232 pointers, none
+  broken. No row was demoted, none flipped.
+- **Not covered any more.** `boot.hostile.noio` stays `[ok]` for the crates under `crates/`, but the HTTP core is no longer
+  scanned by `lint.rs` and `httpkit`'s own `hostile.noio` is `[open]`; the row says so.
+- **Fuzz.** `fuzz/` names `httpkit` (`../../httpkit/crates/httpkit`) instead of `pxekit-http`; the target `http_request_head`
+  calls `httpkit::parse_head`. Type-checked, not run (`docs/fuzzing.md`).
+- **Not done.** A path dependency on a sibling repository breaks any CI that checks out only `pxekit`. `httpkit` has its own
+  lint table; clippy here does not lint it. The seeded loops of the HTTP tests now read `HTTPKIT_FUZZ_ITERATIONS`.
+
 ## 2026-12-05: `ipxe77`, `v6iface` and `fsmove` merged; `fix3` truth pass
 
 Merged into `main` after `recon2`: `ipxe77` (iPXE user class option 77 decoder and `ipxe_script` selection), `v6iface`
