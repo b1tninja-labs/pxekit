@@ -12,6 +12,8 @@ pxekit-dhcp = { path = "../pxekit-dhcp" }
 pxekit-tftp = { path = "../pxekit-tftp" }
 # The server serves HTTP boot: the HTTP core is the session driven per connection.
 pxekit-http = { path = "../pxekit-http" }
+# The simulated clients write their transcripts as fixtures (a std-only crate of this workspace).
+pxekit-fixtures = { path = "../pxekit-fixtures" }
 
 [lints]
 workspace = true
