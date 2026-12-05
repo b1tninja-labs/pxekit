@@ -3,6 +3,67 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-05: `limitsrows`: time limits that fire, shutdown through the binary, and the clock seam
+
+Branch `limitsrows` (from `main` at `cac9ad3`). No sibling crate and no `pxekit-dhcp` file was touched.
+
+### Defect found and fixed
+
+An HTTP connection that sent one byte of a request head every few seconds was never idle, because every byte counted as
+progress and the head-size cap only stops at 8192 bytes: at the default 30 second idle limit that holds a connection slot
+for about 68 hours, and 32 such connections (the default cap) refuse every other client. `pxeserve` now times each request
+head from its first byte and closes the connection (`request head too slow`) when the head is still incomplete after
+`idle_timeout_secs`. A head completed and answered resets the timer, so a keep-alive client that keeps asking is not cut.
+Test: `http_slow_head_is_cut_although_every_byte_is_progress`, which failed on the unfixed source after 5 seconds of
+trickling.
+
+### Tests added and how each was broken once
+
+| Test (`crates/pxeserve/tests/server_loopback.rs` unless noted) | Broken by | Result |
+|---|---|---|
+| `http_connection_idle_past_the_limit_is_closed_and_frees_its_slot` | idle comparison times 1000 | fails (connection never closed) |
+| `http_slow_head_is_cut_although_every_byte_is_progress` | the head timer removed | fails |
+| `http_keep_alive_client_that_keeps_asking_is_not_cut_by_the_head_limit` | the head timer never reset | fails |
+| `http_head_over_the_size_limit_is_answered_431_and_closed` | the `max_head` assignment in `server.rs` removed | fails (many short lines, so only the whole-head cap refuses) |
+| `tftp_transfer_with_no_traffic_past_the_idle_limit_is_aborted_and_logged` | TFTP idle comparison times 1000 | fails |
+| `tftp_transfer_that_outlasts_the_total_time_is_aborted_even_while_the_client_acks` | total-time comparison times 1000 | fails |
+| `crates/pxeserve/tests/cli_binary.rs::a_stop_aborts_a_transfer_in_flight_tells_its_client_and_leaves_the_log_complete` | the shutdown check in the transfer loop disabled | fails (`detached` is 1) |
+| `crates/pxeserve/tests/cli_binary.rs::a_second_quit_does_force_the_exit_code_one_in_practice` | the forced exit on the second `quit` disabled | fails (the older test tolerates both outcomes and still passed) |
+
+All limits are real durations on the real clock (150 to 300 ms); waits poll against a 20 second bound, so a slow machine
+makes a test slower, not wrong. The concurrent-transfer cap, the HTTP connection cap, the per-peer rate limit and the
+lease cap already had tests and are unchanged (`tftp_concurrent_transfer_cap_refuses_the_next_request`,
+`http_connection_cap_refuses_past_the_limit`, `per_peer_rate_limit_drops_excess_datagrams`,
+`full_dhcp.rs::max_leases_caps_the_pool_that_is_derived_from_it`).
+
+### `srv.transport`: recommendation, nothing built
+
+The row asks for a simulated transport that drives the cores with a fake clock. Not built, deliberately:
+
+* The server's time is not read from one place. `tftp.rs` and `http.rs` use `Instant::now()` for deadlines and
+  `set_read_timeout` on real sockets for pacing; a fake clock that only replaced `Instant` would still need every blocking
+  read to be replaced by a simulated socket, which is a second transport, not a seam. That is the `simnet` plan
+  (`D:\code\simnet`, plan only), and duplicating it here is what this task was told not to do.
+* The one clock the crate does inject, `Clock` in `logging.rs` (`unix_millis`), serves the rate limiter and the log
+  stamps and already has `ManualClock`; the limiter tests use it.
+* The time limits do not need a fake clock to be tested: they are `Limits` values, and the tests above set them to tens of
+  milliseconds on the real transport.
+
+Recommendation: keep the row `[open]` until `simnet` exists; then give `Listener` and `Connection` a transport trait
+(`recv_timeout`, `send`, `now`) with the std sockets as one implementation, and move the two duplicated deadline loops into
+one function that both implementations drive. Until then the sans-I/O cores (`tftpkit::ServerSession`, `pxekit_http::Session`,
+`pxekit_dhcp`) are already driven with explicit events and no clock, and the end-to-end simulated clients run on loopback.
+
+### Rows
+
+| Row | Now |
+|---|---|
+| `srv.limits` | Qualifies to flip: every clause (concurrent TFTP, HTTP connections, head size at server level, idle, total transfer time, leases) has a test that fails when the limit is broken |
+| `http.keepalive` | Qualifies to flip: the idle timeout now fires under test (`http_connection_idle_past_the_limit_is_closed_and_frees_its_slot`, `http_keep_alive_client_that_keeps_asking_is_not_cut_by_the_head_limit`); the rest was already covered in `pxekit-http` |
+| `srv.shutdown` | Qualifies to flip on the owner's reading that the missing OS signal handler is a decision (D16), not a defect: abort, join within the deadline, log flush and the second stop request are tested through the binary |
+| `srv.transport` | Stays `[open]`; see the recommendation above |
+| `boot.hostile.amplify` | Already `[ok]`; no change |
+
 ## 2026-12-05: `switch`: pxekit onto `tftpkit` and `dhcpkit`
 
 Branch `switch` (from `main` at `085c63e`), the owner having approved the extraction. `crates/pxekit-tftp` is deleted and
@@ -213,6 +274,7 @@ unless `Set-VMFirmware` says otherwise (`docs/sources.md`, "Sources added after 
 | D12 | Move the tftp file code (`DirFiles`, `resolve_under`) out of the sans-I/O crate into `pxeserve` | Done by `fsmove`: both live in `pxeserve/src/files.rs`, the allowlist entries are gone and `boot.hostile.noio` is `[ok]` |
 | D13 | The 4011 and ARP broadcast question | `std` cannot install an ARP entry, so an OFFER or ACK for a client with `ciaddr` 0 is sent to 255.255.255.255 on the client port instead of unicast to `yiaddr`; whether real firmware accepts that when it did not set the broadcast flag is unverified (`docs/sweeps/full-dhcp.md`) |
 | D14 | The DHCPv6 multicast interface setting | Done by `v6iface`: the configuration takes an interface index, DHCPv6 joins `ff02::1:2` and a link-local bind takes it as scope id. Not tried against a real client |
+| D16 | Handle Ctrl-C and other operating-system signals | Not built: `std` has no signal API and `unsafe` is forbidden, so it needs a dependency or an exception to the lint table. `quit` on standard input and `PXESERVE_STOP_FILE` are the clean stops. The choice is the owner's; the `srv.shutdown` row's "second signal" is implemented for the second `quit` line only |
 | D15 | Option 77 (iPXE user class) logic | Done by `ipxe77`: a user class option 77 decoder, `ipxe_script` selection in the DHCPv4 core and the `pxeserve` configuration. Not tried against a real iPXE; the runbook and the hyperward contract may still carry the older advice to serve a non-chaining loader |
 
 ### Known stale text
