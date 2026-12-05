@@ -78,6 +78,20 @@ Full DHCP (`--mode dhcp`) makes `pxeserve` hand out leases. A second DHCP server
 
 No wildcard bind is allowed in this mode. When active, a `*** WARNING: FULL DHCP MODE ***` block is printed to standard error and the `mode` field of every JSON line says `dhcp`. The address pool is derived from the bind address, not configurable from the command line: the /24 containing the bind address, host numbers 100 to 199 (or 20 to 99 when the server's own host number is in 100 to 199), no router and no DNS, one-hour leases. Use it on a dedicated Internal or Private Hyper-V switch only, never an External switch on a shared network, and never the Default Switch (see `docs/hyperv-runbook.md`).
 
+## Chainloading iPXE
+
+A client that was itself chainloaded into iPXE would receive its architecture's boot file again and loop. Two optional
+top-level keys break the loop:
+
+    ipxe_script = chain.ipxe                      # a file under root; must exist; sent over TFTP
+    ipxe_script_url = http://192.168.50.1/chain.ipxe   # sent to UEFI HTTP Boot clients
+
+A request whose user class (option 77) is exactly `iPXE` (case-sensitive) gets the script instead of the
+per-architecture file; any other request, and any class without a configured target, is unchanged. The option is decoded
+as RFC 3004 length-prefixed instances, and a value that is not laid out that way is read as one plain class, because
+iPXE's own documentation says it sends the bare string (ipxe.org, web-read, summarised, unverified). No real iPXE has
+been run against this.
+
 ## Stopping
 
 Two clean ways, plus the process kill:

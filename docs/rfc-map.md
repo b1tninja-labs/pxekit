@@ -50,6 +50,12 @@ listed in "Errata that matter".
 | RFC 1350 | 7167 (technical) and 4971 (editorial), both verified | 6 | The two disagree with each other about the datagram length that ends a transfer (and with the printed 516); `tftp.read` ends a transfer on a DATA packet with fewer data bytes than the block size and does not use the datagram length |
 | RFC 2131 | 489, 490, 7177, 7367, 7368, 7369, 8719, all verified editorial | 3, 3.1, 3.2, 4.1 | typographical only; no behaviour changes |
 
+## User class (option 77)
+
+RFC 3004, Proposed Standard, current, no errata (rfc_info 2026-12-05): section 4 defines the value as one or more
+length-prefixed instances, each length non-zero, summing to the option length. `pxekit_dhcp::user_class` implements it
+and additionally accepts a plain unprefixed string, the form iPXE is documented (ipxe.org, web-read, not an RFC) to send.
+
 ## Not in the RFC series
 
 The Intel PXE Specification 2.1, the UEFI specification's PXE Base Code and HTTP Boot chapters, the IANA registries, and

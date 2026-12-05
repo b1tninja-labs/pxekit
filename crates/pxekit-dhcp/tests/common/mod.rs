@@ -35,6 +35,7 @@ pub const SERVER_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 1);
 
 pub fn boot_table() -> BootTable {
     BootTable {
+        ipxe: None,
         rules: vec![
             ArchRule {
                 archs: vec![Arch::INTEL_X86PC],

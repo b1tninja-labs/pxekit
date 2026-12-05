@@ -89,7 +89,7 @@ pub(super) struct Responder {
 /// `/` separators (the TFTP sandbox refuses a backslash).
 pub(super) fn boot_table(config: &crate::config::Config) -> BootTable {
     use pxekit_dhcp::pxe::Arch;
-    use pxekit_dhcp::v4::ArchRule;
+    use pxekit_dhcp::v4::{ArchRule, IpxeScript};
     let mut archs: Vec<u16> = config
         .boot_files
         .keys()
@@ -98,7 +98,16 @@ pub(super) fn boot_table(config: &crate::config::Config) -> BootTable {
         .collect();
     archs.sort_unstable();
     archs.dedup();
+    let ipxe =
+        (config.ipxe_script.is_some() || config.ipxe_script_url.is_some()).then(|| IpxeScript {
+            tftp_file: config
+                .ipxe_script
+                .as_ref()
+                .map(|f| f.name.replace('\\', "/")),
+            http_url: config.ipxe_script_url.clone(),
+        });
     BootTable {
+        ipxe,
         rules: archs
             .into_iter()
             .map(|a| ArchRule {

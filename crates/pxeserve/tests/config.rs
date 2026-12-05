@@ -447,3 +447,51 @@ fn garbage_never_panics() {
     }
     let _ = Path::new("");
 }
+
+#[test]
+fn ipxe_script_is_a_checked_file_under_the_root() {
+    let t = Tree::new();
+    fs::write(t.root().join("chain.ipxe"), b"#!ipxe\n").unwrap();
+    let c = t.raw("ipxe_script = chain.ipxe\n").validate().unwrap();
+    assert_eq!(c.ipxe_script.as_ref().unwrap().name, "chain.ipxe");
+    assert!(c.ipxe_script.as_ref().unwrap().path.is_file());
+    assert!(c.startup_message().contains("chain.ipxe"));
+    // Absent by default.
+    assert!(t.raw("").validate().unwrap().ipxe_script.is_none());
+    for bad in ["missing.ipxe", "../secret.txt", "boot"] {
+        let e = err_of(&t.raw(&format!("ipxe_script = {bad}\n")));
+        assert!(msg(&e).contains("ipxe_script"), "{bad}: {e}");
+    }
+    assert!(matches!(
+        RawConfig::parse(
+            "ipxe_script = a
+ipxe_script = b
+",
+            "test"
+        ),
+        Err(ConfigError::DuplicateKey { .. })
+    ));
+}
+
+#[test]
+fn ipxe_script_url_must_be_plain_http() {
+    let t = Tree::new();
+    let c = t
+        .raw("ipxe_script_url = http://192.168.50.1/chain.ipxe\n")
+        .validate()
+        .unwrap();
+    assert_eq!(
+        c.ipxe_script_url.as_deref(),
+        Some("http://192.168.50.1/chain.ipxe")
+    );
+    for bad in [
+        "https://h/x",
+        "ftp://h/x",
+        "h/x",
+        "http:///x",
+        "http://h/a b",
+    ] {
+        let e = err_of(&t.raw(&format!("ipxe_script_url = {bad}\n")));
+        assert!(msg(&e).contains("ipxe_script_url"), "{bad}: {e}");
+    }
+}
