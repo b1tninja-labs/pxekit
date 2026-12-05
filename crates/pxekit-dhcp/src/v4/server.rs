@@ -18,6 +18,8 @@ const CLIENT_PORT: u16 = 68;
 pub const PROXY_PORT: u16 = 4011;
 const MAX_POOL: u64 = 65_536;
 const DECLINE_QUARANTINE_SECS: u64 = 300;
+/// Longest client identifier (option 61) the server will key a lease on.
+const MAX_CLIENT_ID: usize = 255;
 
 /// One row of the boot file table: which architectures it serves and what
 /// to hand each kind of client.
@@ -234,6 +236,16 @@ impl Server {
         let Some(mt) = msg.message_type() else {
             return Vec::new();
         };
+        // The lease table keys every client by this identifier, twice. A
+        // single option is at most 255 octets; RFC 3396 concatenation can
+        // build one of 64 KiB, so cap it before it is stored.
+        if msg
+            .options
+            .get(code::CLIENT_ID)
+            .is_some_and(|id| id.len() > MAX_CLIENT_ID)
+        {
+            return Vec::new();
+        }
         // Direct unicast to someone else's server id is not for us.
         if let Some(sid) = msg.options.get_ipv4(code::SERVER_ID) {
             if sid != self.cfg.server_ip && mt != MessageType::Request {
@@ -315,6 +327,12 @@ impl Server {
         let nak = reply.message_type() == Some(MessageType::Nak);
         let mut dst_hw = None;
         let dst = if !req.giaddr.is_unspecified() {
+            if group_address(req.giaddr) {
+                // A relay agent address is a unicast address; a request that
+                // names the limited broadcast or a group would turn the
+                // reply into a broadcast or multicast.
+                return Vec::new();
+            }
             if nak {
                 reply.flags |= 0x8000;
             }
@@ -322,6 +340,9 @@ impl Server {
         } else if nak {
             SocketAddrV4::new(Ipv4Addr::BROADCAST, CLIENT_PORT)
         } else if !req.ciaddr.is_unspecified() {
+            if group_address(req.ciaddr) {
+                return Vec::new();
+            }
             SocketAddrV4::new(req.ciaddr, CLIENT_PORT)
         } else if req.broadcast() || reply.yiaddr.is_unspecified() {
             SocketAddrV4::new(Ipv4Addr::BROADCAST, CLIENT_PORT)
@@ -545,6 +566,13 @@ impl Server {
         pc: &ProxyConfig,
         mt: MessageType,
     ) -> Option<Datagram> {
+        // The ACK goes to the source address of the request. A client that
+        // is on 4011 already has an address, so a broadcast, group or
+        // unspecified source (or port 0) is a forgery meant to make this
+        // reply reach someone else.
+        if group_address(*rx.src.ip()) || rx.src.ip().is_unspecified() || rx.src.port() == 0 {
+            return None;
+        }
         if mt == MessageType::Request {
             if let Some(sid) = req.options.get_ipv4(code::SERVER_ID) {
                 if sid != self.cfg.server_ip {
@@ -596,6 +624,11 @@ impl Server {
             Err(_) => None,
         }
     }
+}
+
+/// The limited broadcast or a multicast group: never a unicast reply target.
+fn group_address(a: Ipv4Addr) -> bool {
+    a.is_broadcast() || a.is_multicast()
 }
 
 fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
