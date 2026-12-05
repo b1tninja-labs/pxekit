@@ -106,3 +106,14 @@ fn every_built_url_is_servable() {
         }
     }
 }
+
+/// O02: a host name of exactly 253 octets is usable, 254 is not.
+#[test]
+fn boot_url_name_length_limit_is_inclusive() {
+    let name = |n: usize| BootHost::Name("a".repeat(n));
+    assert!(boot_url(&name(253), 8080, "x").is_ok());
+    assert_eq!(
+        boot_url(&name(254), 8080, "x").unwrap_err(),
+        BootUrlError::BadName
+    );
+}

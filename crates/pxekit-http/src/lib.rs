@@ -1,23 +1,18 @@
-//! Minimal sans-I/O HTTP/1.1 server core for UEFI HTTP Boot.
+//! The UEFI HTTP Boot layer over [`httpkit`], the sibling crate that holds the generic HTTP/1.1 core.
 //!
-//! Nothing here touches a socket, a clock or a file system. A [`Session`] is fed the bytes a
-//! connection received and yields the bytes to send; files come from a [`FileProvider`]. See the
-//! crate `README.md` for the behaviours, limits and what is unverified.
+//! What stays here is what is about booting: the boot-URL composer ([`bootfile`], the `DHCPv4` option 67 and
+//! `DHCPv6` option 59 length rules) and the opt-in UEFI [`content_type`] labels. Everything else, the request
+//! head parser, responses, `Range`, the path sandbox and the [`Session`] state machine, is `httpkit`; the names
+//! are re-exported here so a caller that wrote `pxekit_http::Session` keeps compiling. Nothing here touches a
+//! socket, a clock or a file system. See the crate `README.md` for the UEFI notes and what is unverified.
 
 pub mod bootfile;
 pub mod content_type;
-pub mod provider;
-pub mod range;
-pub mod request;
-pub mod response;
-pub mod sandbox;
-pub mod session;
 
 pub use bootfile::{BootHost, BootUrlError, boot_url, dhcpv4_option67, dhcpv6_option59};
-pub use content_type::{ContentTypePolicy, content_type_for};
-pub use provider::{FileProvider, MemoryFiles};
-pub use range::{RangeOutcome, evaluate_range};
-pub use request::{Authority, Host, Limits, Method, ParseError, Request, Version, parse_head};
-pub use response::{ResponseError, Status, encode_head};
-pub use sandbox::{PathError, SafePath, sanitize_path};
-pub use session::{Config, Session};
+pub use content_type::{ContentTypePolicy, content_type_for, uefi_content_type};
+pub use httpkit::{
+    Authority, Config, ContentTypeFn, FileProvider, Host, Limits, MemoryFiles, Method, ParseError,
+    PathError, RangeOutcome, Request, ResponseError, SafePath, Session, Status, Version,
+    encode_head, evaluate_range, octet_stream, parse_head, sanitize_path,
+};

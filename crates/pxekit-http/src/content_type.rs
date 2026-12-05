@@ -6,7 +6,7 @@
 //! [`ContentTypePolicy::Uefi`] is an opt-in for firmware that is reported (unverified here) to
 //! look at specific media types; do not enable it without testing the target firmware.
 
-use crate::sandbox::SafePath;
+use httpkit::SafePath;
 
 /// How to label files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,4 +36,11 @@ pub fn content_type_for(path: &SafePath, policy: ContentTypePolicy) -> &'static 
         Some("img") => "application/vnd.efi-img",
         _ => "application/octet-stream",
     }
+}
+
+/// [`content_type_for`] with [`ContentTypePolicy::Uefi`], shaped for `httpkit::Config::content_types`
+/// (`Config { content_types: uefi_content_type, ..Config::default() }`).
+#[must_use]
+pub fn uefi_content_type(path: &SafePath) -> &'static str {
+    content_type_for(path, ContentTypePolicy::Uefi)
 }

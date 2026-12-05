@@ -16,8 +16,8 @@ Generation 2 guests (UEFI PXE and UEFI HTTP Boot). `ROADMAP.md` holds the rows, 
   (boot file URL, parameters, client architecture, network interface identifier), against the current RFC.
 - **TFTP** (`tftpkit`, a sibling repository since the `switch` branch; formerly `pxekit-tftp`): read transfers per RFC 1350 with the option extensions (negotiation, block size, timeout,
   transfer size, window size). Read-only server side.
-- **HTTP** (`pxekit-http`): the HTTP/1.1 subset a UEFI HTTP Boot client uses: GET and HEAD, Content-Length, single byte
-  range, persistent connections, URI target mapping. HTTP only.
+- **HTTP** (`httpkit`, a sibling repository since the `switch2` branch, with `pxekit-http` as the UEFI layer over it): the HTTP/1.1 subset a UEFI HTTP Boot client uses: GET and HEAD, Content-Length, single byte
+  range, persistent connections, URI target mapping. HTTP only. `pxekit-http` keeps the boot-URL composer and the opt-in UEFI `Content-Type` labels.
 - **Lab server** (`pxeserve`): a thin binary that drives the cores with sockets and a clock, and a simulated transport
   that drives the same cores without a network, so end-to-end tests run in CI without Hyper-V.
 - **Hyper-V facts**: what a Generation 1 and a Generation 2 guest send, recorded as fixtures, and a documented way to
@@ -57,11 +57,12 @@ Generation 2 guests (UEFI PXE and UEFI HTTP Boot). `ROADMAP.md` holds the rows, 
 |---|---|---|
 | `pxekit-dhcp` | PXE, ProxyDHCP, HTTP-boot DHCP handling and the DHCPv4/DHCPv6 boot servers; re-exports the `dhcpkit` codec paths | external: `dhcpkit` |
 | external: `tftpkit` | TFTP packets, options, transfer state machines, path sandbox, `DirFiles` (sibling repository `../tftpkit`; was `pxekit-tftp`) | nothing |
-| `pxekit-http` | HTTP/1.1 request head, responses, range, target mapping | nothing |
+| external: `httpkit` | HTTP/1.1 request head, responses, range, target mapping, path sandbox, `Session` (sibling repository `../httpkit`; was most of `pxekit-http`) | nothing |
+| `pxekit-http` | UEFI HTTP Boot layer: boot-URL composer (option 67, option 59), UEFI `Content-Type` labels; re-exports the `httpkit` names | external: `httpkit` |
 | `pxekit` | facade and the workspace lint test | none (the lint scans `crates/`) |
-| `pxeserve` | sockets, clock, config, logging, simulated transport; enables `tftpkit`'s `dirfs` file provider | `pxekit-dhcp`, `tftpkit`, `pxekit-http`, `pxekit-fixtures` |
+| `pxeserve` | sockets, clock, config, logging, simulated transport; enables `tftpkit`'s `dirfs` file provider | `pxekit-dhcp`, `tftpkit`, `pxekit-http` (and through it `httpkit`), `pxekit-fixtures` |
 
-The crate names are owner decision D1 in `ROADMAP.md`. `pxekit-tftp` and the codec half of `pxekit-dhcp` were extracted to the sibling repositories `tftpkit` and `dhcpkit` (path dependencies, `docs/layout.md`); `pxekit-http` is still in this workspace.
+The crate names are owner decision D1 in `ROADMAP.md`. `pxekit-tftp` and the codec half of `pxekit-dhcp` were extracted to the sibling repositories `tftpkit` and `dhcpkit` (path dependencies, `docs/layout.md`); `httpkit` was extracted the same way on the `switch2` branch, leaving `pxekit-http` as the UEFI layer.
 
 ## Hostile input
 

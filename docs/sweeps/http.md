@@ -5,6 +5,8 @@ three small real bugs in `crates/pxekit-http/src/` (each with a regression test)
 else. Protocol rules were taken from the RFC text through the `primarysource` tools (RFC 9110, RFC 9112),
 not from memory; the section is cited in the comment of the test that pins it.
 
+Pointer note (2026-12-05, branch `switch2`): the code this sweep mutated and the tests it names moved to the sibling repository `httpkit` (`D:\code\httpkit`, `crates/httpkit/src/` and `crates/httpkit/tests/`; `docs/layout.md`). Where this file says `crates/pxekit-http/src/<module>.rs` or `tests/<file>.rs`, read `../httpkit/crates/httpkit/src/<module>.rs` or `../httpkit/crates/httpkit/tests/<file>.rs`; the file names are unchanged. `crates/pxekit-http` now holds only `bootfile.rs` and `content_type.rs`, so the one sweep row in the boot URL composer (`O02`, `boot_url_name_length_limit_is_inclusive`) is still run by `cargo test -p pxekit-http`; every other row is re-run in `httpkit` (`httpkit/docs/evidence.md`: 77 of 83 mutants killed, the six survivors being this sweep's equivalent mutants). The tables below are the original record, unedited. After the move `httpkit` answers an endless over-limit request line of token characters with `501`, not `414`.
+
 ## Result
 
 | | count |

@@ -5,13 +5,13 @@
 //! * `DHCPv6` option 59 `OPT_BOOTFILE_URL` carries the URL (RFC 5970 section 3.1); an IPv6 address
 //!   host MUST be enclosed in `[` `]` (RFC 5970 section 3.1, paragraph 6).
 //!
-//! The builder only emits paths that [`crate::sanitize_path`] accepts, so it can never advertise
+//! The builder only emits paths that [`httpkit::sanitize_path`] accepts, so it can never advertise
 //! a file the server in this crate would refuse.
 
 use core::fmt::{self, Write as _};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::sandbox::sanitize_path;
+use httpkit::sanitize_path;
 
 /// The host part of a boot URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
