@@ -5,3 +5,4 @@ pub mod config;
 pub mod limits;
 pub mod logging;
 pub mod server;
+pub mod simclient;
