@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "note": "Pin list for lab boot assets. Nothing here is a hash upstream published: sha256 is null and pinned is false until the owner fetches once with -TrustOnFirstUse, checks the file by the route in docs/assets.md, and pastes the printed hash here with pinned set to true. Never invent a hash.",
+  "allowedHosts": [
+    "boot.ipxe.org",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com"
+  ],
+  "assets": [
+    {
+      "name": "undionly.kpxe",
+      "url": "https://boot.ipxe.org/x86_64-pcbios/undionly.kpxe",
+      "sha256": null,
+      "pinned": false,
+      "serves": "Hyper-V Generation 1, BIOS PXE, legacy network adapter",
+      "licence": "GPL-2.0-or-later with some GPL-compatible parts (also COPYING.UBDL in the source)"
+    },
+    {
+      "name": "ipxe.pxe",
+      "url": "https://boot.ipxe.org/x86_64-pcbios/ipxe.pxe",
+      "sha256": null,
+      "pinned": false,
+      "serves": "Hyper-V Generation 1, BIOS PXE, legacy network adapter",
+      "licence": "as undionly.kpxe"
+    },
+    {
+      "name": "ipxe.efi",
+      "url": "https://boot.ipxe.org/x86_64-efi/ipxe.efi",
+      "sha256": null,
+      "pinned": false,
+      "serves": "Hyper-V Generation 2, UEFI x64, Secure Boot off",
+      "licence": "as undionly.kpxe"
+    },
+    {
+      "name": "snponly.efi",
+      "url": "https://boot.ipxe.org/x86_64-efi/snponly.efi",
+      "sha256": null,
+      "pinned": false,
+      "serves": "Hyper-V Generation 2, UEFI x64, Secure Boot off",
+      "licence": "as undionly.kpxe"
+    },
+    {
+      "name": "ipxe-shimx64.efi",
+      "url": "https://github.com/ipxe/shim/releases/download/ipxe-16.1/ipxe-shimx64.efi",
+      "sha256": null,
+      "pinned": false,
+      "serves": "Hyper-V Generation 2, Secure Boot on (UEFI CA template); download URL form is GitHub's standard pattern, not read from a page",
+      "licence": "shim upstream licence not confirmed; see docs/assets.md"
+    },
+    {
+      "name": "wimboot",
+      "url": "https://github.com/ipxe/wimboot/releases/download/v2.9.0/wimboot",
+      "sha256": null,
+      "pinned": false,
+      "serves": "Windows PE over iPXE, BIOS and 64-bit UEFI; download URL form is GitHub's standard pattern, not read from a page",
+      "licence": "GPL-2.0 per ipxe.org/wimboot"
+    }
+  ]
+}

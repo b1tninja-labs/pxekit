@@ -67,3 +67,9 @@ what a reader of the brief would assume:
 - Every web-read name above came through a summarising fetch tool or a search snippet. `src.recheck` re-fetches raw text,
   records sha256 and date, and confirms each key name before a row is built.
 - Name: `pxekit` was not checked for crates.io, PyPI or trademarks (the scaffold's README says the name is not reserved).
+
+## Boot assets
+
+Upstream pages for the boot binaries a lab would fetch (iPXE builds, shim, wimboot), their licences and what integrity data
+they publish are in `docs/assets.md`, read 2026-12-05 through a summarising fetch tool and so also to be re-read raw. No
+binary was downloaded; `scripts/fetch-assets.ps1` and `assets.lock.json` are the owner's fetch-and-pin path.
