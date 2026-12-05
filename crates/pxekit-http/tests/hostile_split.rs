@@ -220,3 +220,39 @@ fn bit_flips_in_every_position_of_a_valid_head_are_survivable() {
         }
     }
 }
+
+#[test]
+fn an_overlong_request_line_gets_the_same_status_however_the_bytes_arrive() {
+    // A head of exactly max_head + 1 bytes whose request line is over its own limit: the session
+    // buffers at most max_head + 1 bytes, so this is the largest head it can see in one piece.
+    // RFC 9112 section 3 (paragraph 5): a request line longer than the server will parse is 414;
+    // the answer must not depend on whether the terminator arrived in the same read.
+    let tail = " HTTP/1.1\r\nHost: h\r\n\r\n";
+    let limits = Limits::default();
+    let target_len = limits.max_head + 1 - "GET /".len() - tail.len();
+    let head = format!("GET /{}{tail}", "a".repeat(target_len));
+    assert_eq!(head.len(), limits.max_head + 1);
+    let whole = run_one_shot(head.as_bytes());
+    assert_eq!(statuses(&whole.out), [414], "one read");
+    let cuts: Vec<usize> = (1..head.len()).collect();
+    let trickled = run_cuts(
+        small_files(),
+        Config::default(),
+        head.as_bytes(),
+        &cuts,
+        4096,
+    );
+    assert_eq!(statuses(&trickled.out), [414], "byte at a time");
+    let split = run_cuts(
+        small_files(),
+        Config::default(),
+        head.as_bytes(),
+        &[9000],
+        4096,
+    );
+    assert_eq!(statuses(&split.out), [414], "two reads");
+    assert_eq!(
+        parse_head(head.as_bytes(), &limits).unwrap_err().status(),
+        414
+    );
+}

@@ -36,7 +36,7 @@ limits bound memory, not time.
 | Field lines | obs-fold and whitespace after the start line: 400 (5.2, 2.2). Whitespace before the colon: 400 (5.1). Non-token names: 400. Values: printable ASCII, SP, HTAB only; NUL, other controls, DEL and non-ASCII: 400. |
 | Request bodies | None are read. `Content-Length` of 0 (also `0, 0`) is fine; any positive value: 400. Differing, signed, hex, empty or garbage values: 400 (6.3 item 5). `Transfer-Encoding` of any kind: 501 (6.1); with `Content-Length`, or on HTTP/1.0: 400 (6.1, 6.3 item 3). Every refusal closes the connection and nothing queued behind it is answered. |
 | Persistence | 1.1 persistent unless `Connection: close`; 1.0 only with `Connection: keep-alive` (RFC 9112 9.3), answered with `Connection: keep-alive`. Errors always close. `Upgrade` is ignored, never honoured. Pipelined requests are answered in order, one at a time. |
-| GET/HEAD | 200 with `Content-Length`, `Content-Type`, `Accept-Ranges: bytes`. HEAD sends the same head, no body. Never chunked: the length comes from the provider. 404 keeps a persistent connection open. Provider error before the head: 500 and close. Provider error or short file mid-body: `poll_transmit` returns `Err` and the session is dead (the length is already promised). |
+| GET/HEAD | 200 with `Content-Length`, `Content-Type`, `Accept-Ranges: bytes`. HEAD sends the same head, no body; a refusal of a HEAD request (400, 405, 414, 431, 501, 505) is a head with no body too (RFC 9110 9.3.2). Never chunked: the length comes from the provider. 404 keeps a persistent connection open. Provider error before the head: 500 and close. Provider error or short file mid-body: `poll_transmit` returns `Err` and the session is dead (the length is already promised). |
 | Range | Single range only: `a-b`, `a-`, `-n`, clamped per RFC 9110 14.1.2, answered 206 with `Content-Range: bytes a-b/len`. Well-formed but unsatisfiable: 416 with `Content-Range: bytes */len`. Multiple ranges, other unit, malformed spec, empty file, two `Range` lines, any `If-Range` (no validator is ever issued, so it cannot match), or a non-GET: the header is ignored and the whole file is sent with 200 (RFC 9110 14.2 permits ignoring). No `multipart/byteranges`. Numbers saturate rather than overflow. OWS after `=` is accepted (errata 7306). |
 | Not built | 304/conditional requests (no `ETag` or `Last-Modified` exists to compare), `Date` (a core without a clock must not send it, RFC 9110 6.6.1), `Server`, compression, TLS, multipart ranges, `OPTIONS`, request bodies, trailers. |
 | Content-Type | `application/octet-stream` for everything by default. `ContentTypePolicy::Uefi` is an opt-in that labels `.efi`, `.iso`, `.img` with `application/efi`, `application/vnd.efi-iso`, `application/vnd.efi-img`; those values are **unverified** (see below). |
@@ -89,6 +89,6 @@ Unverified firmware behaviours (nothing in this crate relies on them being true 
 ## Tests
 
 `cargo test -p pxekit-http`. `PXEKIT_FUZZ_ITERATIONS` scales the seeded (splitmix64) loops;
-failure messages carry the seed and iteration. Mutation checks are listed in the commit that
-added them; the method is to break each guard once, see a failure, and revert.
+failure messages carry the seed and iteration. Hostile-input suites are `tests/hostile_*.rs`; the mutation sweep (85 one-expression mutants, method and
+outcomes) is in `docs/sweeps/http.md` at the workspace root.
 
