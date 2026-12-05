@@ -25,6 +25,18 @@ use crate::packet::{DecodeError, ErrorCode, Mode, Options, Packet, Request};
 use crate::provider::FileError;
 use crate::sandbox::validate_name;
 
+/// True when a datagram may be answered at `a`: a unicast address with a real port.
+///
+/// A reply to a broadcast, multicast or unspecified address, or to port 0, can only come from a
+/// spoofed or broken source and would reach many hosts (or none) for one request.
+pub(crate) fn is_replyable(a: &SocketAddr) -> bool {
+    let ip = a.ip();
+    a.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && ip != std::net::Ipv4Addr::BROADCAST
+}
+
 /// How a session ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -153,7 +165,13 @@ impl ServerSession {
             retries: 0,
         };
         let mut acts = Vec::new();
-        s.begin(first, &mut acts);
+        if is_replyable(&peer) {
+            s.begin(first, &mut acts);
+        } else {
+            acts.push(ServerAction::Finish(Outcome::Refused(
+                "unusable source address".into(),
+            )));
+        }
         (s, acts)
     }
 
@@ -247,9 +265,11 @@ impl ServerSession {
             ServerEvent::Packet { from, packet } => {
                 if from == self.peer {
                     self.on_packet(packet, &mut acts);
-                } else {
+                } else if is_replyable(&from) && !matches!(packet, Packet::Error { .. }) {
                     // RFC 1350 section 4: answer a wrong TID with an error "while not
-                    // disturbing the transfer".
+                    // disturbing the transfer". An ERROR is never answered (section 7: not
+                    // acknowledged or retransmitted); answering one would let two sessions
+                    // bounce errors at each other for ever.
                     acts.push(ServerAction::Send {
                         to: from,
                         packet: Packet::error(ErrorCode::UnknownTid, "unknown transfer ID"),
@@ -257,10 +277,12 @@ impl ServerSession {
                 }
             }
             ServerEvent::Malformed { from, error } => {
-                acts.push(ServerAction::Send {
-                    to: from,
-                    packet: error.to_error_packet(),
-                });
+                if is_replyable(&from) {
+                    acts.push(ServerAction::Send {
+                        to: from,
+                        packet: error.to_error_packet(),
+                    });
+                }
                 if from == self.peer {
                     self.end(&mut acts, Outcome::Failed(error.to_string()));
                 }
