@@ -1,0 +1,33 @@
+pxekit-fixture v1
+name: synthetic-tftp-read-oack
+provenance: synthetic
+capture-date: none
+host-os-build: none
+guest-generation: none
+guest-firmware: none
+nic-type: none
+source: SYNTHETIC: every value (xid, MAC, UUID, UNDI version, addresses) is a placeholder; none was observed on a Hyper-V guest and nothing here is evidence of what any firmware sends
+source: built by pxekit-tftp Packet::encode in crates/pxekit-fixtures/tests/synthetic.rs
+source: RFC 1350 section 5 RRQ and OACK framing; RFC 2347, RFC 2348 (blksize), RFC 2349 (tsize)
+source: the option set and values are a toy; which options a Hyper-V client asks for is unmeasured
+
+packet
+proto: tftp
+dir: c2s
+time: 0.000000
+src: 192.0.2.100:49152
+dst: 192.0.2.1:69
+len: 38
+0000  00 01 69 70 78 65 2e 65 66 69 00 6f 63 74 65 74
+0010  00 74 73 69 7a 65 00 30 00 62 6c 6b 73 69 7a 65
+0020  00 31 34 35 36 00
+
+packet
+proto: tftp
+dir: s2c
+time: 0.001500
+src: 192.0.2.1:50000
+dst: 192.0.2.100:49152
+len: 28
+0000  00 06 74 73 69 7a 65 00 31 32 33 34 35 36 00 62
+0010  6c 6b 73 69 7a 65 00 31 34 35 36 00
