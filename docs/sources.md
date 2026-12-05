@@ -60,9 +60,13 @@ what a reader of the brief would assume:
 - The DHCPv4 vendor encapsulation sub-option codes for PXE (all from the Intel document; none recorded here).
 - A Microsoft document on what a Hyper-V guest firmware sends in options 60, 93, 94 and 97: only packet captures answer
   it (`hv.fixtures`, owner decision D7).
+- Real Hyper-V captures: none exist. `fixtures/synthetic/` is built from the encoders and the RFCs and is evidence of nothing
+  about Hyper-V (`docs/fixtures.md`).
 - Any use of PXE or HTTP Boot content in the `primarysource` corpora other than rfc: not searched (no reason to expect it).
 
 ## Unverified
+
+- pktmon flag spellings used by `scripts/capture-hyperv.ps1` were read on Microsoft Learn on 2026-12-05 (`pktmon start`, `pktmon filter add`, `pktmon etl2pcap`, the pktmon overview); the elevation requirement, MAC filter spelling and etl2pcap timestamp fidelity were not stated there. Never run on a host.
 
 - Every web-read name above came through a summarising fetch tool or a search snippet. `src.recheck` re-fetches raw text,
   records sha256 and date, and confirms each key name before a row is built.

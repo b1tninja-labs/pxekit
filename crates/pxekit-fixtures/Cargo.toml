@@ -1,0 +1,18 @@
+[package]
+name = "pxekit-fixtures"
+description = "Parser and writer for the pxekit packet-exchange fixture text format (std only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+# Synthetic fixtures are produced by the real encoders, never typed from memory.
+pxekit-dhcp = { path = "../pxekit-dhcp" }
+pxekit-tftp = { path = "../pxekit-tftp" }

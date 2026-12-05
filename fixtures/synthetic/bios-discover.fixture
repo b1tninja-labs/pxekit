@@ -1,0 +1,40 @@
+pxekit-fixture v1
+name: synthetic-bios-discover
+provenance: synthetic
+capture-date: none
+host-os-build: none
+guest-generation: none
+guest-firmware: none
+nic-type: none
+source: SYNTHETIC: every value (xid, MAC, UUID, UNDI version, addresses) is a placeholder; none was observed on a Hyper-V guest and nothing here is evidence of what any firmware sends
+source: built by pxekit-dhcp Message::encode in crates/pxekit-fixtures/tests/synthetic.rs
+source: RFC 2131 message layout; RFC 4578 sections 2.1 to 2.3 for options 93, 94, 97; option 60 string per docs/research/intel-pxe-spec-notes.md
+source: architecture 0 is the BIOS value in the IANA Processor Architecture Types registry
+
+packet
+proto: dhcp4
+dir: c2s
+time: 0.000000
+src: 0.0.0.0:68
+dst: 255.255.255.255:67
+len: 317
+0000  01 01 06 00 50 58 45 31 00 00 80 00 00 00 00 00
+0010  00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00
+0020  00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0030  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0040  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0050  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0060  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0070  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0080  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0090  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00a0  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00b0  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00c0  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00d0  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00e0  00 00 00 00 00 00 00 00 00 00 00 00 63 82 53 63
+00f0  35 01 01 37 05 01 03 06 42 43 39 02 05 c0 3c 20
+0100  50 58 45 43 6c 69 65 6e 74 3a 41 72 63 68 3a 30
+0110  30 30 30 30 3a 55 4e 44 49 3a 30 30 33 30 31 36
+0120  5d 02 00 00 5e 03 01 03 10 61 11 00 a0 a1 a2 a3
+0130  a4 a5 a6 a7 a8 a9 aa ab ac ad ae af ff
