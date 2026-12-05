@@ -5,11 +5,13 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use super::code;
 use super::{Message, MessageType, Op};
+use crate::classify::{Class, classify};
 use crate::error::ConfigError;
 use crate::pxe::{
-    Arch, BootItem, BootServer, ClientKind, MenuItem, MenuPrompt, PxeVendorOptions, VendorClass,
-    discovery, parse_arch_list, server_type,
+    Arch, BootItem, BootServer, ClientKind, MenuItem, MenuPrompt, PxeVendorOptions, discovery,
+    server_type,
 };
+use crate::uri::BootUri;
 use crate::user_class::UserClasses;
 use dhcpkit::v4::Leases;
 
@@ -203,11 +205,55 @@ struct ClientInfo {
     ipxe: bool,
 }
 
+/// Name service information passed to `HTTPClient` clients, for a boot URI whose host is a registered
+/// name (UEFI 2.11 24.7.4.1.1 and 24.7.5: the client records "optional name server" information from an
+/// offer, needed only when the URI has a name). Nothing here is required: a server without it still
+/// serves every boot URI whose host is an IP address.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NameInfo {
+    /// Domain name servers, sent as option 6 (RFC 2132 3.8) unless the reply already carries option 6
+    /// from the address pool. At most 63, so the list fits one option.
+    pub dns: Vec<Ipv4Addr>,
+    /// Domain name, sent as option 15 (RFC 2132 3.17): letters, digits, `-` and `.` only, at most 255
+    /// octets. UEFI does not mention option 15; it is passed through only when configured.
+    pub domain: Option<String>,
+}
+
+impl NameInfo {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.dns.len() > 63 {
+            return Err(ConfigError("more than 63 name servers do not fit option 6"));
+        }
+        if self
+            .dns
+            .iter()
+            .any(|a| a.is_unspecified() || a.is_broadcast() || a.is_multicast())
+        {
+            return Err(ConfigError(
+                "name server is unspecified, broadcast or multicast",
+            ));
+        }
+        if let Some(d) = &self.domain {
+            let ok = !d.is_empty()
+                && d.len() <= 255
+                && d.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+            if !ok {
+                return Err(ConfigError(
+                    "domain name must be 1 to 255 of letters, digits, '-' and '.'",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The server state machine.
 #[derive(Debug)]
 pub struct Server {
     cfg: ServerConfig,
     leases: Option<Leases>,
+    names: NameInfo,
 }
 
 impl Server {
@@ -219,6 +265,18 @@ impl Server {
     pub fn new(cfg: ServerConfig) -> Result<Self, ConfigError> {
         if cfg.max_reply_len < 300 {
             return Err(ConfigError("max_reply_len below 300"));
+        }
+        // A boot URL is placed in option 67 as configured, so it must be an absolute `http` URI
+        // that the RFC 3986 grammar accepts (ROADMAP `httpboot.uri`); `https` is refused.
+        let urls = cfg
+            .boot
+            .rules
+            .iter()
+            .filter_map(|r| r.http_url.as_deref())
+            .chain(cfg.boot.ipxe.iter().filter_map(|s| s.http_url.as_deref()));
+        for u in urls {
+            BootUri::http_boot_long(u)
+                .map_err(|_| ConfigError("HTTP boot URL is not an absolute http URI"))?;
         }
         let leases = match &cfg.mode {
             Mode::Full(p) => {
@@ -256,7 +314,65 @@ impl Server {
                 None
             }
         };
-        Ok(Self { cfg, leases })
+        Ok(Self {
+            cfg,
+            leases,
+            names: NameInfo::default(),
+        })
+    }
+
+    /// Set the name service information passed to `HTTPClient` clients.
+    ///
+    /// # Errors
+    /// [`ConfigError`] for more than 63 servers, a server that is unspecified, broadcast or multicast,
+    /// or a domain name that is empty, over 255 octets or has a character other than a letter, digit,
+    /// `-` or `.`.
+    pub fn with_name_info(mut self, names: NameInfo) -> Result<Self, ConfigError> {
+        names.validate()?;
+        self.names = names;
+        Ok(self)
+    }
+
+    /// Whether any name server is known: the pool's (full mode) or [`NameInfo::dns`].
+    fn dns_known(&self) -> bool {
+        !self.names.dns.is_empty() || matches!(&self.cfg.mode, Mode::Full(p) if !p.dns.is_empty())
+    }
+
+    /// Configured HTTP boot URLs whose host is a registered name while no name server is configured.
+    /// The server offers none of them (a client could not resolve the host); a caller logs this list
+    /// at startup.
+    #[must_use]
+    pub fn unresolvable_http_targets(&self) -> Vec<&str> {
+        if self.dns_known() {
+            return Vec::new();
+        }
+        self.cfg
+            .boot
+            .rules
+            .iter()
+            .filter_map(|r| r.http_url.as_deref())
+            .chain(
+                self.cfg
+                    .boot
+                    .ipxe
+                    .iter()
+                    .filter_map(|s| s.http_url.as_deref()),
+            )
+            .filter(|u| BootUri::http_boot_long(u).is_ok_and(|b| b.needs_name_server()))
+            .collect()
+    }
+
+    /// The boot target for a client, with the HTTP rule applied: a URL whose host is a name is not
+    /// offered while no name server is configured.
+    fn target_for(&self, ci: &ClientInfo) -> Option<&str> {
+        let t = self.cfg.boot.select_for(ci.kind, &ci.archs, ci.ipxe)?;
+        if ci.kind == ClientKind::Http
+            && !self.dns_known()
+            && BootUri::http_boot_long(t).is_ok_and(|b| b.needs_name_server())
+        {
+            return None;
+        }
+        Some(t)
     }
 
     /// Whether this server hands out addresses ([`Mode::Full`]) rather than
@@ -302,14 +418,16 @@ impl Server {
     }
 
     fn classify(msg: &Message) -> Option<ClientInfo> {
-        let vc = VendorClass::parse(msg.options.get(code::VENDOR_CLASS)?)?;
-        let mut archs = msg
-            .options
-            .get(code::CLIENT_ARCH)
-            .and_then(|v| parse_arch_list(v).ok())
-            .unwrap_or_default();
-        if archs.is_empty() {
-            archs.extend(vc.arch);
+        // `classify` lets the architecture option win and reports a disagreement, but the family a
+        // reply speaks is the class the client announced: UEFI 24.7.4.1.1 has a service answer a
+        // request whose option 60 is `HTTPClient` with `HTTPClient`, whatever option 93 holds. The
+        // architecture list still selects the boot target.
+        let c = classify(
+            msg.options.get(code::VENDOR_CLASS),
+            msg.options.get(code::CLIENT_ARCH),
+        );
+        if c.class == Class::NotPxe {
+            return None;
         }
         let ipxe = msg
             .options
@@ -317,8 +435,8 @@ impl Server {
             .and_then(|v| UserClasses::parse(v).ok())
             .is_some_and(|u| u.is_ipxe());
         Some(ClientInfo {
-            kind: vc.kind,
-            archs,
+            kind: c.vendor?.kind,
+            archs: c.archs,
             ipxe,
         })
     }
@@ -327,6 +445,11 @@ impl Server {
         let mut r = req.reply_skeleton();
         r.options.set(code::MESSAGE_TYPE, [mt.to_u8()]);
         r.options.set_ipv4(code::SERVER_ID, self.cfg.server_ip);
+        // RFC 6842 section 3: a client identifier the client sent comes back unaltered in OFFER, ACK and
+        // NAK, and one it did not send is never added.
+        if let Some(id) = req.options.get(code::CLIENT_ID) {
+            r.options.set(code::CLIENT_ID, id);
+        }
         r
     }
 
@@ -357,9 +480,21 @@ impl Server {
             }
             ClientKind::Http => {
                 reply.options.set(code::BOOTFILE_NAME, target);
+                self.add_name_options(reply);
             }
         }
         Self::echo_identity(req, reply, ci.kind);
+    }
+
+    /// Pass the configured name service information to an `HTTPClient` (ROADMAP `httpboot.options`).
+    /// A name server already set by the address pool is kept.
+    fn add_name_options(&self, reply: &mut Message) {
+        if !self.names.dns.is_empty() && !reply.options.contains(code::DNS) {
+            reply.options.set_ipv4_list(code::DNS, &self.names.dns);
+        }
+        if let Some(d) = &self.names.domain {
+            reply.options.set(code::DOMAIN_NAME, d.as_bytes());
+        }
     }
 
     fn max_len(&self, req: &Message) -> usize {
@@ -448,10 +583,7 @@ impl Server {
             MessageType::Discover => {
                 let requested = req.options.get_ipv4(code::REQUESTED_IP).map(u32::from);
                 let ip = leases.allocate(&key, requested, now, u64::from(pool.offer_hold_secs))?;
-                let mut r = self.base_reply(req, MessageType::Offer);
-                r.yiaddr = Ipv4Addr::from(ip);
-                Self::lease_opts(&mut r, &pool);
-                self.maybe_boot(req, &mut r, ci.as_ref());
+                let mut r = self.compose_offer(req, Some(Ipv4Addr::from(ip)))?;
                 self.send(req, &mut r).pop()
             }
             MessageType::Request => {
@@ -530,25 +662,48 @@ impl Server {
 
     fn maybe_boot(&self, req: &Message, reply: &mut Message, ci: Option<&ClientInfo>) {
         let Some(ci) = ci else { return };
-        if let Some(t) = self.cfg.boot.select_for(ci.kind, &ci.archs, ci.ipxe) {
+        if let Some(t) = self.target_for(ci) {
             self.add_boot_fields(req, reply, ci, t);
         }
     }
 
-    // --------------------------------------------------------------- proxy
-
-    fn handle_proxy(&self, rx: &Received<'_>, req: &Message, mt: MessageType) -> Option<Datagram> {
-        let Mode::Proxy(pc) = &self.cfg.mode else {
-            return None;
-        };
-        let ci = Self::classify(req)?;
-        if ci.kind == ClientKind::Http && !pc.answer_http {
-            return None;
-        }
-        let target = self.cfg.boot.select_for(ci.kind, &ci.archs, ci.ipxe)?;
-        let on_proxy_port = rx.local_port == PROXY_PORT;
-        match (mt, on_proxy_port) {
-            (MessageType::Discover, false) => {
+    /// Compose the DHCPOFFER for a DISCOVER: the one place both server modes build an offer.
+    ///
+    /// - Full mode (`yiaddr` is the address the pool allocated): the lease options, and the boot fields
+    ///   when the client is a boot client with a target in the boot table.
+    /// - Proxy mode (`yiaddr` must be `None`): `yiaddr` stays zero (Intel PXE 2.1 2.2.3 and Table 2-3),
+    ///   with either the boot fields and option 43 `PXE_DISCOVERY_CONTROL` "use the boot file" bit, or,
+    ///   in the two-step menu flow, option 43 carrying `PXE_BOOT_SERVERS`, `PXE_BOOT_MENU`,
+    ///   `PXE_MENU_PROMPT` and the discovery control bits that send the client to unicast discovery.
+    ///
+    /// For a boot client the offer carries option 60 `PXEClient` (or `HTTPClient`) and echoes the client's
+    /// options 93, 94 and 97 where it sent them: RFC 4578 sections 2.1 to 2.3 say each "MUST be present
+    /// in all DHCP and PXE packets sent by PXE-compliant clients and servers". An option the client did
+    /// not send is not invented. A client identifier (option 61) it sent comes back unaltered
+    /// (RFC 6842 section 3).
+    ///
+    /// `None` when there is no offer to make: a proxy for a client it has no target for or does not
+    /// answer, a proxy given an address, or full mode without one.
+    #[must_use]
+    pub fn compose_offer(&self, req: &Message, yiaddr: Option<Ipv4Addr>) -> Option<Message> {
+        let ci = Self::classify(req);
+        match &self.cfg.mode {
+            Mode::Full(pool) => {
+                let mut r = self.base_reply(req, MessageType::Offer);
+                r.yiaddr = yiaddr?;
+                Self::lease_opts(&mut r, pool);
+                self.maybe_boot(req, &mut r, ci.as_ref());
+                Some(r)
+            }
+            Mode::Proxy(pc) => {
+                if yiaddr.is_some() {
+                    return None;
+                }
+                let ci = ci?;
+                if ci.kind == ClientKind::Http && !pc.answer_http {
+                    return None;
+                }
+                let target = self.target_for(&ci)?;
                 let mut r = self.base_reply(req, MessageType::Offer);
                 Self::echo_identity(req, &mut r, ci.kind);
                 match (&pc.menu, ci.kind) {
@@ -588,6 +743,26 @@ impl Server {
                     }
                     (_, ClientKind::Http) => self.add_boot_fields(req, &mut r, &ci, target),
                 }
+                Some(r)
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- proxy
+
+    fn handle_proxy(&self, rx: &Received<'_>, req: &Message, mt: MessageType) -> Option<Datagram> {
+        let Mode::Proxy(pc) = &self.cfg.mode else {
+            return None;
+        };
+        let ci = Self::classify(req)?;
+        if ci.kind == ClientKind::Http && !pc.answer_http {
+            return None;
+        }
+        let target = self.target_for(&ci)?;
+        let on_proxy_port = rx.local_port == PROXY_PORT;
+        match (mt, on_proxy_port) {
+            (MessageType::Discover, false) => {
+                let mut r = self.compose_offer(req, None)?;
                 self.send(req, &mut r).pop()
             }
             (MessageType::Request | MessageType::Inform, true) => {
@@ -653,14 +828,9 @@ impl Server {
                 ..Default::default()
             };
             r.options.set(code::VENDOR_SPECIFIC, v.encode().ok()?);
-            // Table 2-5 lists "97 & 61": option 61 repeats the UUID.
-            let uuid = req
-                .options
-                .get(code::CLIENT_ID)
-                .or_else(|| req.options.get(code::CLIENT_UUID));
-            if let Some(u) = uuid {
-                r.options.set(code::CLIENT_ID, u);
-            }
+            // Table 2-5 lists "97 & 61": the client's request carries both (Table 2-4), and
+            // `base_reply` returns option 61 unaltered. Where the client sent no option 61, none is
+            // added: RFC 6842 section 3 says a server MUST NOT, and it is later than the PXE text.
         }
         match r.encode(self.max_len(req)) {
             Ok(payload) => Some(Datagram {

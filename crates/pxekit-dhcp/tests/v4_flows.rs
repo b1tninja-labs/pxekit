@@ -750,6 +750,9 @@ fn proxy_state_is_independent_of_time_and_pool() {
 
 fn boot_request(layer: Option<u16>, n: u8) -> pxekit_dhcp::v4::Message {
     let mut r = pxe_client(MessageType::Request, n, 7);
+    // Intel PXE 2.1 Table 2-4: the boot-server request carries "97 and 61", the same UUID twice.
+    let uuid = r.options.get(code::CLIENT_UUID).unwrap().to_vec();
+    r.options.set(code::CLIENT_ID, uuid);
     if let Some(layer) = layer {
         let v = PxeVendorOptions {
             boot_item: Some(BootItem { kind: 0, layer }),
@@ -766,7 +769,9 @@ const CLIENT_4011: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 7
 fn boot_server_ack_carries_boot_item_and_both_uuid_options() {
     // Intel PXE 2.1 Table 2-5 and the text under it (p.28): the ACK must
     // include 53, 54, "97 & 61", 60 "PXEClient" and option 43 holding
-    // PXE_BOOT_ITEM (71, type and layer) and PXE_END.
+    // PXE_BOOT_ITEM (71, type and layer) and PXE_END. The request carries 61
+    // (Table 2-4), so RFC 6842 3 returns it unaltered; see
+    // `proxy_never_adds_a_client_identifier_the_client_did_not_send`.
     let mut s = proxy();
     let (_, a) = only(send_at(
         &mut s,
