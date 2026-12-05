@@ -1,0 +1,522 @@
+//! The lab server: sockets, threads and a clock around the sans-I/O cores.
+//!
+//! [`Server::start`] binds exactly the configured addresses and ports, then runs
+//!
+//! * a DHCP responder on the DHCP port and, in `ProxyDHCP` mode (the default), a boot-server
+//!   responder on the proxy port (4011), both driven by `pxekit_dhcp::v4::Server`;
+//! * a TFTP listener whose read transfers each get their own thread and their own ephemeral UDP
+//!   port, driven by `pxekit_tftp::ServerSession` against a real clock;
+//! * an HTTP/1.1 listener, one thread per connection, driven by `pxekit_http::Session`.
+//!
+//! Everything is `std` blocking I/O on plain threads. Every UDP read has a short timeout and
+//! every TCP read does too, so [`RunningServer::shutdown`] is prompt: it raises a flag, wakes the
+//! accept loops, and joins each thread against a deadline.
+//!
+//! # Safety against hostile peers (`boot.hostile.amplify`, `srv.limits`)
+//!
+//! * A datagram whose source is unspecified, broadcast, multicast or port 0 is dropped.
+//! * Each peer address has a token bucket per protocol family ([`RateLimiter`]); DHCP clients
+//!   that have no address yet are keyed by hardware address.
+//! * A DHCP reply larger than [`AMPLIFY_FACTOR`] times its request is not sent. TFTP and HTTP
+//!   answers to a bad request are small errors; TFTP DATA only follows a request that the
+//!   session accepted and is paced by the client's ACKs.
+//! * TFTP transfers, HTTP connections, request head size, idle time and total transfer time are
+//!   capped by [`Limits`].
+//! * File names go through the sandbox of `pxekit-tftp` for both file protocols.
+//!
+//! # Known limits
+//!
+//! * DHCP replies that the core addresses to a client's offered address (`yiaddr`) are sent as a
+//!   broadcast instead: `std` cannot install the ARP entry such a unicast needs.
+//! * A wildcard bind address gets TFTP and HTTP but no DHCP responder, because the responder
+//!   must know which address to advertise ([`RunningServer::notes`] says so).
+//! * IPv6 bind addresses get TFTP and HTTP only; the DHCP responders are `DHCPv4`.
+//! * On Linux a broadcast reply leaves by the interface the routing table picks, not
+//!   necessarily the one bound; Windows uses the bound address. Untested on both.
+
+mod common;
+mod dhcp;
+mod files;
+mod http;
+mod tftp;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use std::{io, thread};
+
+use pxekit_dhcp::v4::{self as dhcp_core, PoolConfig, ProxyConfig};
+use pxekit_tftp::fs::DirFiles;
+use pxekit_tftp::sandbox::LinkPolicy;
+
+use self::common::Shared;
+pub use self::dhcp::AMPLIFY_FACTOR;
+use crate::config::{Config, Mode, Transport, bind_failure_message};
+use crate::limits::{Clock, Gate, Limits, RateLimiter, SystemClock};
+use crate::logging::PacketLog;
+
+/// How long [`RunningServer::shutdown`] waits for threads before it detaches them.
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Settings with no configuration key yet. [`Server::start`] uses the defaults.
+#[derive(Clone)]
+pub struct ServerOptions {
+    /// Per-transfer TFTP limits and defaults.
+    pub tftp: pxekit_tftp::ServerConfig,
+    /// HTTP content-type policy and parser limits (the head size is overridden by
+    /// [`Limits::max_http_head_bytes`]).
+    pub http: pxekit_http::Config,
+    /// The address pool for full DHCP mode; `None` derives one beside the bind address.
+    pub pool: Option<PoolConfig>,
+    /// The clock the rate limiters use.
+    pub clock: Arc<dyn Clock>,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            tftp: pxekit_tftp::ServerConfig::default(),
+            http: pxekit_http::Config::default(),
+            pool: None,
+            clock: Arc::new(SystemClock),
+        }
+    }
+}
+
+/// The addresses actually bound, in bind order (port 0 in the configuration becomes the port the
+/// operating system chose).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundAddrs {
+    /// DHCP sockets (port 67 by default).
+    pub dhcp: Vec<SocketAddr>,
+    /// `ProxyDHCP` boot-server sockets (port 4011 by default); empty in full DHCP mode.
+    pub proxy: Vec<SocketAddr>,
+    /// TFTP listeners.
+    pub tftp: Vec<SocketAddr>,
+    /// HTTP listeners.
+    pub http: Vec<SocketAddr>,
+}
+
+/// What [`RunningServer::shutdown`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Threads that exited and were joined.
+    pub joined: usize,
+    /// Threads still running at the deadline; they were left to finish on their own.
+    pub detached: usize,
+    /// How long shutdown took.
+    pub elapsed: Duration,
+}
+
+/// Entry point.
+#[derive(Debug, Clone, Copy)]
+pub struct Server;
+
+impl Server {
+    /// Bind the configured addresses and start serving.
+    ///
+    /// Nothing is bound before this call and nothing outside `config.binds` is ever bound. Every
+    /// socket is bound before any thread starts, so a failure leaves nothing running.
+    ///
+    /// # Errors
+    ///
+    /// The first bind that fails, with a message that names the service, address and port and
+    /// the likely cause ([`bind_failure_message`]); or a root that cannot be opened.
+    pub fn start(
+        config: &Config,
+        log: Arc<PacketLog>,
+        limits: Limits,
+    ) -> io::Result<RunningServer> {
+        Self::start_with(config, log, limits, &ServerOptions::default())
+    }
+
+    /// [`Server::start`] with explicit [`ServerOptions`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::start`].
+    pub fn start_with(
+        config: &Config,
+        log: Arc<PacketLog>,
+        limits: Limits,
+        options: &ServerOptions,
+    ) -> io::Result<RunningServer> {
+        let files = DirFiles::new(&config.root, LinkPolicy::Refuse)?;
+        let plan = Plan::bind(config, &limits)?;
+        let shared = Shared::new(log, limits);
+        let mut running = RunningServer {
+            shared: Arc::clone(&shared),
+            addrs: plan.addrs.clone(),
+            notes: plan.notes.clone(),
+            services: Vec::new(),
+            wake: plan.http.iter().filter_map(|l| wake_addr(l).ok()).collect(),
+            finished: false,
+        };
+        running.launch(plan, config, &files, options)?;
+        Ok(running)
+    }
+}
+
+/// Sockets bound but not yet serving.
+struct Plan {
+    addrs: BoundAddrs,
+    notes: Vec<String>,
+    dhcp: Vec<(Ipv4Addr, UdpSocket)>,
+    proxy: Vec<(Ipv4Addr, UdpSocket)>,
+    tftp: Vec<UdpSocket>,
+    http: Vec<TcpListener>,
+}
+
+fn bind_error(
+    service: &str,
+    transport: Transport,
+    ip: IpAddr,
+    port: u16,
+    e: &io::Error,
+) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        bind_failure_message(service, transport, ip, port, e),
+    )
+}
+
+fn bind_udp(service: &str, ip: IpAddr, port: u16, broadcast: bool) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(SocketAddr::new(ip, port))
+        .map_err(|e| bind_error(service, Transport::Udp, ip, port, &e))?;
+    if broadcast {
+        socket.set_broadcast(true)?;
+    }
+    Ok(socket)
+}
+
+impl Plan {
+    fn bind(config: &Config, limits: &Limits) -> io::Result<Self> {
+        let _ = limits;
+        let mut plan = Self {
+            addrs: BoundAddrs::default(),
+            notes: Vec::new(),
+            dhcp: Vec::new(),
+            proxy: Vec::new(),
+            tftp: Vec::new(),
+            http: Vec::new(),
+        };
+        let ports = &config.ports;
+        let proxy_mode = matches!(config.mode, Mode::ProxyDhcp);
+        for &ip in &config.binds {
+            match ip {
+                IpAddr::V4(v4) if !v4.is_unspecified() => {
+                    let d = bind_udp("DHCP", ip, ports.dhcp, true)?;
+                    plan.addrs.dhcp.push(d.local_addr()?);
+                    plan.dhcp.push((v4, d));
+                    if proxy_mode {
+                        let p = bind_udp("ProxyDHCP boot server", ip, ports.proxy, true)?;
+                        plan.addrs.proxy.push(p.local_addr()?);
+                        plan.proxy.push((v4, p));
+                    }
+                }
+                _ => plan.notes.push(format!(
+                    "no DHCP responder on {ip}: the DHCPv4 responder needs a specific IPv4 \
+                     address to advertise"
+                )),
+            }
+            let t = bind_udp("TFTP", ip, ports.tftp, false)?;
+            plan.addrs.tftp.push(t.local_addr()?);
+            plan.tftp.push(t);
+            let h = TcpListener::bind(SocketAddr::new(ip, ports.http))
+                .map_err(|e| bind_error("HTTP", Transport::Tcp, ip, ports.http, &e))?;
+            plan.addrs.http.push(h.local_addr()?);
+            plan.http.push(h);
+        }
+        Ok(plan)
+    }
+}
+
+/// A loopback address that reaches `listener` even when it is bound to a wildcard.
+fn wake_addr(listener: &TcpListener) -> io::Result<SocketAddr> {
+    let mut addr = listener.local_addr()?;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(match addr.ip() {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        });
+    }
+    Ok(addr)
+}
+
+/// A pool beside `server`: a block of the last octet that does not contain the server itself.
+fn derive_pool(server: Ipv4Addr, max_leases: usize) -> PoolConfig {
+    let o = server.octets();
+    let (start, span) = if (100..=199).contains(&o[3]) {
+        (20u8, 80usize)
+    } else {
+        (100u8, 100usize)
+    };
+    let count = span.min(max_leases).max(1);
+    let last = start.saturating_add(u8::try_from(count - 1).unwrap_or(u8::MAX));
+    PoolConfig {
+        first: Ipv4Addr::new(o[0], o[1], o[2], start),
+        last: Ipv4Addr::new(o[0], o[1], o[2], last),
+        subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+        routers: Vec::new(),
+        dns: Vec::new(),
+        lease_secs: 3600,
+        offer_hold_secs: 60,
+    }
+}
+
+/// A server that is serving. Dropping it shuts it down.
+pub struct RunningServer {
+    shared: Arc<Shared>,
+    addrs: BoundAddrs,
+    notes: Vec<String>,
+    services: Vec<JoinHandle<()>>,
+    wake: Vec<SocketAddr>,
+    finished: bool,
+}
+
+impl RunningServer {
+    fn launch(
+        &mut self,
+        plan: Plan,
+        config: &Config,
+        files: &DirFiles,
+        options: &ServerOptions,
+    ) -> io::Result<()> {
+        let shared = Arc::clone(&self.shared);
+        let limits = shared.limits.clone();
+        let limits = &limits;
+        let dhcp_limiter = Arc::new(RateLimiter::from_limits(Arc::clone(&options.clock), limits));
+        let tftp_limiter = Arc::new(RateLimiter::from_limits(Arc::clone(&options.clock), limits));
+        let http_limiter = Arc::new(RateLimiter::from_limits(Arc::clone(&options.clock), limits));
+        let table = dhcp::boot_table(config);
+        let answer_http = !config.http_boot_urls.is_empty();
+        let new_core = |ip: Ipv4Addr| -> io::Result<dhcp_core::Server> {
+            let mode = match &config.mode {
+                Mode::ProxyDhcp => dhcp_core::Mode::Proxy(ProxyConfig {
+                    answer_http,
+                    menu: None,
+                }),
+                Mode::Dhcp { .. } => dhcp_core::Mode::Full(
+                    options
+                        .pool
+                        .clone()
+                        .unwrap_or_else(|| derive_pool(ip, limits.max_leases)),
+                ),
+            };
+            dhcp_core::Server::new(dhcp_core::ServerConfig {
+                server_ip: ip,
+                next_server: ip,
+                mode,
+                boot: table.clone(),
+                max_reply_len: 1472,
+            })
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+        };
+        let mut responders = Vec::new();
+        for (logical, sockets) in [
+            (dhcp::DHCP_SERVER_PORT, plan.dhcp),
+            (dhcp_core::PROXY_PORT, plan.proxy),
+        ] {
+            for (ip, socket) in sockets {
+                responders.push(dhcp::Responder {
+                    shared: Arc::clone(&shared),
+                    socket,
+                    core: new_core(ip)?,
+                    logical_port: logical,
+                    client_port: config.ports.dhcp_client,
+                    limiter: Arc::clone(&dhcp_limiter),
+                });
+            }
+        }
+        let mut http_cfg = options.http;
+        http_cfg.limits.max_head = limits.max_http_head_bytes;
+        http_cfg.limits.max_request_line = http_cfg
+            .limits
+            .max_request_line
+            .min(limits.max_http_head_bytes);
+        http_cfg.limits.max_header_line = http_cfg
+            .limits
+            .max_header_line
+            .min(limits.max_http_head_bytes);
+        let tftp_gate = Gate::new(limits.max_tftp_transfers);
+        let http_gate = Gate::new(limits.max_http_connections);
+
+        for r in responders {
+            self.service("pxeserve-dhcp", move || r.run())?;
+        }
+        for socket in plan.tftp {
+            let listener = tftp::Listener::new(
+                Arc::clone(&shared),
+                files.clone(),
+                options.tftp.clone(),
+                tftp_gate.clone(),
+                Arc::clone(&tftp_limiter),
+            );
+            self.service("pxeserve-tftp", move || listener.run(&socket))?;
+        }
+        for socket in plan.http {
+            let listener = http::Listener {
+                shared: Arc::clone(&shared),
+                files: files.clone(),
+                session_cfg: http_cfg,
+                gate: http_gate.clone(),
+                limiter: Arc::clone(&http_limiter),
+                refusals: Gate::new(8),
+            };
+            self.service("pxeserve-http", move || listener.run(&socket))?;
+        }
+        Ok(())
+    }
+
+    fn service(&mut self, name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let handle = thread::Builder::new().name(name.to_owned()).spawn(f)?;
+        self.services.push(handle);
+        Ok(())
+    }
+
+    /// The addresses actually bound.
+    #[must_use]
+    pub fn addrs(&self) -> &BoundAddrs {
+        &self.addrs
+    }
+
+    /// Facts the operator should see at startup, such as a bind address that got no DHCP.
+    #[must_use]
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// The packet log the server writes to.
+    #[must_use]
+    pub fn log(&self) -> &Arc<PacketLog> {
+        &self.shared.log
+    }
+
+    /// Stop serving: abort transfers, close sockets, flush the log and join every thread, giving
+    /// up on stragglers after [`SHUTDOWN_DEADLINE`].
+    #[must_use]
+    pub fn shutdown(mut self) -> ShutdownReport {
+        self.stop(SHUTDOWN_DEADLINE)
+    }
+
+    /// [`RunningServer::shutdown`] with a chosen deadline.
+    #[must_use]
+    pub fn shutdown_within(mut self, deadline: Duration) -> ShutdownReport {
+        self.stop(deadline)
+    }
+
+    fn stop(&mut self, deadline: Duration) -> ShutdownReport {
+        let started = Instant::now();
+        if self.finished {
+            return ShutdownReport {
+                joined: 0,
+                detached: 0,
+                elapsed: Duration::ZERO,
+            };
+        }
+        self.finished = true;
+        self.shared.request_stop();
+        // A blocked accept only returns when something connects.
+        for addr in &self.wake {
+            let _ = TcpStream::connect_timeout(addr, Duration::from_millis(500));
+        }
+        let limit = started + deadline;
+        let mut joined = 0;
+        let mut detached = 0;
+        let services = std::mem::take(&mut self.services);
+        // Listeners first: once they are gone nothing spawns another worker.
+        let (j, d) = join_all(services, limit);
+        joined += j;
+        detached += d;
+        let (j, d) = join_all(self.shared.take_workers(), limit);
+        joined += j;
+        detached += d;
+        self.shared.log.flush();
+        ShutdownReport {
+            joined,
+            detached,
+            elapsed: started.elapsed(),
+        }
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.stop(Duration::from_secs(2));
+    }
+}
+
+/// Join every handle that finishes before `limit`; return `(joined, left running)`.
+fn join_all(mut handles: Vec<JoinHandle<()>>, limit: Instant) -> (usize, usize) {
+    let total = handles.len();
+    let mut joined = 0;
+    while !handles.is_empty() {
+        let (done, rest): (Vec<_>, Vec<_>) = handles.into_iter().partition(JoinHandle::is_finished);
+        for h in done {
+            let _ = h.join();
+            joined += 1;
+        }
+        handles = rest;
+        if handles.is_empty() || Instant::now() >= limit {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    (joined, total - joined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_avoids_the_server_address() {
+        let p = derive_pool(Ipv4Addr::new(10, 0, 0, 150), 1024);
+        assert!(u32::from(p.first) > u32::from(Ipv4Addr::new(10, 0, 0, 19)));
+        assert!(u32::from(p.last) < u32::from(Ipv4Addr::new(10, 0, 0, 100)));
+        let q = derive_pool(Ipv4Addr::new(10, 0, 0, 1), 5);
+        assert_eq!(q.first, Ipv4Addr::new(10, 0, 0, 100));
+        assert_eq!(q.last, Ipv4Addr::new(10, 0, 0, 104));
+    }
+
+    #[test]
+    fn amplification_bound() {
+        assert!(dhcp::reply_allowed(300, 1200));
+        assert!(!dhcp::reply_allowed(300, 1201));
+        assert!(!dhcp::reply_allowed(0, 1));
+    }
+
+    #[test]
+    fn sources_that_cannot_be_answered() {
+        use common::bad_source;
+        assert!(bad_source(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        assert!(bad_source(IpAddr::V4(Ipv4Addr::BROADCAST)));
+        assert!(bad_source(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))));
+        assert!(!bad_source(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))));
+    }
+
+    #[test]
+    fn dhcp_destinations() {
+        use pxekit_dhcp::v4::Datagram;
+        use std::net::SocketAddrV4;
+        let dg = |dst: SocketAddrV4, hw: bool| Datagram {
+            dst,
+            src_port: 67,
+            dst_hw: hw.then(|| vec![1; 6]),
+            payload: Vec::new(),
+        };
+        let b = SocketAddrV4::new(Ipv4Addr::BROADCAST, 68);
+        assert_eq!(
+            dhcp::real_destination(&dg(b, false), 1068),
+            SocketAddrV4::new(Ipv4Addr::BROADCAST, 1068)
+        );
+        let y = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 7), 68);
+        assert_eq!(
+            dhcp::real_destination(&dg(y, true), 68),
+            SocketAddrV4::new(Ipv4Addr::BROADCAST, 68)
+        );
+        let relay = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 7), 67);
+        assert_eq!(dhcp::real_destination(&dg(relay, false), 1068), relay);
+    }
+}

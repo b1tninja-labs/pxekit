@@ -1,0 +1,960 @@
+//! Loopback tests for `pxeserve::server`: a real server on 127.0.0.1 with OS-chosen ports,
+//! driven by the TFTP client session of `pxekit-tftp`, `pxekit-dhcp` encoders and plain std
+//! sockets. Nothing here depends on a fixed port or on sleeping for a fixed time: waits poll a
+//! condition against a generous deadline.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use pxekit_dhcp::pxe::{Arch, encode_arch_list};
+use pxekit_dhcp::v4::{Message, MessageType, Op, code};
+use pxekit_tftp::{
+    ClientAction, ClientConfig, ClientEvent, ClientSession, ErrorCode, Mode as TftpMode, Outcome,
+    Packet, Request,
+};
+use pxeserve::config::{BootFile, Config, Mode, Ports};
+use pxeserve::limits::{Limits, SystemClock};
+use pxeserve::logging::{HexCapture, PacketLog};
+use pxeserve::server::{RunningServer, Server};
+
+const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const WAIT: Duration = Duration::from_secs(20);
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn payload(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| {
+            u8::try_from(i % 251)
+                .unwrap()
+                .wrapping_mul(7)
+                .wrapping_add(seed)
+        })
+        .collect()
+}
+
+/// A scratch tree: `root/` is served, `secret.txt` beside it must never be.
+struct Tree {
+    base: PathBuf,
+    big: Vec<u8>,
+    exact: Vec<u8>,
+}
+
+impl Tree {
+    fn new() -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("pxeserve-loop-{}-{n}", std::process::id()));
+        let root = base.join("root");
+        fs::create_dir_all(root.join("boot")).unwrap();
+        let big = payload(5000 + 123, 3);
+        let exact = payload(1024, 9);
+        fs::write(root.join("boot").join("payload.bin"), &big).unwrap();
+        fs::write(root.join("boot").join("exact.bin"), &exact).unwrap();
+        fs::write(root.join("pxelinux.0"), b"BIOS-NBP").unwrap();
+        fs::write(root.join("boot").join("bootx64.efi"), b"UEFI-NBP").unwrap();
+        fs::write(base.join("secret.txt"), b"TOP-SECRET-CONTENT").unwrap();
+        Self { base, big, exact }
+    }
+
+    fn root(&self) -> PathBuf {
+        fs::canonicalize(self.base.join("root")).unwrap()
+    }
+
+    fn config(&self) -> Config {
+        let root = self.root();
+        let mut boot_files = BTreeMap::new();
+        boot_files.insert(
+            0,
+            BootFile {
+                name: "pxelinux.0".to_owned(),
+                path: root.join("pxelinux.0"),
+            },
+        );
+        boot_files.insert(
+            7,
+            BootFile {
+                name: "boot\\bootx64.efi".to_owned(),
+                path: root.join("boot").join("bootx64.efi"),
+            },
+        );
+        let mut http_boot_urls = BTreeMap::new();
+        http_boot_urls.insert(16, "http://127.0.0.1/boot/bootx64.efi".to_owned());
+        Config {
+            binds: vec![LOCAL],
+            allow_wildcard: false,
+            mode: Mode::ProxyDhcp,
+            switch: None,
+            root,
+            log_file: None,
+            ports: Ports {
+                dhcp: 0,
+                dhcp_client: 68,
+                tftp: 0,
+                proxy: 0,
+                http: 0,
+            },
+            boot_files,
+            http_boot_urls,
+            limits: Vec::new(),
+        }
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn roomy_limits() -> Limits {
+    Limits::default()
+        .with_rate_burst(10_000)
+        .with_rate_per_sec(10_000)
+}
+
+fn memory_log() -> Arc<PacketLog> {
+    Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory())
+}
+
+fn start(tree: &Tree, limits: Limits) -> (RunningServer, Arc<PacketLog>) {
+    start_with(&tree.config(), limits)
+}
+
+fn start_with(config: &Config, limits: Limits) -> (RunningServer, Arc<PacketLog>) {
+    let log = memory_log();
+    let server = Server::start(config, Arc::clone(&log), limits).expect("server starts");
+    (server, log)
+}
+
+/// Poll until `log` holds a line for which `pred` is true.
+fn wait_for_line(log: &PacketLog, what: &str, pred: impl Fn(&str) -> bool) -> String {
+    let end = Instant::now() + WAIT;
+    loop {
+        if let Some(l) = log.lines().into_iter().find(|l| pred(l)) {
+            return l;
+        }
+        assert!(
+            Instant::now() < end,
+            "no log line for {what}; log was:\n{}",
+            log.lines().join("\n")
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn count_lines(log: &PacketLog, pred: impl Fn(&str) -> bool) -> usize {
+    log.lines().iter().filter(|l| pred(l)).count()
+}
+
+// ------------------------------------------------------------------ TFTP client
+
+struct Fetch {
+    outcome: Outcome,
+    data: Vec<u8>,
+    server_port: u16,
+    blksize: u16,
+    announced: Option<u64>,
+}
+
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+fn tftp_fetch(server: SocketAddr, cfg: ClientConfig) -> Fetch {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let (mut session, mut pending) = ClientSession::start(cfg, server);
+    let mut data = Vec::new();
+    let mut deadline: Option<Instant> = None;
+    let mut server_port = 0;
+    let overall = Instant::now() + WAIT;
+    let mut buf = vec![0u8; 70_000];
+    loop {
+        let mut finished = None;
+        for action in pending.drain(..) {
+            match action {
+                ClientAction::Send { to, packet } => {
+                    sock.send_to(&packet.encode().unwrap(), to).unwrap();
+                }
+                ClientAction::SetTimer(d) => deadline = Some(Instant::now() + d),
+                ClientAction::Deliver { offset, data: d } => {
+                    assert_eq!(usize::try_from(offset).unwrap(), data.len(), "gap");
+                    data.extend_from_slice(&d);
+                }
+                ClientAction::Finish(o) => finished = Some(o),
+            }
+        }
+        if let Some(outcome) = finished {
+            return Fetch {
+                outcome,
+                data,
+                server_port,
+                blksize: session.blksize(),
+                announced: session.announced_size(),
+            };
+        }
+        assert!(Instant::now() < overall, "TFTP client made no progress");
+        let event = match sock.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                if server_port == 0 {
+                    server_port = from.port();
+                }
+                match Packet::decode(&buf[..n]) {
+                    Ok(packet) => ClientEvent::Packet { from, packet },
+                    Err(error) => ClientEvent::Malformed { from, error },
+                }
+            }
+            Err(e) if is_timeout(&e) => {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    deadline = None;
+                    ClientEvent::Timeout
+                } else {
+                    continue;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            Err(e) => panic!("tftp client socket: {e}"),
+        };
+        pending = session.handle(event);
+    }
+}
+
+fn rrq(name: &str) -> Packet {
+    Packet::Rrq(Request {
+        filename: name.to_owned(),
+        mode: TftpMode::Octet,
+        options: pxekit_tftp::Options::new(),
+    })
+}
+
+// ------------------------------------------------------------------ HTTP client
+
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn connect(addr: SocketAddr) -> TcpStream {
+    let s = TcpStream::connect_timeout(&addr, WAIT).unwrap();
+    s.set_read_timeout(Some(WAIT)).unwrap();
+    s
+}
+
+/// Read one response; `head_only` for the answer to HEAD (no body whatever the length says).
+fn read_response(stream: &mut TcpStream, head_only: bool) -> Response {
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut byte).expect("read response head");
+        assert_eq!(n, 1, "connection closed inside a head: {raw:?}");
+        raw.push(byte[0]);
+    }
+    let text = String::from_utf8(raw).unwrap();
+    let mut lines = text.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers: Vec<(String, String)> = lines
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let (k, v) = l.split_once(':').unwrap();
+            (k.to_owned(), v.trim().to_owned())
+        })
+        .collect();
+    let mut resp = Response {
+        status,
+        headers,
+        body: Vec::new(),
+    };
+    if !head_only {
+        let len: usize = resp
+            .header("content-length")
+            .map_or(0, |v| v.parse().unwrap());
+        resp.body = vec![0u8; len];
+        stream.read_exact(&mut resp.body).expect("read body");
+    }
+    resp
+}
+
+fn get(addr: SocketAddr, path: &str, extra: &str) -> Response {
+    let mut s = connect(addr);
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{extra}\r\n"
+    )
+    .unwrap();
+    read_response(&mut s, false)
+}
+
+// ------------------------------------------------------------------ DHCP client
+
+fn dhcp_request(kind: MessageType, xid: u32, class: &str, arch: Option<u16>) -> Message {
+    let mut m = Message::new(Op::Request);
+    m.xid = xid;
+    m.chaddr[..6].copy_from_slice(&[0x00, 0x15, 0x5d, 0x01, 0x02, 0x03]);
+    m.ciaddr = Ipv4Addr::LOCALHOST;
+    m.options.set(code::MESSAGE_TYPE, [kind.to_u8()]);
+    m.options.set(code::VENDOR_CLASS, class.as_bytes());
+    if let Some(a) = arch {
+        m.options
+            .set(code::CLIENT_ARCH, encode_arch_list(&[Arch(a)]));
+    }
+    m
+}
+
+fn recv_dhcp(sock: &UdpSocket) -> (Message, usize) {
+    let mut buf = vec![0u8; 2000];
+    let (n, _) = sock.recv_from(&mut buf).expect("a DHCP reply");
+    (Message::decode(&buf[..n]).expect("decodable reply"), n)
+}
+
+/// A client socket and a config whose client port is that socket's port, so a reply that the
+/// core addresses to `ciaddr:68` lands on it.
+fn dhcp_rig(tree: &Tree) -> (Config, UdpSocket) {
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
+    let mut config = tree.config();
+    config.ports.dhcp_client = client.local_addr().unwrap().port();
+    (config, client)
+}
+
+fn text(m: &Message, c: u8) -> String {
+    String::from_utf8(m.options.get(c).expect("option present").to_vec()).unwrap()
+}
+
+// ================================================================== tests
+
+#[test]
+fn tftp_download_is_byte_exact_without_options() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits());
+    let listen = server.addrs().tftp[0];
+    let got = tftp_fetch(listen, ClientConfig::new("boot/payload.bin"));
+    assert_eq!(got.outcome, Outcome::Completed);
+    assert_eq!(got.data, tree.big);
+    assert_eq!(got.blksize, 512);
+    // Each transfer runs from its own port, not from the listening port.
+    assert_ne!(got.server_port, 0);
+    assert_ne!(got.server_port, listen.port());
+    let line = wait_for_line(&log, "served", |l| l.contains("decision=served"));
+    assert!(
+        line.contains("proto=tftp") && line.contains("boot/payload.bin"),
+        "{line}"
+    );
+    let report = server.shutdown();
+    assert_eq!(report.detached, 0);
+}
+
+#[test]
+fn each_transfer_gets_a_fresh_port() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits());
+    let listen = server.addrs().tftp[0];
+    let a = tftp_fetch(listen, ClientConfig::new("pxelinux.0"));
+    let b = tftp_fetch(listen, ClientConfig::new("pxelinux.0"));
+    assert_eq!(a.data, b"BIOS-NBP");
+    assert_eq!(b.data, b"BIOS-NBP");
+    assert_ne!(a.server_port, b.server_port);
+}
+
+#[test]
+fn tftp_download_with_blksize_and_window_options() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits());
+    let mut cfg = ClientConfig::new("boot/payload.bin");
+    cfg.blksize = Some(1024);
+    cfg.windowsize = Some(4);
+    cfg.request_tsize = true;
+    let got = tftp_fetch(server.addrs().tftp[0], cfg);
+    assert_eq!(got.outcome, Outcome::Completed);
+    assert_eq!(got.data, tree.big);
+    assert_eq!(got.blksize, 1024);
+    assert_eq!(got.announced, Some(tree.big.len() as u64));
+}
+
+#[test]
+fn tftp_exact_multiple_of_the_block_size_ends_with_an_empty_block() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits());
+    let got = tftp_fetch(server.addrs().tftp[0], ClientConfig::new("boot/exact.bin"));
+    assert_eq!(got.outcome, Outcome::Completed);
+    assert_eq!(got.data, tree.exact);
+}
+
+#[test]
+fn tftp_path_escapes_are_refused_and_never_leak_the_file() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits());
+    let listen = server.addrs().tftp[0];
+    for name in [
+        "../secret.txt",
+        "boot/../../secret.txt",
+        "..\\secret.txt",
+        "/secret.txt",
+        "C:\\Windows\\win.ini",
+        "boot/payload.bin:stream",
+        "boot//payload.bin",
+    ] {
+        let got = tftp_fetch(listen, ClientConfig::new(name));
+        assert!(got.data.is_empty(), "{name}: bytes were delivered");
+        assert!(
+            matches!(
+                got.outcome,
+                Outcome::PeerError {
+                    code: ErrorCode::AccessViolation,
+                    ..
+                }
+            ),
+            "{name}: {:?}",
+            got.outcome
+        );
+    }
+    let missing = tftp_fetch(listen, ClientConfig::new("boot/nope.bin"));
+    assert!(matches!(
+        missing.outcome,
+        Outcome::PeerError {
+            code: ErrorCode::FileNotFound,
+            ..
+        }
+    ));
+    wait_for_line(&log, "refused escape", |l| {
+        l.contains("proto=tftp") && l.contains("decision=refused") && l.contains("secret.txt")
+    });
+    assert!(
+        !log.lines().iter().any(|l| l.contains("TOP-SECRET")),
+        "file content must never reach the log"
+    );
+}
+
+#[test]
+fn tftp_write_request_is_refused() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits());
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(WAIT)).unwrap();
+    let wrq = Packet::Wrq(Request {
+        filename: "boot/new.bin".to_owned(),
+        mode: TftpMode::Octet,
+        options: pxekit_tftp::Options::new(),
+    });
+    sock.send_to(&wrq.encode().unwrap(), server.addrs().tftp[0])
+        .unwrap();
+    let mut buf = [0u8; 600];
+    let (n, _) = sock.recv_from(&mut buf).unwrap();
+    match Packet::decode(&buf[..n]).unwrap() {
+        Packet::Error { code, .. } => assert_eq!(code, ErrorCode::AccessViolation),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    assert!(!tree.root().join("boot").join("new.bin").exists());
+}
+
+#[test]
+fn tftp_concurrent_transfer_cap_refuses_the_next_request() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits().with_max_tftp_transfers(1));
+    let listen = server.addrs().tftp[0];
+    // The first client asks and never acknowledges, so its transfer stays open.
+    let first = UdpSocket::bind("127.0.0.1:0").unwrap();
+    first.set_read_timeout(Some(WAIT)).unwrap();
+    first
+        .send_to(&rrq("boot/payload.bin").encode().unwrap(), listen)
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    let (n, _) = first.recv_from(&mut buf).unwrap();
+    assert!(matches!(
+        Packet::decode(&buf[..n]).unwrap(),
+        Packet::Data { .. }
+    ));
+    // The second is told to go away.
+    let second = UdpSocket::bind("127.0.0.1:0").unwrap();
+    second.set_read_timeout(Some(WAIT)).unwrap();
+    second
+        .send_to(&rrq("pxelinux.0").encode().unwrap(), listen)
+        .unwrap();
+    let (n, _) = second.recv_from(&mut buf).unwrap();
+    assert!(matches!(
+        Packet::decode(&buf[..n]).unwrap(),
+        Packet::Error { .. }
+    ));
+    wait_for_line(&log, "cap refusal", |l| {
+        l.contains("decision=refused") && l.contains("too many concurrent transfers")
+    });
+    // A retransmitted request from the first client does not start a second transfer.
+    first
+        .send_to(&rrq("boot/payload.bin").encode().unwrap(), listen)
+        .unwrap();
+    wait_for_line(&log, "duplicate request", |l| {
+        l.contains("decision=dropped") && l.contains("retransmitted request")
+    });
+}
+
+#[test]
+fn http_get_returns_the_same_bytes_with_content_length() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits());
+    let http = server.addrs().http[0];
+    let r = get(http, "/boot/payload.bin", "");
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.header("content-length"),
+        Some(tree.big.len().to_string().as_str())
+    );
+    assert_eq!(r.body, tree.big);
+    // The same bytes as TFTP gave.
+    let t = tftp_fetch(
+        server.addrs().tftp[0],
+        ClientConfig::new("boot/payload.bin"),
+    );
+    assert_eq!(t.data, r.body);
+    let line = wait_for_line(&log, "http served", |l| {
+        l.contains("proto=http") && l.contains("decision=served")
+    });
+    assert!(
+        line.contains("GET /boot/payload.bin") && line.contains("200"),
+        "{line}"
+    );
+}
+
+#[test]
+fn http_head_missing_file_and_range() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits());
+    let http = server.addrs().http[0];
+
+    let mut s = connect(http);
+    write!(
+        s,
+        "HEAD /boot/payload.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let head = read_response(&mut s, true);
+    assert_eq!(head.status, 200);
+    assert_eq!(
+        head.header("content-length"),
+        Some(tree.big.len().to_string().as_str())
+    );
+
+    assert_eq!(get(http, "/boot/missing.bin", "").status, 404);
+
+    let r = get(http, "/boot/payload.bin", "Range: bytes=100-199\r\n");
+    assert_eq!(r.status, 206);
+    assert_eq!(r.body, tree.big[100..200]);
+    assert_eq!(r.header("content-length"), Some("100"));
+    assert_eq!(
+        r.header("content-range"),
+        Some(format!("bytes 100-199/{}", tree.big.len()).as_str())
+    );
+
+    let tail = get(http, "/boot/payload.bin", "Range: bytes=-10\r\n");
+    assert_eq!(tail.status, 206);
+    assert_eq!(tail.body, tree.big[tree.big.len() - 10..]);
+
+    let bad = get(http, "/boot/payload.bin", "Range: bytes=999999-\r\n");
+    assert_eq!(bad.status, 416);
+
+    wait_for_line(&log, "404 logged as refused", |l| {
+        l.contains("decision=refused") && l.contains("/boot/missing.bin HTTP/1.1 -> 404")
+    });
+    wait_for_line(&log, "HEAD logged", |l| {
+        l.contains("HEAD /boot/payload.bin HTTP/1.1 -> 200")
+    });
+}
+
+#[test]
+fn http_path_escapes_never_reach_the_file() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits());
+    let http = server.addrs().http[0];
+    for path in [
+        "/../secret.txt",
+        "/boot/../../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/boot/..%2fsecret.txt",
+        "/boot%5c..%5c..%5csecret.txt",
+        "/secret.txt",
+    ] {
+        let r = get(http, path, "");
+        assert!(
+            r.status == 400 || r.status == 404,
+            "{path}: status {}",
+            r.status
+        );
+        assert!(
+            !String::from_utf8_lossy(&r.body).contains("TOP-SECRET"),
+            "{path} leaked"
+        );
+    }
+}
+
+#[test]
+fn http_keep_alive_serves_two_requests_on_one_connection() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits());
+    let mut s = connect(server.addrs().http[0]);
+    for _ in 0..2 {
+        write!(s, "GET /pxelinux.0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let r = read_response(&mut s, false);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"BIOS-NBP");
+    }
+}
+
+#[test]
+fn hostile_datagrams_are_dropped_and_the_server_survives() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits());
+    let addrs = server.addrs().clone();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let junk = [
+        Vec::new(),
+        vec![0xff],
+        vec![0u8; 600],
+        payload(65_000, 1),
+        // An RRQ opcode followed by no terminator.
+        vec![0, 1, b'a', b'b'],
+        // A DHCP-shaped header that cannot be one.
+        {
+            let mut v = vec![1u8, 1, 200, 0];
+            v.extend(vec![0u8; 300]);
+            v
+        },
+    ];
+    for target in [addrs.tftp[0], addrs.dhcp[0], addrs.proxy[0]] {
+        for dg in &junk {
+            sock.send_to(dg, target).unwrap();
+        }
+    }
+    // Every listener logs drops for its own junk.
+    for (proto, port) in [
+        ("proto=tftp", addrs.tftp[0]),
+        ("proto=dhcp", addrs.dhcp[0]),
+        ("proto=proxydhcp", addrs.proxy[0]),
+    ] {
+        let _ = port;
+        wait_for_line(&log, proto, |l| {
+            l.contains(proto) && l.contains("decision=dropped")
+        });
+    }
+    wait_for_line(&log, "oversize", |l| l.contains("oversize datagram"));
+    // Garbage on the HTTP port: no CRLF, far over the head limit.
+    let mut s = connect(addrs.http[0]);
+    let _ = s.write_all(&vec![b'A'; 40_000]);
+    let mut sink = Vec::new();
+    let _ = s.read_to_end(&mut sink);
+    drop(s);
+    // The server still works on every port.
+    let t = tftp_fetch(addrs.tftp[0], ClientConfig::new("pxelinux.0"));
+    assert_eq!(t.data, b"BIOS-NBP");
+    assert_eq!(get(addrs.http[0], "/pxelinux.0", "").body, b"BIOS-NBP");
+    let report = server.shutdown();
+    assert_eq!(report.detached, 0);
+}
+
+#[test]
+fn per_peer_rate_limit_drops_excess_datagrams() {
+    let tree = Tree::new();
+    let limits = Limits::default().with_rate_burst(3).with_rate_per_sec(0);
+    let (server, log) = start(&tree, limits);
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..12 {
+        sock.send_to(&[0xff, 0xff], server.addrs().tftp[0]).unwrap();
+    }
+    wait_for_line(&log, "rate limited", |l| l.contains("rate limited"));
+    let malformed = count_lines(&log, |l| {
+        l.contains("malformed") || l.contains("not a request")
+    });
+    assert!(
+        malformed <= 3,
+        "burst of 3 admits at most 3, saw {malformed}"
+    );
+}
+
+#[test]
+fn http_connection_cap_refuses_past_the_limit() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits().with_max_http_connections(2));
+    let http = server.addrs().http[0];
+    let hold_a = connect(http);
+    let hold_b = connect(http);
+    // The third is turned away with a 503 while two idle connections hold the slots.
+    let mut third = connect(http);
+    let r = read_response(&mut third, false);
+    assert_eq!(r.status, 503);
+    wait_for_line(&log, "cap logged", |l| {
+        l.contains("proto=http") && l.contains("decision=refused") && l.contains("connection cap")
+    });
+    // Free a slot: a new connection is served once the worker has noticed the close.
+    drop(hold_a);
+    let end = Instant::now() + WAIT;
+    loop {
+        let mut s = connect(http);
+        write!(
+            s,
+            "GET /pxelinux.0 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let r = read_response(&mut s, false);
+        if r.status == 200 {
+            assert_eq!(r.body, b"BIOS-NBP");
+            break;
+        }
+        assert_eq!(r.status, 503);
+        assert!(Instant::now() < end, "slot never freed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(hold_b);
+}
+
+#[test]
+fn shutdown_joins_promptly_with_open_connections_and_transfers() {
+    let tree = Tree::new();
+    let log_path = tree.base.join("server.log");
+    let log = Arc::new(
+        PacketLog::new(Arc::new(SystemClock), HexCapture::Off)
+            .with_file(&log_path)
+            .unwrap(),
+    );
+    let server = Server::start(&tree.config(), Arc::clone(&log), roomy_limits()).unwrap();
+    let addrs = server.addrs().clone();
+    // An idle HTTP connection and a TFTP transfer that waits for an ACK that never comes.
+    let idle = connect(addrs.http[0]);
+    let tftp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tftp.set_read_timeout(Some(WAIT)).unwrap();
+    tftp.send_to(&rrq("boot/payload.bin").encode().unwrap(), addrs.tftp[0])
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    let (n, _) = tftp.recv_from(&mut buf).unwrap();
+    assert!(matches!(
+        Packet::decode(&buf[..n]).unwrap(),
+        Packet::Data { .. }
+    ));
+    // A connection mid-conversation: the head is half sent.
+    let mut half = connect(addrs.http[0]);
+    half.write_all(b"GET /pxelinux.0 HTT").unwrap();
+
+    let started = Instant::now();
+    let report = server.shutdown();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(report.detached, 0, "{report:?}");
+    assert!(report.joined >= 5, "{report:?}");
+    // The aborted transfer told its client.
+    let mut got_error = false;
+    for _ in 0..16 {
+        match tftp.recv_from(&mut buf) {
+            Ok((n, _)) => {
+                if matches!(Packet::decode(&buf[..n]), Ok(Packet::Error { .. })) {
+                    got_error = true;
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(got_error, "the aborted transfer should send an ERROR");
+    drop((idle, half));
+    // Sockets are closed.
+    assert!(TcpStream::connect_timeout(&addrs.http[0], Duration::from_secs(2)).is_err());
+    // The log reached the file during shutdown, not only at drop.
+    let text = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        text.contains("proto=tftp") && text.contains("server shutting down"),
+        "{text}"
+    );
+}
+
+#[test]
+fn dhcp_discover_to_the_proxy_responder_gets_boot_info() {
+    let tree = Tree::new();
+    let (config, client) = dhcp_rig(&tree);
+    let (server, log) = start_with(&config, roomy_limits());
+    let dhcp = server.addrs().dhcp[0];
+
+    // A request that is not a boot client is left unanswered; the next one is answered, so the
+    // first reply to arrive tells which of them was.
+    let plain = {
+        let mut m = Message::new(Op::Request);
+        m.xid = 0x1111;
+        m.ciaddr = Ipv4Addr::LOCALHOST;
+        m.options
+            .set(code::MESSAGE_TYPE, [MessageType::Discover.to_u8()]);
+        m
+    };
+    client.send_to(&plain.encode(576).unwrap(), dhcp).unwrap();
+
+    let bios = dhcp_request(
+        MessageType::Discover,
+        0x2222,
+        "PXEClient:Arch:00000:UNDI:002001",
+        Some(0),
+    );
+    let wire = bios.encode(576).unwrap();
+    client.send_to(&wire, dhcp).unwrap();
+    let (offer, len) = recv_dhcp(&client);
+    assert_eq!(offer.xid, 0x2222, "the non-PXE request was answered");
+    assert_eq!(offer.message_type(), Some(MessageType::Offer));
+    assert_eq!(offer.op, Op::Reply);
+    assert_eq!(text(&offer, code::BOOTFILE_NAME), "pxelinux.0");
+    assert_eq!(offer.siaddr, Ipv4Addr::LOCALHOST);
+    assert_eq!(text(&offer, code::VENDOR_CLASS), "PXEClient");
+    assert!(
+        offer.yiaddr.is_unspecified(),
+        "ProxyDHCP never assigns an address"
+    );
+    assert!(
+        len <= 4 * wire.len(),
+        "reply {len} vs request {}",
+        wire.len()
+    );
+
+    // UEFI x64: the config's backslash name goes out with a forward slash.
+    let uefi = dhcp_request(
+        MessageType::Discover,
+        0x3333,
+        "PXEClient:Arch:00007:UNDI:003000",
+        Some(7),
+    );
+    client.send_to(&uefi.encode(576).unwrap(), dhcp).unwrap();
+    let (offer, _) = recv_dhcp(&client);
+    assert_eq!(offer.xid, 0x3333);
+    assert_eq!(text(&offer, code::BOOTFILE_NAME), "boot/bootx64.efi");
+
+    // UEFI HTTP boot: the URL table.
+    let http = dhcp_request(
+        MessageType::Discover,
+        0x4444,
+        "HTTPClient:Arch:00016:UNDI:003000",
+        Some(16),
+    );
+    client.send_to(&http.encode(576).unwrap(), dhcp).unwrap();
+    let (offer, _) = recv_dhcp(&client);
+    assert_eq!(offer.xid, 0x4444);
+    assert_eq!(
+        text(&offer, code::BOOTFILE_NAME),
+        "http://127.0.0.1/boot/bootx64.efi"
+    );
+    assert_eq!(text(&offer, code::VENDOR_CLASS), "HTTPClient");
+
+    let line = wait_for_line(&log, "offer logged", |l| {
+        l.contains("proto=dhcp") && l.contains("decision=offered") && l.contains("xid=0x00002222")
+    });
+    assert!(
+        line.contains("mac=\"00:15:5d:01:02:03\"") && line.contains("arch=\"0\""),
+        "{line}"
+    );
+    wait_for_line(&log, "plain request dropped", |l| {
+        l.contains("xid=0x00001111") && l.contains("decision=dropped")
+    });
+}
+
+#[test]
+fn proxy_boot_server_port_answers_a_request_with_an_ack() {
+    let tree = Tree::new();
+    let (config, client) = dhcp_rig(&tree);
+    let (server, log) = start_with(&config, roomy_limits());
+    let mut req = dhcp_request(
+        MessageType::Request,
+        0x5555,
+        "PXEClient:Arch:00007:UNDI:003000",
+        Some(7),
+    );
+    req.ciaddr = Ipv4Addr::UNSPECIFIED;
+    let wire = req.encode(576).unwrap();
+    client.send_to(&wire, server.addrs().proxy[0]).unwrap();
+    let (ack, len) = recv_dhcp(&client);
+    assert_eq!(ack.message_type(), Some(MessageType::Ack));
+    assert_eq!(ack.xid, 0x5555);
+    assert_eq!(text(&ack, code::BOOTFILE_NAME), "boot/bootx64.efi");
+    assert!(len <= 4 * wire.len());
+    wait_for_line(&log, "proxy ack", |l| {
+        l.contains("proto=proxydhcp") && l.contains("decision=offered") && l.contains("ACK")
+    });
+}
+
+#[test]
+fn full_dhcp_mode_binds_no_proxy_port() {
+    let tree = Tree::new();
+    let mut config = tree.config();
+    config.mode = Mode::Dhcp {
+        switch: "labswitch".to_owned(),
+    };
+    config.switch = Some("labswitch".to_owned());
+    let (server, _log) = start_with(&config, roomy_limits());
+    assert_eq!(server.addrs().dhcp.len(), 1);
+    assert_eq!(server.addrs().proxy, Vec::<SocketAddr>::new());
+}
+
+#[test]
+fn only_the_named_addresses_are_bound_and_a_wildcard_gets_no_dhcp() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits());
+    let a = server.addrs();
+    for addr in a.dhcp.iter().chain(&a.proxy).chain(&a.tftp).chain(&a.http) {
+        assert_eq!(addr.ip(), LOCAL);
+        assert_ne!(addr.port(), 0, "the actual port is reported");
+    }
+    drop(server);
+
+    let mut config = tree.config();
+    config.binds = vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)];
+    config.allow_wildcard = true;
+    let (wild, _log) = start_with(&config, roomy_limits());
+    assert_eq!(wild.addrs().dhcp, Vec::<SocketAddr>::new());
+    assert!(wild.notes().iter().any(|n| n.contains("no DHCP responder")));
+    // And it still serves, and still shuts down (the accept loop is woken through loopback).
+    let port = wild.addrs().tftp[0].port();
+    let got = tftp_fetch(
+        SocketAddr::new(LOCAL, port),
+        ClientConfig::new("pxelinux.0"),
+    );
+    assert_eq!(got.data, b"BIOS-NBP");
+    assert_eq!(wild.shutdown().detached, 0);
+}
+
+#[test]
+fn a_port_that_is_taken_fails_with_a_message_naming_it() {
+    let tree = Tree::new();
+    let (first, _log) = start(&tree, roomy_limits());
+    let taken = first.addrs().tftp[0].port();
+    let mut config = tree.config();
+    config.ports.tftp = taken;
+    let err = Server::start(&config, memory_log(), roomy_limits())
+        .err()
+        .expect("binding a taken port must fail");
+    let text = err.to_string();
+    assert!(
+        text.contains("TFTP") && text.contains(&taken.to_string()),
+        "{text}"
+    );
+    // The failed start left nothing of its own running or bound: the first server is unharmed.
+    let got = tftp_fetch(first.addrs().tftp[0], ClientConfig::new("pxelinux.0"));
+    assert_eq!(got.data, b"BIOS-NBP");
+}
