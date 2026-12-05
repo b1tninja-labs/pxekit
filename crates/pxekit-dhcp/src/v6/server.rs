@@ -1,0 +1,183 @@
+//! A stateless `DHCPv6` network-boot responder.
+//!
+//! It never assigns addresses. A SOLICIT is answered with an ADVERTISE and a
+//! REQUEST with a REPLY, both carrying only the boot options of RFC 5970 and
+//! a `NoAddrsAvail` status for any `IA_NA` the client sent; an
+//! INFORMATION-REQUEST gets a REPLY. Validation follows RFC 9915 section 16.
+
+use std::net::SocketAddrV6;
+
+use super::message::{IaNa, Message, MessageType, Opt, StatusCode, code};
+use crate::error::ConfigError;
+use crate::pxe::{Arch, encode_arch_list};
+
+/// UDP port clients listen on (RFC 9915 section 7.2).
+const CLIENT_PORT: u16 = 546;
+/// `IA_PD` option code (RFC 9915 section 21.21), an IA option for validation.
+const OPT_IA_PD: u16 = 25;
+/// `IA_TA` option code from RFC 3315 / RFC 8415; not found in RFC 9915 text.
+const OPT_IA_TA: u16 = 4;
+
+/// Boot URL selection by client architecture.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct V6BootTable {
+    /// `(architectures, URL)` rows, consulted for each architecture the
+    /// client lists, most preferred first.
+    pub rules: Vec<(Vec<Arch>, String)>,
+    /// URL used when the client sends no architecture option.
+    pub default_url: Option<String>,
+}
+
+impl V6BootTable {
+    /// The `(matched architecture, URL)` for a client, if any.
+    #[must_use]
+    pub fn select(&self, archs: Option<&[Arch]>) -> Option<(Option<Arch>, &str)> {
+        match archs {
+            None => self.default_url.as_deref().map(|u| (None, u)),
+            Some(list) => list.iter().find_map(|a| {
+                self.rules
+                    .iter()
+                    .find(|(set, _)| set.contains(a))
+                    .map(|(_, u)| (Some(*a), u.as_str()))
+            }),
+        }
+    }
+}
+
+/// Server configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    /// This server's DUID (opaque).
+    pub server_duid: Vec<u8>,
+    /// Boot URL table.
+    pub boot: V6BootTable,
+    /// Parameters returned in `OPT_BOOTFILE_PARAM`.
+    pub params: Vec<String>,
+    /// Value of the Preference option in ADVERTISE, if any.
+    pub preference: Option<u8>,
+}
+
+/// A datagram to send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Datagram {
+    /// Destination (the client, port 546).
+    pub dst: SocketAddrV6,
+    /// UDP payload.
+    pub payload: Vec<u8>,
+}
+
+/// The server.
+#[derive(Debug)]
+pub struct Server {
+    cfg: ServerConfig,
+}
+
+impl Server {
+    /// Validate and build.
+    ///
+    /// # Errors
+    /// [`ConfigError`] for an empty DUID.
+    pub fn new(cfg: ServerConfig) -> Result<Self, ConfigError> {
+        if cfg.server_duid.is_empty() {
+            return Err(ConfigError("server DUID is empty"));
+        }
+        Ok(Self { cfg })
+    }
+
+    /// Process one received datagram from `src`.
+    #[must_use]
+    pub fn handle(&self, data: &[u8], src: SocketAddrV6) -> Vec<Datagram> {
+        let Ok(msg) = Message::decode(data) else {
+            return Vec::new();
+        };
+        let reply_type = match msg.msg_type {
+            MessageType::Solicit => {
+                if msg.client_id().is_none() || msg.server_id().is_some() {
+                    return Vec::new();
+                }
+                MessageType::Advertise
+            }
+            MessageType::Request => {
+                if msg.client_id().is_none() || msg.server_id() != Some(&self.cfg.server_duid[..]) {
+                    return Vec::new();
+                }
+                MessageType::Reply
+            }
+            MessageType::InformationRequest => {
+                if msg
+                    .server_id()
+                    .is_some_and(|s| s != &self.cfg.server_duid[..])
+                    || msg
+                        .options
+                        .iter()
+                        .any(|o| matches!(o.code, code::IA_NA | OPT_IA_TA | OPT_IA_PD))
+                {
+                    return Vec::new();
+                }
+                MessageType::Reply
+            }
+            _ => return Vec::new(),
+        };
+        let Some(out) = self.build(&msg, reply_type) else {
+            return Vec::new();
+        };
+        let Ok(payload) = out.encode() else {
+            return Vec::new();
+        };
+        vec![Datagram {
+            dst: SocketAddrV6::new(*src.ip(), CLIENT_PORT, 0, src.scope_id()),
+            payload,
+        }]
+    }
+
+    fn build(&self, req: &Message, reply_type: MessageType) -> Option<Message> {
+        let mut r = Message::new(reply_type, req.xid);
+        r.set(code::SERVERID, self.cfg.server_duid.clone());
+        if let Some(c) = req.client_id() {
+            r.set(code::CLIENTID, c);
+        }
+        if reply_type == MessageType::Advertise {
+            if let Some(p) = self.cfg.preference {
+                r.set(code::PREFERENCE, [p]);
+            }
+        }
+        // Stateless: acknowledge each `IA_NA` with `NoAddrsAvail`.
+        if req.msg_type != MessageType::InformationRequest {
+            for ia in req.ia_nas() {
+                let status = StatusCode {
+                    status: StatusCode::NO_ADDRS_AVAIL,
+                    message: "stateless boot server".to_owned(),
+                };
+                let reply_ia = IaNa {
+                    iaid: ia.iaid,
+                    t1: 0,
+                    t2: 0,
+                    options: vec![Opt::new(code::STATUS_CODE, status.encode())],
+                };
+                r.options
+                    .push(Opt::new(code::IA_NA, reply_ia.encode().ok()?));
+            }
+        }
+        // RFC 5970 section 4: boot options go in answer to the ORO.
+        let oro = req.oro().unwrap_or_default();
+        let archs = req.client_arch().ok().flatten();
+        if oro.contains(&code::BOOTFILE_URL) {
+            if let Some((matched, url)) = self.cfg.boot.select(archs.as_deref()) {
+                r.set(code::BOOTFILE_URL, url);
+                if oro.contains(&code::BOOTFILE_PARAM) && !self.cfg.params.is_empty() {
+                    let mut p = Vec::new();
+                    for s in &self.cfg.params {
+                        p.extend_from_slice(&u16::try_from(s.len()).ok()?.to_be_bytes());
+                        p.extend_from_slice(s.as_bytes());
+                    }
+                    r.set(code::BOOTFILE_PARAM, p);
+                }
+                // RFC 5970 section 3.3: echo the supported architecture.
+                if let Some(a) = matched {
+                    r.set(code::CLIENT_ARCH_TYPE, encode_arch_list(&[a]));
+                }
+            }
+        }
+        Some(r)
+    }
+}
