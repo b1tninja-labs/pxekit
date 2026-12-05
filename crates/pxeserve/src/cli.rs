@@ -68,6 +68,12 @@ pub struct Invocation {
     pub config_path: Option<PathBuf>,
     /// Settings from flags, overlaid on the file.
     pub overrides: RawConfig,
+    /// `--print-config`: validate everything, print the result as one JSON line and exit
+    /// without opening a socket.
+    pub print_config: bool,
+    /// `--quiet`: keep the human-readable startup text and the per-packet decision echo off
+    /// standard error (errors and warnings still go there; the log file is unaffected).
+    pub quiet: bool,
 }
 
 impl Invocation {
@@ -119,7 +125,15 @@ ports:
 
 other:
   --config FILE                 read key = value settings from FILE; flags override it
+  --print-config                validate the configuration, print it as one JSON line on
+                                standard output and exit 0 without opening any socket
+  --quiet                       do not echo the startup text or packet decisions to standard
+                                error (the --log-file is not affected)
   -h, --help                    print this text
+
+standard output carries only JSON lines (events `config`, `ready`, `stopped`, `error`); see
+docs/hyperward-contract.md. exit codes: 0 clean stop, 1 forced exit (second stop request),
+2 usage or configuration error, 3 start failure (a socket could not be bound)
 "
     )
 }
@@ -169,16 +183,20 @@ where
             None => (body, None),
         };
         let option = format!("--{name}");
-        if name == "allow-wildcard" {
+        if matches!(name, "allow-wildcard" | "print-config" | "quiet") {
             if inline.is_some() {
                 return Err(CliError::UnexpectedValue(option));
             }
-            if inv
-                .overrides
-                .allow_wildcard
-                .replace("true".to_owned())
-                .is_some()
-            {
+            let seen = match name {
+                "allow-wildcard" => inv
+                    .overrides
+                    .allow_wildcard
+                    .replace("true".to_owned())
+                    .is_some(),
+                "print-config" => std::mem::replace(&mut inv.print_config, true),
+                _ => std::mem::replace(&mut inv.quiet, true),
+            };
+            if seen {
                 return Err(CliError::Repeated(option));
             }
             continue;
