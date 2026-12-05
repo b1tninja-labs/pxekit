@@ -1,16 +1,17 @@
 //! Path sandbox: turn an untrusted TFTP file name into a path under a root, or refuse.
 //!
 //! This server hands files to the network, so the name is hostile input. The check has two
-//! layers: [`validate_name`] is a pure lexical check (no I/O, used by the session before any
-//! file is touched) and [`resolve_under`] walks the real file system, refusing symbolic links
-//! and Windows reparse points (junctions, mount points) and confirming the canonical result
-//! is still under the canonical root.
+//! layers. This crate holds the first: [`validate_name`] is a pure lexical check (no I/O, used
+//! by the session before any file is touched). The second layer walks the real file system,
+//! refusing symbolic links and Windows reparse points (junctions, mount points) and confirming
+//! the canonical result is still under the canonical root; it touches the disk, so it lives in
+//! `pxeserve::files` (`resolve_under`), not in a sans-I/O crate. [`SandboxError`] is shared by
+//! both layers.
 //!
 //! Residual risk: between the check and `open` another process can swap a directory for a
 //! link (time-of-check/time-of-use). The root must not be writable by untrusted users.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
 
 /// Why a name or path was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +42,8 @@ pub enum SandboxError {
     InvalidChar,
     /// Component ends in `.` or space (Windows strips these, aliasing other names).
     TrailingDotOrSpace,
-    /// A path element is a symbolic link or reparse point, or resolves outside the root.
+    /// A path element is a symbolic link or reparse point, or resolves outside the root (reported by
+    /// the file-system layer in `pxeserve`).
     Escape,
     /// Does not exist.
     NotFound,
@@ -134,66 +136,4 @@ pub fn validate_name(name: &str, max_len: usize) -> Result<Vec<&str>, SandboxErr
         }
     }
     Ok(parts)
-}
-
-/// How to treat links found while resolving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LinkPolicy {
-    /// Refuse any symlink or reparse point on the path.
-    #[default]
-    Refuse,
-    /// Follow links, but only if the canonical target is still under the root.
-    WithinRoot,
-}
-
-#[cfg(windows)]
-fn is_reparse(md: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse(_md: &std::fs::Metadata) -> bool {
-    false
-}
-
-/// Resolve validated `components` under the already canonical `root`.
-///
-/// # Errors
-/// [`SandboxError::Escape`] for links (per `policy`) or a canonical result outside `root`,
-/// [`SandboxError::NotFound`] if a component is missing, [`SandboxError::Io`] otherwise.
-pub fn resolve_under(
-    root: &Path,
-    components: &[&str],
-    policy: LinkPolicy,
-) -> Result<PathBuf, SandboxError> {
-    let mut cur = root.to_path_buf();
-    for c in components {
-        cur.push(c);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(md) => {
-                if policy == LinkPolicy::Refuse && (md.file_type().is_symlink() || is_reparse(&md))
-                {
-                    return Err(SandboxError::Escape);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SandboxError::NotFound);
-            }
-            Err(_) => return Err(SandboxError::Io),
-        }
-    }
-    let canon = std::fs::canonicalize(&cur).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            SandboxError::NotFound
-        } else {
-            SandboxError::Io
-        }
-    })?;
-    if canon.starts_with(root) && canon != root {
-        Ok(canon)
-    } else {
-        Err(SandboxError::Escape)
-    }
 }

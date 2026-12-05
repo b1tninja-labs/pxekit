@@ -16,11 +16,9 @@ that no longer matches fails the test.
 The `std::net` address types (`Ipv4Addr`, `SocketAddr` and friends) are data and are allowed: the cores use them
 to carry addresses and open nothing.
 
-Allowlisted today, all `std::fs` unless noted:
+Allowlisted today, all `std::fs` unless noted (the former `pxekit-tftp` entries for `DirFiles` and `resolve_under`
+are gone: both moved to `pxeserve/src/files.rs`, the one crate PLAN.md lets touch the file system):
 
-- `crates/pxekit-tftp/src/fs.rs` (`DirFiles`) and `crates/pxekit-tftp/src/sandbox.rs` (`resolve_under`). This
-  contradicts `PLAN.md` ("Only `pxeserve` touches the network and the file system"). The entries record the
-  breach; the fix is to move both into `pxeserve`.
 - `crates/pxekit-fixtures/src/bin/pcap2fixture.rs` (`fs`, `env`, `process`): a developer command-line tool, not
   library code.
 

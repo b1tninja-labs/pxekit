@@ -1,12 +1,13 @@
 //! File access for the two file protocols: both go through the one sandboxed provider of
-//! `pxekit-tftp` (`srv.sandbox`), so a name that escapes the root is refused the same way
+//! [`crate::files`] (`srv.sandbox`), so a name that escapes the root is refused the same way
 //! whichever protocol carried it.
 
 use std::cell::RefCell;
 use std::io;
 
 use pxekit_http::{FileProvider as HttpProvider, SafePath};
-use pxekit_tftp::fs::DirFiles;
+
+use crate::files::DirFiles;
 use pxekit_tftp::{FileError, FileProvider, FileReader};
 
 /// The HTTP view of the sandboxed directory: URL segments joined into a relative name and

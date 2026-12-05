@@ -55,12 +55,11 @@ use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use pxekit_dhcp::v4::{self as dhcp_core, PoolConfig, ProxyConfig};
-use pxekit_tftp::fs::DirFiles;
-use pxekit_tftp::sandbox::LinkPolicy;
 
 use self::common::Shared;
 pub use self::dhcp::AMPLIFY_FACTOR;
 use crate::config::{Config, Mode, Transport, bind_failure_message};
+use crate::files::{DirFiles, LinkPolicy};
 use crate::limits::{Clock, Gate, Limits, RateLimiter, SystemClock};
 use crate::logging::PacketLog;
 

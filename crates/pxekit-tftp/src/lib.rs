@@ -5,7 +5,6 @@
 pub mod block;
 pub mod client;
 pub mod config;
-pub mod fs;
 pub mod options;
 pub mod packet;
 pub mod provider;

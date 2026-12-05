@@ -15,7 +15,8 @@ ClientSession::start(cfg, server_addr) -> (session, actions)   // same shape; De
 The caller owns the UDP sockets: it listens on 69, allocates a fresh port per request (the
 server's TID, RFC 1350 section 4), routes datagrams from a client's address and port to its session,
 and drops a retransmitted RRQ from a client that already has a session. `FileProvider`/`FileReader`
-(`provider.rs`) are the file-system boundary; `MemoryFiles` and `DirFiles` implement them.
+(`provider.rs`) are the file-system boundary; `MemoryFiles` implements them here. The directory-backed `DirFiles` is not
+part of this crate: it touches the disk, so it lives in `pxeserve::files`.
 
 ## Behaviours
 
@@ -40,12 +41,14 @@ and drops a retransmitted RRQ from a client that already has a session. `FilePro
 - Block-number rollover: sessions count 64-bit logical blocks; the wire value is `n mod 65536`, so
   block 65536 is DATA 0 and ACKs are mapped back relative to the last acknowledged block.
   `Rollover::Refuse` instead refuses (ERROR 3) a transfer that needs more than 65535 blocks.
-- Sandbox (`sandbox.rs`, used by the session before any file is touched, then again by `DirFiles`):
+- Sandbox (`sandbox.rs`, a pure lexical policy used by the session before any file is touched, then again by
+  `pxeserve`'s `DirFiles`):
   rejects empty, over-long, absolute, `..`, `.`, empty components, backslash, `:`, NUL, control
   characters, `<>"|?*`, non-ASCII, trailing dot/space, Windows device names (CON, PRN, AUX, NUL,
-  COM1-9, LPT1-9, CONIN$, CONOUT$, CLOCK$, with or without an extension). `DirFiles` additionally
-  refuses symlinks and Windows reparse points (junctions) component by component and checks the
-  canonical result is under the canonical root (`LinkPolicy::WithinRoot` allows in-root links).
+  COM1-9, LPT1-9, CONIN$, CONOUT$, CLOCK$, with or without an extension). The file-system half lives
+  in `pxeserve::files`, not here: `DirFiles` and `resolve_under` refuse symlinks and Windows reparse
+  points (junctions) component by component and check the canonical result is under the canonical
+  root (`LinkPolicy::WithinRoot` allows in-root links). `SandboxError` is shared by both halves.
 
 ## RFC references (checked with the primarysource `rfc_*` tools, 2026-12-05)
 
@@ -77,9 +80,9 @@ ends a transfer by data length < blksize, which is what the text says) and RFC 2
   not tested; only the in-memory simulations here.
 - TID randomness (RFC 1350 section 4: "randomly chosen") and the minimum inter-packet delay of
   RFC 7440 section 6 are the caller's job.
-- Sandbox residual risk: time-of-check/time-of-use between `resolve_under` and `open`; the served
-  root must not be writable by untrusted users. Symlink creation needs privilege on Windows, so
-  the symlink test skips itself there (the junction test runs).
+- Sandbox residual risk: time-of-check/time-of-use between `pxeserve::files::resolve_under` and `open`; the
+  served root must not be writable by untrusted users. Symlink creation needs privilege on Windows, so
+  the symlink test (now in `pxeserve/tests/sandbox_fs.rs`) skips itself there (the junction test runs).
 
 ## Tests
 
