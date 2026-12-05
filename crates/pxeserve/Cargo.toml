@@ -1,0 +1,15 @@
+[package]
+name = "pxeserve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lab network-boot server: drives the pxekit sans-I/O cores over std::net, plus a simulated transport"
+publish = false
+
+[dependencies]
+pxekit-dhcp = { path = "../pxekit-dhcp" }
+pxekit-tftp = { path = "../pxekit-tftp" }
+
+[lints]
+workspace = true
