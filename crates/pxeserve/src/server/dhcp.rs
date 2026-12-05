@@ -7,10 +7,11 @@ use std::time::Instant;
 
 use pxekit_dhcp::pxe::{VendorClass, parse_arch_list};
 use pxekit_dhcp::v4::{
-    BootTable, Datagram, Message, MessageType, PROXY_PORT, Received, Server as DhcpCore, code,
+    BootTable, Datagram, MAX_CLIENT_ID, Message, MessageType, PROXY_PORT, Received,
+    Server as DhcpCore, code,
 };
 
-use super::common::{MAX_DATAGRAM, POLL, Shared, bad_source, decide, transient};
+use super::common::{MAX_DATAGRAM, POLL, Shared, decide, transient};
 use crate::limits::RateLimiter;
 use crate::logging::{Decision, Direction, Protocol, Record, format_mac};
 
@@ -44,6 +45,14 @@ pub(super) fn real_destination(dg: &Datagram, client_port: u16) -> SocketAddrV4 
         *dg.dst.ip()
     };
     SocketAddrV4::new(ip, port)
+}
+
+/// Whether a request cannot be answered because of where it claims to come from. Unlike the
+/// other protocols, a DHCP client that has no address yet legitimately sends from 0.0.0.0 (RFC 2131
+/// 4.1: it broadcasts), so an unspecified source address is fine here and the reply is addressed
+/// from the message instead. The limited broadcast, a group address and port 0 are forgeries.
+pub(super) fn unanswerable_source(src: SocketAddrV4) -> bool {
+    src.port() == 0 || src.ip().is_broadcast() || src.ip().is_multicast()
 }
 
 /// The rate-limit key of a datagram. A client without an address sends from 0.0.0.0, so those
@@ -148,7 +157,7 @@ impl Responder {
 
     fn datagram(&mut self, data: &[u8], src: SocketAddrV4, now: u64) {
         let peer = SocketAddr::V4(src);
-        if bad_source(IpAddr::V4(*src.ip())) || src.port() == 0 {
+        if unanswerable_source(src) {
             self.drop_in(src, "source address cannot be answered", data);
             return;
         }
@@ -179,11 +188,12 @@ impl Responder {
             now,
         });
         if replies.is_empty() {
+            let (decision, reason) = no_answer(&msg, self.core.assigns_addresses());
             let rec = identify(Record::new(
                 self.protocol(),
                 peer.to_string(),
-                Decision::Dropped,
-                no_answer_reason(&msg),
+                decision,
+                reason,
             ));
             self.shared
                 .log
@@ -279,6 +289,45 @@ fn describe(mut rec: Record, msg: &Message) -> Record {
     rec
 }
 
+/// Why a request got no reply, and how to log that. In full mode the answer depends on the
+/// message type: the PXE class identifier is optional there.
+fn no_answer(msg: &Message, assigns: bool) -> (Decision, &'static str) {
+    if !assigns {
+        return (Decision::Dropped, no_answer_reason(msg));
+    }
+    if msg
+        .options
+        .get(code::CLIENT_ID)
+        .is_some_and(|id| id.len() > MAX_CLIENT_ID)
+    {
+        return (
+            Decision::Dropped,
+            "not answered: client identifier too long",
+        );
+    }
+    match msg.message_type() {
+        Some(MessageType::Discover) if msg.options.contains(code::SERVER_ID) => {
+            (Decision::Dropped, "not answered: names another server")
+        }
+        Some(MessageType::Discover) => (
+            Decision::Refused,
+            "not answered: no free address in the pool, or giaddr or ciaddr is a group address",
+        ),
+        Some(MessageType::Request) => (
+            Decision::Dropped,
+            "not answered: for another server, or no lease record (RFC 2131 4.3.2 silence)",
+        ),
+        Some(MessageType::Decline | MessageType::Release) => (
+            Decision::Dropped,
+            "processed: DECLINE and RELEASE have no reply",
+        ),
+        _ => (
+            Decision::Dropped,
+            "not answered: not a message for this server",
+        ),
+    }
+}
+
 fn no_answer_reason(msg: &Message) -> &'static str {
     if msg
         .options
@@ -291,5 +340,115 @@ fn no_answer_reason(msg: &Message) -> &'static str {
         "not answered: no DHCP message type"
     } else {
         "not answered: no boot file for this architecture, or not a message for this server"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pxekit_dhcp::v4::{Mode, Op, PoolConfig, ServerConfig};
+
+    use super::*;
+    use crate::limits::{Limits, SystemClock};
+    use crate::logging::{HexCapture, PacketLog};
+
+    fn responder(log: &Arc<PacketLog>, client_port: u16) -> Responder {
+        let core = DhcpCore::new(ServerConfig {
+            server_ip: Ipv4Addr::LOCALHOST,
+            next_server: Ipv4Addr::LOCALHOST,
+            mode: Mode::Full(PoolConfig {
+                first: Ipv4Addr::new(127, 0, 0, 50),
+                last: Ipv4Addr::new(127, 0, 0, 52),
+                subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+                routers: Vec::new(),
+                dns: Vec::new(),
+                lease_secs: 3600,
+                offer_hold_secs: 60,
+            }),
+            boot: BootTable::default(),
+            max_reply_len: 1472,
+        })
+        .unwrap();
+        let limits = Limits::default();
+        let clock: Arc<dyn crate::limits::Clock> = Arc::new(SystemClock);
+        Responder {
+            shared: Shared::new(Arc::clone(log), limits.clone()),
+            socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            core,
+            logical_port: DHCP_SERVER_PORT,
+            client_port,
+            limiter: Arc::new(RateLimiter::from_limits(clock, &limits)),
+        }
+    }
+
+    fn discover(n: u8) -> Vec<u8> {
+        let mut m = Message::new(Op::Request);
+        m.xid = u32::from(n);
+        m.htype = 1;
+        m.hlen = 6;
+        m.chaddr[..6].copy_from_slice(&[2, 0, 0, 0, 0, n]);
+        m.options
+            .set(code::MESSAGE_TYPE, [MessageType::Discover.to_u8()]);
+        m.encode(1500).unwrap()
+    }
+
+    #[test]
+    fn a_client_with_no_address_sends_from_0_0_0_0_and_is_answered() {
+        // RFC 2131 4.1: a client that has no address broadcasts from 0.0.0.0:68. Dropping that
+        // source drops every real DISCOVER (the loopback tests cannot show it: their source is
+        // 127.0.0.1).
+        let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
+        let mut r = responder(&log, 6800);
+        r.datagram(
+            &discover(1),
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68),
+            0,
+        );
+        let lines = log.lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("OFFER to 255.255.255.255:6800")
+                    || l.contains("send to 255.255.255.255:6800 failed")),
+            "the DISCOVER from 0.0.0.0 got no answer: {lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("cannot be answered")));
+    }
+
+    #[test]
+    fn forged_sources_are_still_refused() {
+        let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
+        let mut r = responder(&log, 6800);
+        for src in [
+            SocketAddrV4::new(Ipv4Addr::BROADCAST, 68),
+            SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 1), 68),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        ] {
+            r.datagram(&discover(1), src, 0);
+        }
+        let lines = log.lines();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("cannot be answered"))
+                .count(),
+            3,
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("OFFER")));
+    }
+
+    #[test]
+    fn clients_without_an_address_have_one_rate_bucket_each() {
+        let key = |n: u8| {
+            let mut d = discover(n);
+            d.resize(60, 0);
+            peer_key(Ipv4Addr::UNSPECIFIED, &d)
+        };
+        assert_ne!(key(1), key(2));
+        assert_eq!(key(1), key(1));
+        assert_eq!(
+            peer_key(Ipv4Addr::LOCALHOST, &discover(1)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
     }
 }
