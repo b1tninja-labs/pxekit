@@ -84,6 +84,8 @@ impl Tree {
             },
             boot_files,
             http_boot_urls: BTreeMap::new(),
+            ipxe_script: None,
+            ipxe_script_url: None,
             limits: Vec::new(),
         }
     }

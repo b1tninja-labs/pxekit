@@ -139,6 +139,7 @@ fn v4_reply_is_bounded_by_the_configured_and_requested_maximum() {
             menu: None,
         }),
         boot: v4::BootTable {
+            ipxe: None,
             rules: vec![v4::ArchRule {
                 archs: vec![Arch(16)],
                 tftp_file: None,

@@ -102,6 +102,8 @@ impl Tree {
             },
             boot_files,
             http_boot_urls,
+            ipxe_script: None,
+            ipxe_script_url: None,
             limits: Vec::new(),
         }
     }

@@ -11,6 +11,7 @@ use crate::pxe::{
     Arch, BootItem, BootServer, ClientKind, MenuItem, MenuPrompt, PxeVendorOptions, VendorClass,
     discovery, parse_arch_list, server_type,
 };
+use crate::user_class::UserClasses;
 
 const SERVER_PORT: u16 = 67;
 const CLIENT_PORT: u16 = 68;
@@ -33,9 +34,23 @@ pub struct ArchRule {
     pub http_url: Option<String>,
 }
 
+/// What to hand a client that announced itself as iPXE (user class `iPXE`, option 77) instead of
+/// the per-architecture boot program. Handing it the same program again would make it chainload
+/// itself forever. Either target may be absent; a client class without a target falls back to the
+/// architecture table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IpxeScript {
+    /// Script file name for `PXEClient` (TFTP).
+    pub tftp_file: Option<String>,
+    /// Script URL for `HTTPClient` (UEFI HTTP Boot).
+    pub http_url: Option<String>,
+}
+
 /// Boot file selection by client architecture and class.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BootTable {
+    /// Replacement target for clients whose user class is `iPXE`; `None` disables the rule.
+    pub ipxe: Option<IpxeScript>,
     /// Rows, consulted for each architecture the client offers, most
     /// preferred first; the first row with a target for the client's class
     /// wins.
@@ -43,6 +58,24 @@ pub struct BootTable {
 }
 
 impl BootTable {
+    /// [`select`](Self::select), except that a client announcing itself as iPXE gets the
+    /// [`IpxeScript`] target for its class when one is configured.
+    #[must_use]
+    pub fn select_for(&self, kind: ClientKind, archs: &[Arch], ipxe: bool) -> Option<&str> {
+        if ipxe {
+            if let Some(s) = &self.ipxe {
+                let t = match kind {
+                    ClientKind::Pxe => s.tftp_file.as_deref(),
+                    ClientKind::Http => s.http_url.as_deref(),
+                };
+                if t.is_some() {
+                    return t;
+                }
+            }
+        }
+        self.select(kind, archs)
+    }
+
     /// Pick the boot target for a client. A client that states no
     /// architecture is treated as architecture 0 (BIOS).
     #[must_use]
@@ -166,6 +199,8 @@ pub struct Datagram {
 struct ClientInfo {
     kind: ClientKind,
     archs: Vec<Arch>,
+    /// Option 77 carries the class `iPXE`.
+    ipxe: bool,
 }
 
 /// The server state machine.
@@ -276,9 +311,15 @@ impl Server {
         if archs.is_empty() {
             archs.extend(vc.arch);
         }
+        let ipxe = msg
+            .options
+            .get(code::USER_CLASS)
+            .and_then(|v| UserClasses::parse(v).ok())
+            .is_some_and(|u| u.is_ipxe());
         Some(ClientInfo {
             kind: vc.kind,
             archs,
+            ipxe,
         })
     }
 
@@ -489,7 +530,7 @@ impl Server {
 
     fn maybe_boot(&self, req: &Message, reply: &mut Message, ci: Option<&ClientInfo>) {
         let Some(ci) = ci else { return };
-        if let Some(t) = self.cfg.boot.select(ci.kind, &ci.archs) {
+        if let Some(t) = self.cfg.boot.select_for(ci.kind, &ci.archs, ci.ipxe) {
             self.add_boot_fields(req, reply, ci, t);
         }
     }
@@ -504,7 +545,7 @@ impl Server {
         if ci.kind == ClientKind::Http && !pc.answer_http {
             return None;
         }
-        let target = self.cfg.boot.select(ci.kind, &ci.archs)?;
+        let target = self.cfg.boot.select_for(ci.kind, &ci.archs, ci.ipxe)?;
         let on_proxy_port = rx.local_port == PROXY_PORT;
         match (mt, on_proxy_port) {
             (MessageType::Discover, false) => {

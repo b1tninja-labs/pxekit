@@ -8,6 +8,7 @@
 
 pub mod error;
 pub mod pxe;
+pub mod user_class;
 pub mod v4;
 pub mod v6;
 

@@ -275,6 +275,11 @@ pub struct Config {
     pub boot_files: BTreeMap<u16, BootFile>,
     /// Client architecture number to HTTP-boot URL.
     pub http_boot_urls: BTreeMap<u16, String>,
+    /// The iPXE chainload script (a file under the root) handed to clients whose user class is
+    /// `iPXE`, instead of their architecture's boot file.
+    pub ipxe_script: Option<BootFile>,
+    /// The same for HTTP-boot clients: an `http://` URL.
+    pub ipxe_script_url: Option<String>,
     /// Raw `[limits]` pairs in file order, interpreted by the limits module.
     pub limits: Vec<(String, String)>,
 }
@@ -298,6 +303,10 @@ pub struct RawConfig {
     pub log_file: Option<String>,
     /// `[ports]` values by key (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`, `dhcp6`).
     pub ports: BTreeMap<String, String>,
+    /// `ipxe_script`.
+    pub ipxe_script: Option<String>,
+    /// `ipxe_script_url`.
+    pub ipxe_script_url: Option<String>,
     /// `[arch]` entries in order.
     pub arch: Vec<(String, String)>,
     /// `[http_boot]` entries in order.
@@ -389,6 +398,8 @@ impl RawConfig {
             ("", "switch") => once(&mut self.switch, key, value)?,
             ("", "root") => once(&mut self.root, key, value)?,
             ("", "log_file") => once(&mut self.log_file, key, value)?,
+            ("", "ipxe_script") => once(&mut self.ipxe_script, key, value)?,
+            ("", "ipxe_script_url") => once(&mut self.ipxe_script_url, key, value)?,
             ("ports", k) if PORT_KEYS.contains(&k) => {
                 if self.ports.insert(k.to_owned(), value.to_owned()).is_some() {
                     return Err(ConfigError::DuplicateKey {
@@ -437,6 +448,8 @@ impl RawConfig {
             (&mut self.dhcp_ack, other.dhcp_ack),
             (&mut self.root, other.root),
             (&mut self.log_file, other.log_file),
+            (&mut self.ipxe_script, other.ipxe_script),
+            (&mut self.ipxe_script_url, other.ipxe_script_url),
         ];
         for (slot, new) in scalars {
             if new.is_some() {
@@ -474,6 +487,8 @@ impl RawConfig {
         let log_file = self.validate_log(&root)?;
         let boot_files = self.validate_boot_files(&root)?;
         let http_boot_urls = self.validate_http_urls()?;
+        let ipxe_script = self.validate_ipxe_script(&root)?;
+        let ipxe_script_url = self.validate_ipxe_script_url()?;
         for (k, v) in &self.limits {
             if v.is_empty() {
                 return Err(ConfigError::InvalidValue {
@@ -493,6 +508,8 @@ impl RawConfig {
             ports,
             boot_files,
             http_boot_urls,
+            ipxe_script,
+            ipxe_script_url,
             limits: self.limits.clone(),
         })
     }
@@ -739,6 +756,65 @@ impl RawConfig {
         Ok(out)
     }
 
+    fn validate_ipxe_script(&self, root: &Path) -> Result<Option<BootFile>, ConfigError> {
+        let Some(name) = &self.ipxe_script else {
+            return Ok(None);
+        };
+        let key = "ipxe_script".to_owned();
+        let rel = Path::new(name);
+        let clean = !name.contains(' ')
+            && !rel.has_root()
+            && rel.components().all(|c| matches!(c, Component::Normal(_)));
+        if !clean {
+            return Err(ConfigError::PathEscapesRoot {
+                key,
+                path: name.clone(),
+            });
+        }
+        let path = root.join(rel);
+        if !path.is_file() {
+            return Err(ConfigError::PathMissing {
+                key,
+                path,
+                expected: "an existing file",
+            });
+        }
+        Ok(Some(BootFile {
+            name: name.clone(),
+            path,
+        }))
+    }
+
+    fn validate_ipxe_script_url(&self) -> Result<Option<String>, ConfigError> {
+        let Some(url) = &self.ipxe_script_url else {
+            return Ok(None);
+        };
+        Self::check_http_url("ipxe_script_url", url)?;
+        Ok(Some(url.clone()))
+    }
+
+    fn check_http_url(key: &str, url: &str) -> Result<(), ConfigError> {
+        let bad = |reason: &str| ConfigError::InvalidValue {
+            key: key.to_owned(),
+            value: url.to_owned(),
+            reason: reason.to_owned(),
+        };
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("https://") {
+            return Err(bad("HTTPS is not supported; use an http:// URL"));
+        }
+        let Some(rest) = lower.strip_prefix("http://") else {
+            return Err(bad("expected an http:// URL"));
+        };
+        let host = rest.split('/').next().unwrap_or_default();
+        if host.is_empty() || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
+            return Err(bad(
+                "expected http://host/path with no spaces or control characters",
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_http_urls(&self) -> Result<BTreeMap<u16, String>, ConfigError> {
         let mut out = BTreeMap::new();
         for (k, url) in &self.http_boot {
@@ -828,6 +904,12 @@ impl Config {
         }
         for (arch, u) in &self.http_boot_urls {
             let _ = writeln!(s, "http boot: arch {arch} -> {u}");
+        }
+        if let Some(f) = &self.ipxe_script {
+            let _ = writeln!(s, "ipxe script: user class iPXE -> {}", f.name);
+        }
+        if let Some(u) = &self.ipxe_script_url {
+            let _ = writeln!(s, "ipxe script url: user class iPXE (http boot) -> {u}");
         }
         for (k, v) in &self.limits {
             let _ = writeln!(s, "limit: {k} = {v}");

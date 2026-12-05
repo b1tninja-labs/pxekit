@@ -51,6 +51,8 @@ pub mod code {
     pub const VENDOR_CLASS: u8 = 60;
     /// Client identifier (section 9.14).
     pub const CLIENT_ID: u8 = 61;
+    /// User class (RFC 3004 section 4).
+    pub const USER_CLASS: u8 = 77;
     /// Client system architecture (RFC 4578 section 2.1).
     pub const CLIENT_ARCH: u8 = 93;
     /// Client network interface identifier (RFC 4578 section 2.2).

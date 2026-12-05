@@ -47,7 +47,7 @@ Suggested first tables (the file names are the assets of `docs/assets.md`; wheth
 | Gen 2, UEFI PXE, Secure Boot off | `7 = snponly.efi` (try `ipxe.efi` second) | none |
 | Gen 2, UEFI HTTP Boot | `16 = snponly.efi` (TFTP fallback entry, optional) | `16 = http://192.168.77.1:8080/snponly.efi` with `--http-port 8080` |
 
-**Chain loop hazard.** iPXE, once started, runs DHCP again and `pxeserve` has no user-class (option 77) logic: it would offer the same boot file again, and the guest would reload iPXE forever. pxeserve therefore cannot carry an unmodified iPXE through to a payload. For these tests use an iPXE built with an embedded marker script that does not chain (`docs/assets.md`, "Test NBP from source"), or a first-party marker program once `hv.nbp` exists. The research note's "second DHCP exchange with the iPXE user class" success criterion does not apply to the current server and is not used here.
+**Chain loop hazard.** iPXE, once started, runs DHCP again and, unmodified, would be offered the same boot file and reload itself forever. `pxeserve` now answers a request whose user class (option 77) is exactly `iPXE` with the `ipxe_script` file (or `ipxe_script_url` for HTTP boot) instead of the architecture's boot file, which breaks the loop when `ipxe_script` is set (`docs/running.md`, "Chainloading iPXE"). That rule is tested against synthetic requests only; **[unverified]** that a real iPXE on Hyper-V sends the class and follows the script. Without `ipxe_script`, or for a run that does not need the second stage, use an iPXE built with an embedded marker script that does not chain (`docs/assets.md`, "Test NBP from source"), or a first-party marker program once `hv.nbp` exists.
 
 ## 3. Starting and stopping the server (what hyperward does)
 
