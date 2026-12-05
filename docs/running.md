@@ -1,0 +1,145 @@
+# Running pxeserve
+
+Status: written 2026-12-05 from the source of `crates/pxeserve/src/{cli,config,main}.rs` and `server.rs`. The command line, the JSON lines and the exit codes are exercised by `crates/pxeserve/tests/cli_binary.rs` on loopback. Nothing here has been run against a Hyper-V guest, and no firewall command below was executed: the firewall sections are things the operator does. The contract for a calling program is `docs/hyperward-contract.md`; the lab procedure is `docs/hyperv-runbook.md`.
+
+`pxeserve` is a lab server. It binds only the addresses it is told to, defaults to ProxyDHCP, and does nothing until the whole configuration has been validated.
+
+## Build and run
+
+    cargo build -p pxeserve --release
+    target\release\pxeserve.exe --bind 192.168.77.1 --root D:\lab\root --arch 0=undionly.kpxe --arch 7=snponly.efi
+
+At least `--bind` and `--root` are needed. Nothing is bound unless named: with no `--bind` the server refuses to start (exit 2). Validate a command line without opening a socket by adding `--print-config`.
+
+## Flags
+
+| Flag | Meaning |
+|---|---|
+| `--bind IP` | Interface address to bind; repeatable. A name is not accepted, only an IP. |
+| `--allow-wildcard` | Permit `0.0.0.0` or `::` as a bind address. A wildcard bind gets TFTP and HTTP but no DHCP responder (the responder must know which address to advertise). Not allowed with full DHCP. |
+| `--mode proxydhcp\|dhcp` | `proxydhcp` (default) never hands out addresses. `dhcp` answers as the DHCP server. |
+| `--switch NAME` | Free text naming the switch or interface the lab runs on. Required for `--mode dhcp`; shown in the startup text and the JSON lines. |
+| `--i-am-the-only-dhcp-server TEXT` | Required for `--mode dhcp`; `TEXT` must be exactly `no-other-dhcp-server-on-this-switch`. Refused on the command line only, never accepted from a config file. |
+| `--root DIR` | Directory to serve over TFTP and HTTP. Must exist; it is canonicalised. |
+| `--log-file FILE` | Append the decision log here. Must be outside the root (a log inside the root would be downloadable). The parent directory must exist. |
+| `--arch N=FILE` | TFTP boot file for DHCP client architecture `N` (option 93), relative to the root; the file must exist at start. Repeatable, `N` at most once. |
+| `--http-boot-url N=URL` | URL to give an HTTP Boot client of architecture `N`. `http://` only; `https://` is rejected. |
+| `--limit KEY=VALUE` | Pass a limit through (see below). |
+| `--dhcp-port`, `--dhcp-client-port`, `--tftp-port`, `--proxy-port`, `--http-port` | Override 67, 68, 69, 4011 (UDP) and 80 (TCP). Range 1 to 65535; the four UDP ports must differ. Port 0 is not accepted. |
+| `--config FILE` | Read settings from a file; flags win over the file. |
+| `--print-config` | Validate everything (file, flags, limits, root, boot files), print the result as one JSON line `{"event":"config",...}` and exit 0. No socket is opened and no log file is created. |
+| `--quiet` | Keep the startup text and the per-packet decision echo off standard error. Errors and the full-DHCP warning still go there. The `--log-file` is unaffected. |
+| `-h`, `--help` | Print the usage text on standard output and exit 0. |
+
+Each value-taking flag accepts `--name value` or `--name=value`. A repeated single-use flag, an unknown flag, a positional argument and an empty value are usage errors (exit 2).
+
+## Config file
+
+A hand-written `key = value` format with `[section]` headers (owner decision D8: no TOML dependency). Blank lines and lines starting with `#` or `;` are ignored; there are no inline comments (Windows paths may contain `#` and `;`), no quoting, and each key may appear once except `bind`.
+
+    root = D:\lab\root
+    log_file = D:\temp\pxe-runs\run1\pxeserve.log
+    bind = 192.168.77.1
+    mode = proxydhcp
+
+    [ports]
+    tftp = 69
+    http = 8080
+
+    [arch]
+    0 = undionly.kpxe
+    7 = snponly.efi
+
+    [http_boot]
+    16 = http://192.168.77.1:8080/snponly.efi
+
+    [limits]
+    max_tftp_transfers = 8
+
+Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `mode`, `switch`. Sections: `ports` (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`), `arch`, `http_boot`, `limits`. An unknown key or section is an error that names it. Full DHCP cannot be switched on from a file.
+
+Limits (all at least 1 except `rate_per_sec`, at most 1 000 000): `max_tftp_transfers` (16), `max_http_connections` (32), `max_http_head_bytes` (8192), `idle_timeout_secs` (30), `total_transfer_secs` (300), `max_leases` (1024), `rate_burst` (20), `rate_per_sec` (10; 0 never refills), `rate_table_entries` (1024).
+
+## What is bound
+
+For each `--bind` address the server binds: UDP DHCP (67) on a specific IPv4 address, UDP 4011 (ProxyDHCP mode only), UDP TFTP (69) and TCP HTTP (80). The client port 68 is a destination for replies, not a listener. A bind failure on any one stops the start: every socket is bound before any thread starts, so a failed start leaves nothing running.
+
+IPv6 bind addresses get TFTP and HTTP only; there is no DHCPv6 responder in the binary yet. DHCP replies that the core would address to the offered address are sent as broadcasts, because `std` cannot install the ARP entry a unicast needs.
+
+## ProxyDHCP versus full DHCP, and the guard
+
+Default is ProxyDHCP. The server answers PXE clients' DISCOVER with an offer that carries only boot information, and answers the follow-up request on port 4011. The address must come from a real DHCP server on the same segment. If no other DHCP server exists on the segment, a ProxyDHCP-only server leaves the guest with no address and the boot fails.
+
+Full DHCP (`--mode dhcp`) makes `pxeserve` hand out leases. A second DHCP server on the same segment makes clients receive conflicting leases and can break the network, so three things are required, and each is checked before any socket opens:
+
+1. `--mode dhcp`;
+2. `--switch NAME`, naming the switch or interface;
+3. `--i-am-the-only-dhcp-server no-other-dhcp-server-on-this-switch`, exactly.
+
+No wildcard bind is allowed in this mode. When active, a `*** WARNING: FULL DHCP MODE ***` block is printed to standard error and the `mode` field of every JSON line says `dhcp`. The address pool is derived from the bind address, not configurable from the command line: the /24 containing the bind address, host numbers 100 to 199 (or 20 to 99 when the server's own host number is in 100 to 199), no router and no DNS, one-hour leases. Use it on a dedicated Internal or Private Hyper-V switch only, never an External switch on a shared network, and never the Default Switch (see `docs/hyperv-runbook.md`).
+
+## Stopping
+
+Two clean ways, plus the process kill:
+
+- **`quit` on standard input.** A line `q`, `quit`, `stop` or `exit` (surrounding whitespace ignored) requests a clean shutdown: transfers are aborted, sockets closed, the log flushed, threads joined (5 second deadline; stragglers are detached and counted). A second such line while shutting down exits at once with code 1 and no `stopped` line. End of file on standard input does **not** stop the server, so a caller that closes the pipe has not stopped it.
+- **The stop file.** If the environment variable `PXESERVE_STOP_FILE` names a path, the server polls it every quarter second and shuts down cleanly when the file appears. If the file already exists at start, the server refuses to start (exit 2) rather than stop at once; remove it first. The `ready` line reports the path as `stop_file`.
+- **Process kill** (`Stop-Process`, `taskkill`, Ctrl-C). Sockets are released by the operating system; the log loses at most a quarter second because the log is flushed every 250 ms. No `stopped` line is written.
+
+Why there is no Ctrl-C handler: the Rust standard library has no signal API, installing a console control handler needs either a crate or `unsafe`, and this workspace forbids `unsafe` (`unsafe_code = "forbid"` in `Cargo.toml`) and takes no dependency for this. The console's default action ends the process. The two clean methods exist so that a program (not a person at a console) can ask for a graceful stop; the roadmap row `srv.shutdown` wanted "a second signal exits immediately", which is implemented for the second `quit` line only.
+
+## Output
+
+Standard output carries JSON lines only (see `docs/hyperward-contract.md`): `config` (from `--print-config`), `ready`, `stopped`, `error`. Standard error carries the human text: the plan, notes (for example a bind address that got no DHCP responder), the full-DHCP warning and one decision line per packet, unless `--quiet`. A caller that pipes standard error must drain it, or the process blocks when the pipe fills; redirect it to a file or pass `--quiet`. `--help` is the only non-JSON output on standard output.
+
+Exit codes: 0 clean stop (or `--print-config`, or `--help`); 1 forced exit by a second stop request; 2 usage or configuration error, an unopenable log, or a stale stop file; 3 a socket could not be bound.
+
+## The log
+
+One line per packet decision, `key=value` pairs: `ts`, `proto` (`dhcp`, `proxydhcp`, `tftp`, `http`), `peer`, `mac`, `xid`, `class`, `arch`, `decision` (`offered`, `served`, `refused`, `dropped`), `reason`. Client-controlled strings are sanitised so a client cannot forge a second line. No payload is logged. This is where the values a guest really sent (option 60 class, option 93 architecture) are read; the boot-file table is keyed on option 93 and a client whose architecture has no entry is dropped with a logged reason, never given a default image.
+
+## Windows firewall
+
+pxeserve does not create, change or remove firewall rules, and neither does this repository. Windows Defender Firewall can drop the lab's inbound traffic, and a bind that the firewall or security software refuses reports `permission denied` with that hint. The operator decides whether to add rules and runs the commands themselves, from an elevated PowerShell. The commands below are shown as text. **None of them was run, and none was checked against Microsoft's pages** (the research note records the `New-NetFirewallRule` pages as not fetched); read each parameter against `Get-Help New-NetFirewallRule` before use.
+
+Needed inbound, to the lab interface address only:
+
+| Port | Protocol | Why |
+|---|---|---|
+| 67 | UDP | DHCP DISCOVER and REQUEST from the guest |
+| 68 | UDP | replies go to the client port; usually not needed inbound on the server |
+| 69 | UDP | the first TFTP request |
+| 4011 | UDP | ProxyDHCP boot-server request |
+| the `--http-port` value | TCP | HTTP Boot and file downloads |
+
+TFTP data is not on port 69: each transfer uses its own ephemeral UDP port on the server, and the guest's acknowledgements arrive there. A rule that opens only UDP 69 therefore does not cover transfers; allow the program instead (below) or accept that TFTP will stall at the first block. Whether Windows' stateful inspection permits the reply flow without such a rule is **unverified**.
+
+Example rules, scoped to the program and the lab address, as PowerShell text (replace the paths and the address; `-Profile Any` because a new Hyper-V internal adapter often lands in the Public profile, which is unconfirmed):
+
+    New-NetFirewallRule -DisplayName "pxekit-pxeserve-in" -Direction Inbound -Action Allow `
+      -Program "D:\code\pxekit\target\release\pxeserve.exe" -Protocol UDP `
+      -LocalAddress 192.168.77.1 -LocalPort 67,69,4011 -Profile Any
+    New-NetFirewallRule -DisplayName "pxekit-pxeserve-http-in" -Direction Inbound -Action Allow `
+      -Program "D:\code\pxekit\target\release\pxeserve.exe" -Protocol TCP `
+      -LocalAddress 192.168.77.1 -LocalPort 8080 -Profile Any
+
+The same as `netsh`, as text only:
+
+    netsh advfirewall firewall add rule name="pxekit-pxeserve-in" dir=in action=allow program="D:\code\pxekit\target\release\pxeserve.exe" protocol=UDP localip=192.168.77.1 localport=67,69,4011
+
+Remove them when the lab is done:
+
+    Remove-NetFirewallRule -DisplayName "pxekit-pxeserve-in","pxekit-pxeserve-http-in"
+    netsh advfirewall firewall delete rule name="pxekit-pxeserve-in"
+
+Name the rules `pxekit-*` so a teardown can find them, keep them scoped to the lab address, and remove them afterwards. Whether a rule that names the program covers the ephemeral TFTP data sockets is the reason for naming the program; that is the expected behaviour but **unverified** here.
+
+## Things that make a bind fail
+
+- Another program holds the port: the Windows DHCP Server role, Internet Connection Sharing (reported, unconfirmed, to be what Hyper-V's Default Switch uses), another TFTP server, or a second pxeserve. The message names the service, protocol, address and port, and the exit code is 3.
+- The address is not assigned to any interface on this machine (for a Hyper-V Internal switch, the host's `vEthernet (name)` adapter must have the address before the server starts).
+- Permission denied: an elevated prompt may be needed, or the port is reserved. Whether binding 67 and 69 needs elevation on Windows was not tested.
+
+## Tests that need no network
+
+`cargo test -p pxeserve` runs the simulated BIOS PXE, UEFI PXE and UEFI HTTP Boot clients (`docs/simclient.md`) against a real server on loopback with OS-chosen ports, and `crates/pxeserve/tests/cli_binary.rs` runs the built binary. Neither opens UDP 67 or 68.

@@ -1,0 +1,780 @@
+//! Tests that run the built `pxeserve` binary: the JSON lines on standard output and the exit codes
+//! that `docs/hyperward-contract.md` promises.
+//!
+//! Only loopback addresses and ports chosen at run time are used; nothing here touches 67 or 68.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, UdpSocket};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_pxeserve");
+const WAIT: Duration = Duration::from_secs(20);
+
+// ---------------------------------------------------------------------------------------------
+// A strict, minimal JSON reader, so the tests check the line really is JSON and read values back.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(u64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> &Json {
+        match self {
+            Json::Obj(items) => items
+                .iter()
+                .find(|(k, _)| k == key)
+                .map_or_else(|| panic!("no key `{key}` in {self:?}"), |(_, v)| v),
+            other => panic!("not an object: {other:?}"),
+        }
+    }
+    fn str(&self) -> &str {
+        match self {
+            Json::Str(s) => s,
+            other => panic!("not a string: {other:?}"),
+        }
+    }
+    fn num(&self) -> u64 {
+        match self {
+            Json::Num(n) => *n,
+            other => panic!("not a number: {other:?}"),
+        }
+    }
+    fn strings(&self) -> Vec<&str> {
+        match self {
+            Json::Arr(a) => a.iter().map(Json::str).collect(),
+            other => panic!("not an array: {other:?}"),
+        }
+    }
+    fn keys(&self) -> Vec<&str> {
+        match self {
+            Json::Obj(items) => items.iter().map(|(k, _)| k.as_str()).collect(),
+            other => panic!("not an object: {other:?}"),
+        }
+    }
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Parser<'_> {
+    fn ws(&mut self) {
+        while matches!(self.s.get(self.i), Some(b' ' | b'\t')) {
+            self.i += 1;
+        }
+    }
+    fn eat(&mut self, b: u8) {
+        assert_eq!(
+            self.s.get(self.i),
+            Some(&b),
+            "expected `{}` at {}",
+            b as char,
+            self.i
+        );
+        self.i += 1;
+    }
+    fn value(&mut self) -> Json {
+        self.ws();
+        match self.s.get(self.i).copied() {
+            Some(b'{') => {
+                self.i += 1;
+                let mut items = Vec::new();
+                self.ws();
+                if self.s.get(self.i) == Some(&b'}') {
+                    self.i += 1;
+                    return Json::Obj(items);
+                }
+                loop {
+                    self.ws();
+                    let k = self.string();
+                    self.ws();
+                    self.eat(b':');
+                    let v = self.value();
+                    items.push((k, v));
+                    self.ws();
+                    match self.s.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Json::Obj(items);
+                        }
+                        other => panic!("bad object separator {other:?} at {}", self.i),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.i += 1;
+                let mut items = Vec::new();
+                self.ws();
+                if self.s.get(self.i) == Some(&b']') {
+                    self.i += 1;
+                    return Json::Arr(items);
+                }
+                loop {
+                    items.push(self.value());
+                    self.ws();
+                    match self.s.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Json::Arr(items);
+                        }
+                        other => panic!("bad array separator {other:?} at {}", self.i),
+                    }
+                }
+            }
+            Some(b'"') => Json::Str(self.string()),
+            Some(b't') => self.word("true", Json::Bool(true)),
+            Some(b'f') => self.word("false", Json::Bool(false)),
+            Some(b'n') => self.word("null", Json::Null),
+            Some(b'0'..=b'9') => {
+                let start = self.i;
+                while matches!(self.s.get(self.i), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+                let text = std::str::from_utf8(&self.s[start..self.i]).unwrap();
+                Json::Num(
+                    text.parse()
+                        .unwrap_or_else(|_| panic!("bad number `{text}`")),
+                )
+            }
+            other => panic!("unexpected {other:?} at {}", self.i),
+        }
+    }
+    fn word(&mut self, w: &str, v: Json) -> Json {
+        assert!(self.s[self.i..].starts_with(w.as_bytes()), "expected {w}");
+        self.i += w.len();
+        v
+    }
+    fn hex4(&mut self) -> u32 {
+        let h = std::str::from_utf8(&self.s[self.i..self.i + 4]).unwrap();
+        self.i += 4;
+        u32::from_str_radix(h, 16).unwrap()
+    }
+    fn string(&mut self) -> String {
+        self.eat(b'"');
+        let mut out = Vec::new();
+        loop {
+            let b = *self.s.get(self.i).expect("unterminated string");
+            self.i += 1;
+            match b {
+                b'"' => return String::from_utf8(out).expect("string is not UTF-8"),
+                b'\\' => {
+                    let e = self.s[self.i];
+                    self.i += 1;
+                    let ch = match e {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let mut cp = self.hex4();
+                            if (0xd800..0xdc00).contains(&cp) {
+                                self.eat(b'\\');
+                                self.eat(b'u');
+                                let lo = self.hex4();
+                                cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                            }
+                            char::from_u32(cp).expect("bad code point")
+                        }
+                        other => panic!("bad escape \\{}", other as char),
+                    };
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+                b if b < 0x20 => panic!("raw control byte {b:#x} inside a JSON string"),
+                b => out.push(b),
+            }
+        }
+    }
+}
+
+fn parse_json(line: &str) -> Json {
+    assert!(
+        !line.contains('\n') && !line.contains('\r'),
+        "line is not one line: {line:?}"
+    );
+    let mut p = Parser {
+        s: line.as_bytes(),
+        i: 0,
+    };
+    let v = p.value();
+    p.ws();
+    assert_eq!(
+        p.i,
+        line.len(),
+        "trailing text after the JSON value: {line:?}"
+    );
+    assert!(matches!(v, Json::Obj(_)), "an event is a JSON object");
+    v
+}
+
+#[test]
+fn the_test_parser_is_strict() {
+    let v = parse_json(r#"{"a":"x\"\\\n\u00e9\ud83d\ude00","b":[1,null,true],"c":{}}"#);
+    assert_eq!(v.get("a").str(), "x\"\\\n\u{e9}\u{1f600}");
+    assert_eq!(
+        v.get("b"),
+        &Json::Arr(vec![Json::Num(1), Json::Null, Json::Bool(true)])
+    );
+    assert!(std::panic::catch_unwind(|| parse_json("{\"a\":\"x\ty\"}")).is_err());
+    assert!(std::panic::catch_unwind(|| parse_json("{\"a\":1} x")).is_err());
+    assert!(std::panic::catch_unwind(|| parse_json("{\"a\":\"\\q\"}")).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures: a root directory, free ports and a child process that cannot leak.
+// ---------------------------------------------------------------------------------------------
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct Dir(PathBuf);
+
+impl Dir {
+    /// A directory in the system temp directory, with `name` inside it as the root, holding `boot.bin`.
+    fn new(name: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("pxeserve-bin-{}-{n}", std::process::id()));
+        fs::create_dir_all(d.join(name)).unwrap();
+        fs::write(d.join(name).join("boot.bin"), b"x").unwrap();
+        Self(d)
+    }
+    fn root(&self, name: &str) -> String {
+        self.0.join(name).display().to_string()
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Ports {
+    dhcp: u16,
+    client: u16,
+    tftp: u16,
+    proxy: u16,
+    http: u16,
+}
+
+impl Ports {
+    /// Distinct free ports, found by holding all of them at once and then releasing them.
+    fn free() -> Self {
+        let udp: Vec<UdpSocket> = (0..4)
+            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = |i: usize| udp[i].local_addr().unwrap().port();
+        Self {
+            dhcp: p(0),
+            client: p(1),
+            tftp: p(2),
+            proxy: p(3),
+            http: tcp.local_addr().unwrap().port(),
+        }
+    }
+    fn args(&self) -> Vec<String> {
+        let list = [
+            ("--dhcp-port", self.dhcp),
+            ("--dhcp-client-port", self.client),
+            ("--tftp-port", self.tftp),
+            ("--proxy-port", self.proxy),
+            ("--http-port", self.http),
+        ];
+        list.iter()
+            .flat_map(|(f, p)| [(*f).to_owned(), p.to_string()])
+            .collect()
+    }
+}
+
+struct Proc {
+    child: Child,
+    lines: Receiver<String>,
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Proc {
+    fn spawn(args: &[String], env: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(BIN);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.env_remove("PXESERVE_STOP_FILE");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn pxeserve");
+        let out = child.stdout.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, lines }
+    }
+
+    fn next_event(&self) -> Json {
+        let line = self
+            .lines
+            .recv_timeout(WAIT)
+            .expect("a line on standard output");
+        parse_json(&line)
+    }
+
+    fn quit(&mut self) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin.write_all(b"quit\n").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn finish(mut self) -> (i32, Vec<Json>, String) {
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + WAIT;
+        let status = loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "pxeserve did not exit");
+            thread::sleep(Duration::from_millis(20));
+        };
+        let mut err = String::new();
+        self.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        let mut rest = Vec::new();
+        while let Ok(line) = self.lines.recv_timeout(Duration::from_millis(500)) {
+            rest.push(parse_json(&line));
+        }
+        (status.code().expect("exit code"), rest, err)
+    }
+}
+
+/// Run to completion with stdin closed; for invocations that must exit by themselves.
+fn run_to_exit(args: &[String], env: &[(&str, &str)]) -> (i32, Vec<Json>, String) {
+    let mut p = Proc::spawn(args, env);
+    drop(p.child.stdin.take());
+    p.finish()
+}
+
+fn base(dir: &Dir, ports: &Ports) -> Vec<String> {
+    let mut a: Vec<String> = ["--bind", "127.0.0.1", "--root"]
+        .map(str::to_owned)
+        .to_vec();
+    a.push(dir.root("root"));
+    a.extend(ports.args());
+    a
+}
+
+fn with(mut args: Vec<String>, extra: &[&str]) -> Vec<String> {
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    args
+}
+
+// ---------------------------------------------------------------------------------------------
+// --print-config
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn print_config_prints_one_json_line_and_opens_no_socket() {
+    let dir = Dir::new("root");
+    // Hold every port: a server that bound anything would fail with exit 3.
+    let ports = Ports::free();
+    let _held: Vec<UdpSocket> = [ports.dhcp, ports.client, ports.tftp, ports.proxy]
+        .iter()
+        .map(|p| UdpSocket::bind(("127.0.0.1", *p)).unwrap())
+        .collect();
+    let _tcp = TcpListener::bind(("127.0.0.1", ports.http)).unwrap();
+    let args = with(
+        base(&dir, &ports),
+        &[
+            "--arch",
+            "7=boot.bin",
+            "--limit",
+            "max_tftp_transfers=3",
+            "--print-config",
+        ],
+    );
+    let (code, events, _err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 0);
+    assert_eq!(events.len(), 1, "exactly one line: {events:?}");
+    let e = &events[0];
+    assert_eq!(e.get("event").str(), "config");
+    assert_eq!(e.get("mode").str(), "proxydhcp");
+    assert_eq!(e.get("binds").strings(), ["127.0.0.1"]);
+    assert_eq!(e.get("ports").get("dhcp").num(), u64::from(ports.dhcp));
+    assert_eq!(e.get("ports").get("http").num(), u64::from(ports.http));
+    assert_eq!(e.get("arch").get("7").str(), "boot.bin");
+    assert_eq!(e.get("limits").get("max_tftp_transfers").str(), "3");
+    assert_eq!(e.get("log_file"), &Json::Null);
+    assert_eq!(e.get("switch"), &Json::Null);
+    assert!(e.get("root").str().ends_with("root"));
+}
+
+#[test]
+fn print_config_rejects_what_a_run_would_reject() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let args = with(
+        base(&dir, &ports),
+        &["--arch", "7=missing.bin", "--print-config"],
+    );
+    let (code, events, err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 2);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].get("event").str(), "error");
+    assert_eq!(events[0].get("kind").str(), "config");
+    assert_eq!(events[0].get("exit").num(), 2);
+    assert!(
+        events[0].get("message").str().contains("arch.7"),
+        "{events:?}"
+    );
+    assert!(err.contains("arch.7"));
+}
+
+#[test]
+fn hostile_text_in_the_output_cannot_break_the_line() {
+    // The switch name is free text and is echoed back; the root and log paths are echoed too.
+    let hostile = "a\"b\\c\n{\"event\":\"stopped\"}\td\u{1b}[31m\u{e9}\u{1f600}\u{2028}";
+    let mut dir_name = String::from("ro ot's \u{e9}\u{4e2d}");
+    if cfg!(unix) {
+        dir_name.push_str("\"q\\z");
+    }
+    let dir = Dir::new(&dir_name);
+    let ports = Ports::free();
+    let mut args: Vec<String> = ["--bind", "127.0.0.1", "--root"]
+        .map(str::to_owned)
+        .to_vec();
+    args.push(dir.root(&dir_name));
+    args.extend(ports.args());
+    let log = dir.0.join("lo g.log").display().to_string();
+    args.extend(["--switch", hostile, "--log-file", &log, "--print-config"].map(str::to_owned));
+    let (code, events, _err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        events.len(),
+        1,
+        "a forged second line would show up here: {events:?}"
+    );
+    let e = &events[0];
+    assert_eq!(e.get("event").str(), "config");
+    assert_eq!(e.get("switch").str(), hostile);
+    // The root is canonicalised, so compare the tail; it must survive the round trip intact.
+    assert!(
+        e.get("root").str().ends_with(&dir_name),
+        "{:?}",
+        e.get("root")
+    );
+    assert!(e.get("log_file").str().ends_with("lo g.log"));
+}
+
+#[test]
+fn hostile_stop_file_path_is_escaped_in_the_ready_line() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let stop = dir.0.join("st\"op\\file\u{e9}").display().to_string();
+    let mut p = Proc::spawn(
+        &with(base(&dir, &ports), &["--quiet"]),
+        &[("PXESERVE_STOP_FILE", &stop)],
+    );
+    let ready = p.next_event();
+    assert_eq!(ready.get("event").str(), "ready");
+    assert_eq!(ready.get("stop_file").str(), stop);
+    p.quit();
+    let _ = p.finish();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running: ready, stopped, stop methods
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn ready_then_quit_gives_ready_and_stopped_and_exit_zero() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let mut p = Proc::spawn(&with(base(&dir, &ports), &["--arch", "0=boot.bin"]), &[]);
+    let pid = u64::from(p.child.id());
+    let ready = p.next_event();
+    assert_eq!(ready.keys()[0], "event", "the event key comes first");
+    for key in [
+        "mode",
+        "binds",
+        "ports",
+        "bound",
+        "root",
+        "pid",
+        "log_file",
+        "stop_file",
+    ] {
+        assert!(ready.keys().contains(&key), "missing `{key}`");
+    }
+    assert_eq!(ready.get("event").str(), "ready");
+    assert_eq!(ready.get("mode").str(), "proxydhcp");
+    assert_eq!(ready.get("binds").strings(), ["127.0.0.1"]);
+    assert_eq!(ready.get("pid").num(), pid);
+    let rp = ready.get("ports");
+    assert_eq!(rp.get("dhcp").num(), u64::from(ports.dhcp));
+    assert_eq!(rp.get("dhcp_client").num(), u64::from(ports.client));
+    assert_eq!(rp.get("tftp").num(), u64::from(ports.tftp));
+    assert_eq!(rp.get("proxy").num(), u64::from(ports.proxy));
+    assert_eq!(rp.get("http").num(), u64::from(ports.http));
+    assert_eq!(
+        ready.get("bound").get("tftp").strings(),
+        [format!("127.0.0.1:{}", ports.tftp)]
+    );
+    // Ready means ready: the TCP port accepts a connection now.
+    drop(std::net::TcpStream::connect(("127.0.0.1", ports.http)).expect("http port is listening"));
+    p.quit();
+    let stopped = p.next_event();
+    assert_eq!(stopped.get("event").str(), "stopped");
+    assert_eq!(stopped.get("reason").str(), "stdin");
+    assert_eq!(stopped.get("pid").num(), pid);
+    assert_eq!(stopped.get("exit").num(), 0);
+    assert_eq!(stopped.get("detached").num(), 0);
+    let (code, rest, err) = p.finish();
+    assert_eq!(code, 0);
+    assert!(rest.is_empty(), "nothing else on standard output: {rest:?}");
+    assert!(
+        err.contains("mode: ProxyDHCP"),
+        "the plan goes to standard error: {err}"
+    );
+}
+
+#[test]
+fn stop_file_stops_cleanly_and_is_the_reported_reason() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let stop = dir.0.join("stop-now");
+    let stop_text = stop.display().to_string();
+    let p = Proc::spawn(
+        &with(base(&dir, &ports), &["--quiet"]),
+        &[("PXESERVE_STOP_FILE", &stop_text)],
+    );
+    let ready = p.next_event();
+    assert_eq!(ready.get("stop_file").str(), stop_text);
+    fs::write(&stop, b"").unwrap();
+    let stopped = p.next_event();
+    assert_eq!(stopped.get("event").str(), "stopped");
+    assert_eq!(stopped.get("reason").str(), "stop_file");
+    let (code, rest, err) = p.finish();
+    assert_eq!(code, 0);
+    assert_eq!(rest, Vec::<Json>::new());
+    assert!(
+        err.is_empty(),
+        "--quiet leaves standard error empty on a clean run: {err}"
+    );
+}
+
+#[test]
+fn end_of_file_on_stdin_does_not_stop_the_server() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let mut p = Proc::spawn(&with(base(&dir, &ports), &["--quiet"]), &[]);
+    assert_eq!(p.next_event().get("event").str(), "ready");
+    drop(p.child.stdin.take());
+    thread::sleep(Duration::from_millis(800));
+    assert!(
+        p.child.try_wait().unwrap().is_none(),
+        "still serving after stdin closed"
+    );
+    assert!(p.lines.try_recv().is_err(), "no stopped line yet");
+    // The server is still answering on its TCP port.
+    drop(std::net::TcpStream::connect(("127.0.0.1", ports.http)).expect("still listening"));
+}
+
+#[test]
+fn a_second_quit_exits_at_once_with_code_one_and_no_stopped_line() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let mut p = Proc::spawn(&with(base(&dir, &ports), &["--quiet"]), &[]);
+    assert_eq!(p.next_event().get("event").str(), "ready");
+    let stdin = p.child.stdin.as_mut().unwrap();
+    // Both lines at once: the watcher reads them back to back, so the second arrives before the
+    // main loop has finished the clean shutdown or even woken up.
+    stdin.write_all(b"quit\nquit\n").unwrap();
+    stdin.flush().unwrap();
+    let (code, rest, _err) = p.finish();
+    // Either the forced exit won the race (code 1, no stopped line) or the clean path finished
+    // first (code 0, one stopped line); anything else is a bug.
+    match code {
+        1 => assert!(rest.is_empty(), "{rest:?}"),
+        0 => assert_eq!(rest.len(), 1),
+        other => panic!("unexpected exit code {other}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exit codes
+// ---------------------------------------------------------------------------------------------
+
+fn only_error(events: &[Json], kind: &str, code: u64) {
+    assert_eq!(
+        events.len(),
+        1,
+        "exactly one line on standard output: {events:?}"
+    );
+    assert_eq!(events[0].get("event").str(), "error");
+    assert_eq!(events[0].get("kind").str(), kind);
+    assert_eq!(events[0].get("exit").num(), code);
+    assert_ne!(events[0].get("message").str(), "");
+}
+
+#[test]
+fn usage_errors_exit_two() {
+    for args in [
+        vec!["--no-such-flag"],
+        vec!["positional"],
+        vec!["--root"],
+        vec!["--print-config", "--print-config"],
+        vec!["--quiet=yes"],
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let (code, events, err) = run_to_exit(&args, &[]);
+        assert_eq!(code, 2, "{args:?}");
+        only_error(&events, "usage", 2);
+        assert!(err.starts_with("pxeserve: "), "{err}");
+    }
+}
+
+#[test]
+fn configuration_errors_exit_two() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    // No --bind at all: nothing is bound unless named.
+    let (code, events, _) = run_to_exit(&["--root".to_owned(), dir.root("root")], &[]);
+    assert_eq!(code, 2);
+    only_error(&events, "config", 2);
+    // A root that does not exist.
+    let args = ["--bind", "127.0.0.1", "--root", "D:/no/such/pxeserve/root"].map(str::to_owned);
+    let (code, events, _) = run_to_exit(&args, &[]);
+    assert_eq!(code, 2);
+    only_error(&events, "config", 2);
+    // Full DHCP without the acknowledgement: the guard.
+    let args = with(
+        base(&dir, &ports),
+        &["--mode", "dhcp", "--switch", "pxelab"],
+    );
+    let (code, events, err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 2);
+    only_error(&events, "config", 2);
+    assert!(err.contains("i-am-the-only-dhcp-server"), "{err}");
+}
+
+#[test]
+fn a_stale_stop_file_exits_two_before_binding() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let stop = dir.0.join("already-there");
+    fs::write(&stop, b"").unwrap();
+    let (code, events, _) = run_to_exit(
+        &base(&dir, &ports),
+        &[("PXESERVE_STOP_FILE", &stop.display().to_string())],
+    );
+    assert_eq!(code, 2);
+    only_error(&events, "stop_file", 2);
+}
+
+#[test]
+fn a_log_file_inside_the_root_exits_two() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let inside = dir.0.join("root").join("x.log").display().to_string();
+    let (code, events, _) = run_to_exit(&with(base(&dir, &ports), &["--log-file", &inside]), &[]);
+    assert_eq!(code, 2);
+    only_error(&events, "config", 2);
+}
+
+#[test]
+fn a_port_in_use_exits_three_with_one_error_line() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    // Take the DHCP port on the same address so the first bind fails.
+    let _squatter = UdpSocket::bind(("127.0.0.1", ports.dhcp)).unwrap();
+    let (code, events, err) = run_to_exit(&base(&dir, &ports), &[]);
+    assert_eq!(code, 3, "stderr: {err}");
+    only_error(&events, "bind", 3);
+    let message = events[0].get("message").str();
+    assert!(
+        message.contains(&ports.dhcp.to_string()),
+        "names the port: {message}"
+    );
+    assert!(message.contains("DHCP"), "names the service: {message}");
+}
+
+#[test]
+fn a_tcp_port_in_use_exits_three() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let _squatter = TcpListener::bind(("127.0.0.1", ports.http)).unwrap();
+    let (code, events, _) = run_to_exit(&base(&dir, &ports), &[]);
+    assert_eq!(code, 3);
+    only_error(&events, "bind", 3);
+    assert!(events[0].get("message").str().contains("TCP"));
+}
+
+#[test]
+fn help_exits_zero_and_is_the_one_non_json_output() {
+    let out = Command::new(BIN).arg("--help").output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("--print-config") && text.contains("--quiet"),
+        "{text}"
+    );
+    assert!(text.contains("exit codes"), "{text}");
+}
+
+#[test]
+fn full_dhcp_mode_is_reported_and_warns_on_standard_error() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let args = with(
+        base(&dir, &ports),
+        &[
+            "--mode",
+            "dhcp",
+            "--switch",
+            "pxelab",
+            "--i-am-the-only-dhcp-server",
+            "no-other-dhcp-server-on-this-switch",
+            "--print-config",
+        ],
+    );
+    let (code, events, err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 0);
+    assert_eq!(events[0].get("mode").str(), "dhcp");
+    assert_eq!(events[0].get("switch").str(), "pxelab");
+    assert!(err.contains("FULL DHCP MODE"), "{err}");
+}
