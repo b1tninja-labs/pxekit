@@ -653,3 +653,27 @@ fn stale_data_flood_is_not_amplified() {
     }
     assert_eq!(acks, 1, "one corrective ACK for a burst of duplicates");
 }
+
+/// A block exactly one window beyond the next expected one, seen while a window is half
+/// received, is not acknowledged: the sender cannot have sent it, and a mid-window ACK would
+/// make a correct sender restart its window.
+#[test]
+fn block_just_past_the_window_is_not_acknowledged_mid_window() {
+    let mut c = start(|c| {
+        c.blksize = Some(8);
+        c.windowsize = Some(4);
+    });
+    c.handle(pkt(
+        TID,
+        Packet::Oack(opts(&[("blksize", "8"), ("windowsize", "4")])),
+    ));
+    let a = c.handle(pkt(TID, data(1, &[1; 8])));
+    assert!(sends(&a).is_empty(), "mid-window: no ACK yet");
+    // expected is 2; block 6 is 4 past it, exactly the window size
+    let a = c.handle(pkt(TID, data(6, &[1; 8])));
+    assert!(sends(&a).is_empty(), "{a:?}");
+    // block 5 is inside the window beyond the gap: that is a sequence error, one ACK
+    let a = c.handle(pkt(TID, data(5, &[1; 8])));
+    assert_eq!(sends(&a).len(), 1);
+    assert!(matches!(sends(&a)[0].1, Packet::Ack { block: 1 }));
+}

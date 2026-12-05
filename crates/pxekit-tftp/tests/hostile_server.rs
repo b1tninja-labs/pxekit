@@ -869,3 +869,29 @@ fn cancel_ends_once_with_one_error() {
     assert!(matches!(out.finish, Some(Outcome::Cancelled)));
     assert!(r.ev(ServerEvent::Cancel).is_silent());
 }
+
+/// Retransmissions are counted again after the options are confirmed: the OACK's retries do
+/// not eat into the data transfer's budget.
+#[test]
+fn oack_retries_do_not_count_against_the_data_phase() {
+    let mut cfg = ServerConfig::default();
+    cfg.max_retries = 3;
+    let (mut r, first) = Rig::new(cfg, &pattern(5000), &[("blksize", "512")]);
+    assert!(matches!(first.sends[0].1, Packet::Oack(_)));
+    for _ in 0..3 {
+        assert!(r.ev(ServerEvent::Timeout).finish.is_none());
+    }
+    assert_eq!(r.ack(0).data_blocks(), [1]);
+    for n in 0..3 {
+        let out = r.ev(ServerEvent::Timeout);
+        assert!(
+            out.finish.is_none(),
+            "data-phase retransmission {n} ended the transfer"
+        );
+        assert_eq!(out.data_blocks(), [1]);
+    }
+    assert!(matches!(
+        r.ev(ServerEvent::Timeout).finish,
+        Some(Outcome::TimedOut)
+    ));
+}

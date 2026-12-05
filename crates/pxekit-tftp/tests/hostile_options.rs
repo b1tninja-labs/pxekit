@@ -335,3 +335,39 @@ fn random_requests_keep_the_invariants() {
         }
     }
 }
+
+/// Where a hand-built list repeats an option, the first usable value wins and an unusable first
+/// value does not block a later usable one. Pinned so the choice cannot flip unnoticed.
+#[test]
+fn first_usable_value_of_a_repeated_option_wins() {
+    let cfg = ServerConfig::default();
+    let one = |v: &[(&str, &str)]| answer(&cfg, v, 10);
+    assert_eq!(
+        one(&[("blksize", "1024"), ("blksize", "600")]),
+        [("blksize".into(), "1024".into())]
+    );
+    assert_eq!(
+        one(&[("blksize", "7"), ("blksize", "600")]),
+        [("blksize".into(), "600".into())]
+    );
+    assert_eq!(
+        one(&[("timeout", "5"), ("timeout", "6")]),
+        [("timeout".into(), "5".into())]
+    );
+    assert_eq!(
+        one(&[("timeout", "0"), ("timeout", "6")]),
+        [("timeout".into(), "6".into())]
+    );
+    assert_eq!(
+        one(&[("windowsize", "2"), ("windowsize", "4")]),
+        [("windowsize".into(), "2".into())]
+    );
+    assert_eq!(
+        one(&[("windowsize", "0"), ("windowsize", "4")]),
+        [("windowsize".into(), "4".into())]
+    );
+    assert_eq!(
+        negotiate_read(&cfg, &opts(&[("timeout", "5"), ("timeout", "6")]), 1).timeout,
+        Duration::from_secs(5)
+    );
+}
