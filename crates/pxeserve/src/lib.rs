@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod files;
 pub mod limits;
 pub mod logging;
 pub mod server;

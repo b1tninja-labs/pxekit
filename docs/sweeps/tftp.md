@@ -28,7 +28,22 @@ All under `crates/pxekit-tftp/tests/`, deterministic (xorshift64*, fixed seeds),
 | `hostile_options.rs` | `blksize`, `timeout`, `windowsize`, `tsize` at every boundary (7/8/65464/65465, 2^32, u64 overflow, signs, hex, spaces, non-ASCII digits, leading zeros, 20/21 character cap); duplicates and case; 20 000 random requests against random policies checking the answer never exceeds what was asked, never exceeds the byte budget, repeats nothing and echoes `timeout` unchanged |
 | `hostile_server.rs` | stray ERROR and ping-pong (H1); unusable sources (H2); strangers answered one for one with at most 32 bytes and no effect on the transfer; first flight bounded for 5 000 random requests (OACK at most 2x the request, otherwise one block of at most 512 data bytes, any request at most 516 bytes); refusals are one short ERROR; all 65 536 ACK values outside the window silent at seven positions including across 65535 to 0; ACKs and DATA during the OACK wait; out-of-order events in every state; lying provider (size u64::MAX, short read, events nobody asked for); bounded retransmission; rollover on the wire and `Refuse`; memory per transfer (no flight or read above `max(max_window_bytes, blksize)`); a 1 500 round event soup |
 | `hostile_client.rs` | 22 forged OACKs (each must end with ERROR 8 or 3); accepted boundary values; case; tsize and data caps to the byte; oversize blocks; a server that ignores the options; lock-on rules; malformed datagrams; retry bounds; cancel; 600 rounds of reordered, duplicated, future and stale DATA asserting the delivered bytes are always a gap-free prefix of the file; wrap at 65535 and `Refuse`; a stale-DATA flood answered once |
-| `hostile_sandbox.rs` | all 25 reserved device names in three casings and eight forms each; drive, UNC, device-path and stream vectors; percent escapes stay literal; length boundaries up to 100 000 bytes and a 128 component path; 200 000 seeded corruptions of good names; 8.3 short names; the root and dot names; junctions or symlinks in the middle, at the end, to the root, to a sibling whose name starts with the root's, and in a cycle, under both policies |
+| `hostile_sandbox.rs` | all 25 reserved device names in three casings and eight forms each; drive, UNC, device-path and stream vectors; percent escapes stay literal; length boundaries up to 100 000 bytes and a 128 component path; 200 000 seeded corruptions of good names. The file-system half of the original file (percent and `$` names under a real root, 8.3 short names, the root and dot names, junctions or symlinks in the middle, at the end, to the root, to a sibling whose name starts with the root's, and in a cycle, under both policies, deep directory chains) moved to `crates/pxeserve/tests/hostile_sandbox.rs` with `DirFiles` (see "Moved to pxeserve") |
+
+## Moved to pxeserve
+
+`DirFiles` (was `fs.rs`) and `resolve_under` with `LinkPolicy` (was in `sandbox.rs`) touched `std::fs`, which
+PLAN.md reserves for `pxeserve`; they now live in `crates/pxeserve/src/files.rs` and `pxekit-tftp` keeps only the
+lexical `validate_name`, `SandboxError` and the `FileProvider` trait. The tests that need a disk moved with them:
+`sandbox_sweep.rs::{dir_files_serves_inside_root_and_refuses_the_rest, symlink_escape_is_refused,
+junction_escape_is_refused, in_root_junction_follows_link_policy}` are now `crates/pxeserve/tests/sandbox_fs.rs`, and
+`hostile_sandbox.rs::{literal_percent_and_dollar_names_stay_inside_the_root, short_name_aliases_cannot_leave_the_root,
+root_itself_and_dot_names_are_never_files, links_in_every_position_obey_the_policy, link_cycles_terminate,
+a_prefix_sibling_is_not_inside_the_root}` plus the real-root half of `name_length_boundary_and_very_long_names` (now
+`very_long_and_deep_names_against_a_real_root`) are `crates/pxeserve/tests/hostile_sandbox.rs`. In the mutation tables
+below, rows `X08` to `X11`, `X18` and `F01` to `F03` name the old locations: the mutated code is now
+`pxeserve/src/files.rs` and the killing tests are the moved ones. They were re-run after the move (see "Mutation
+re-run after the move").
 
 ## Mutation sweep
 
@@ -127,7 +142,7 @@ killed what the earlier suite let through (up to two); "equivalent" gives the re
 | X17 | `sandbox.rs:125` | `"." => return Err(SandboxError::CurrentDir),` -> `"." => {}` | killed (existing) | `hostile_names_are_refused` |
 | X18 | `sandbox.rs:176` | `is_reparse(&md))` -> `false)` | equivalent | equivalent here: same as X10, second spelling of the same removal |
 | F01 | `fs.rs:75` | `if !md.is_file() {` -> `if false {` | equivalent | equivalent on this host: `File::open` on a directory already fails on Windows (denied); the `is_file` check only matters on Unix, where a directory opens; not run here |
-| F02 | `fs.rs:27` | `max_name_len: 255,` -> `max_name_len: 256,` | killed (new tests only) | `name_length_boundary_and_very_long_names` |
+| F02 | `fs.rs:27` | `max_name_len: 255,` -> `max_name_len: 256,` | killed (new tests only) | `very_long_and_deep_names_against_a_real_root` (moved, `pxeserve/tests/hostile_sandbox.rs`) |
 | F03 | `fs.rs:63` | `SandboxError::NotFound => FileError::NotFound,` -> `SandboxError::NotFound => FileError::AccessDenied,` | killed (existing) | `dir_files_serves_inside_root_and_refuses_the_rest` |
 | C01 | `client.rs:250` | `if from.ip() != self.server.ip() {` -> `if false {` | killed (existing) | `replies_from_other_hosts_are_ignored_before_lock` |
 | C02 | `client.rs:254` | `Packet::Data { block: 1, .. } \| Packet::Oack(_)` -> `Packet::Data { .. } \| Packet::Oack(_)` | killed (new tests only) | `only_the_first_server_ip_is_believed_and_only_for_valid_first_replies` |
@@ -150,21 +165,45 @@ killed what the earlier suite let through (up to two); "equivalent" gives the re
 | C19 | `client.rs:350` | `self.state == State::Dally { // The final ACK` -> `false { // The final ACK` | killed (existing) | `dallies_and_reacknowledges_a_retransmitted_final_block` |
 | C20 | `client.rs:332` | `"windowsize" => self.windowsize = u16::try_from(v).unwrap_or` -> `"windowsize" => self.windowsize = 1,` | killed (existing) | `duplicate_blocks_are_not_delivered_twice_and_gap_acks_once` |
 
+## Mutation re-run after the move
+
+15 mutants of the moved code (`pxeserve/src/files.rs`) and of the lexical policy that stayed, applied one at a time to
+a copy outside the repository (`D:	emp\claude\mut-fsmove`), `cargo test -p pxeserve` or `-p pxekit-tftp`
+`--no-fail-fast` on Windows, where junctions are created and symlinks are skipped for lack of privilege.
+
+| id | change | result | killed by |
+|---|---|---|---|
+| X08 | `canon.starts_with(root) && canon != root` -> `canon.starts_with(root)` | killed | `root_itself_and_dot_names_are_never_files` |
+| X09 | same condition -> `canon != root` | killed | `a_prefix_sibling_is_not_inside_the_root`, `junction_escape_is_refused`, `links_in_every_position_obey_the_policy` |
+| M03 | same condition -> `true && canon != root` | killed | same three |
+| M04 | `policy == LinkPolicy::Refuse` -> `!=` | killed | `in_root_junction_follows_link_policy`, `links_in_every_position_obey_the_policy` |
+| M05 | `policy == LinkPolicy::Refuse &&` -> `false &&` | killed | same two |
+| F02 | `max_name_len: 255` -> `256` | killed | `very_long_and_deep_names_against_a_real_root` |
+| F03 | `SandboxError::NotFound => FileError::NotFound` -> `AccessDenied` | killed | `dir_files_serves_inside_root_and_refuses_the_rest` and others |
+| M08 | name refusal `AccessDenied` -> `NotFound` | killed | `dir_files_serves_inside_root_and_refuses_the_rest`, `root_itself_and_dot_names_are_never_files` |
+| M10 | `SeekFrom::Start(offset)` -> `Start(0)` | killed | the `pxeserve` loopback downloads |
+| M12 | `_ => AccessDenied` in the `SandboxError` mapping -> `NotFound` | killed | `junction_escape_is_refused`, `links_in_every_position_obey_the_policy` |
+| X01 | `name.len() > max_len` -> `>=` | killed | `hostile_names_are_refused`, `name_length_boundary_and_very_long_names` |
+| X14 | delete `"CLOCK$",` | killed | `every_reserved_device_name_in_every_spelling_is_refused` |
+| X05 | `p.ends_with('.') \|\| p.ends_with(' ')` -> `p.ends_with('.')` | killed | `hostile_names_are_refused`, `random_fragment_names_never_escape_lexically` |
+| M09 | `Err(_) => Io` in the lstat walk -> `NotFound` | survived | no test can make `symlink_metadata` fail with anything but not-found; this was not in the original sweep |
+| F01 | `if !md.is_file()` -> `if false` | survived | equivalent on Windows, as recorded above |
+
 ## Equivalent mutants
 
 - C06: unreachable arm, see the table.
 - F01: `DirReader` is only built after `File::open`, which refuses a directory on Windows. On Unix the check is the
-  only thing refusing a directory; `sandbox_sweep::dir_files_serves_inside_root_and_refuses_the_rest` asserts it
+  only thing refusing a directory; `pxeserve/tests/sandbox_fs.rs::dir_files_serves_inside_root_and_refuses_the_rest` asserts it
   and will kill this mutant there. Not run on Unix here.
-- X10, X18: `is_reparse` is redundant for junctions and symlinks because std already reports both through
+- X10, X18 (now in `pxeserve/src/files.rs`): `is_reparse` is redundant for junctions and symlinks because std already reports both through
   `FileType::is_symlink`. It still guards other reparse tags; no test can create one without privilege.
 
 ## Not covered, and why
 
-- Time of check against time of use between `resolve_under` and `File::open`: stated in the `sandbox` module doc, the
+- Time of check against time of use between `resolve_under` and `File::open`: stated in the `sandbox` module doc and in `pxeserve/src/files.rs`, the
   root must not be writable by untrusted users. Not testable deterministically.
 - A root that is a volume root: names such as `$MFT` pass the lexical check and rely on the file system refusing an
-  unprivileged read. `hostile_sandbox::literal_percent_and_dollar_names_stay_inside_the_root` checks they are not
+  unprivileged read. `pxeserve/tests/hostile_sandbox.rs::literal_percent_and_dollar_names_stay_inside_the_root` checks they are not
   served from a sub-directory root only.
 - First-reply capture: a host that answers the client's RRQ first from the right IP is believed (inherent to TFTP,
   RFC 1350 section 4). `only_the_first_server_ip_is_believed_and_only_for_valid_first_replies` pins which replies can
@@ -183,7 +222,7 @@ Not flipped here.
 - `boot.hostile.truncate`: TFTP part is fully covered (every prefix of nine seed packets). DHCP and HTTP are other crates.
 - `boot.hostile.alloc`: TFTP part covered (`memory_per_transfer_is_bounded_by_policy`, the 65 000 byte decode tests, the
   provider-lies test); the codec allocates in proportion to the datagram only.
-- `boot.hostile.fuzz`: TFTP part covered by seeded bit flips and edits (`hostile_codec`, `hostile_sandbox`,
+- `boot.hostile.fuzz`: TFTP part covered by seeded bit flips and edits (`hostile_codec`, `hostile_sandbox` lexical half,
   `codec_fuzz`); no `cargo fuzz` target set exists.
 - `boot.hostile.amplify`: TFTP part covered after H2 (no reply to broadcast, multicast, unspecified or port 0) and H1
   (no ERROR for ERROR); the DHCP and HTTP parts are other crates.

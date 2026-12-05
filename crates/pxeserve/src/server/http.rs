@@ -7,8 +7,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::files::DirFiles;
 use pxekit_http::Session;
-use pxekit_tftp::fs::DirFiles;
 
 use super::common::{POLL, Shared, transient};
 use super::files::HttpFiles;

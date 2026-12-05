@@ -10,7 +10,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use pxekit_tftp::fs::DirFiles;
+use crate::files::DirFiles;
 use pxekit_tftp::packet::MAX_REQUEST_LEN;
 use pxekit_tftp::{
     ErrorCode, FileError, FileProvider, FileReader, Outcome, Packet, ServerAction, ServerConfig,
