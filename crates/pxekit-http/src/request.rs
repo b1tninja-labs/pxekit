@@ -443,6 +443,16 @@ fn is_persistent(headers: &[(String, String)], version: Version) -> bool {
 ///
 /// Returns the [`ParseError`] describing the first problem found.
 pub fn parse_head(head: &[u8], limits: &Limits) -> Result<Request, ParseError> {
+    // A request line over its limit is 414 whatever the size of the rest: a session that sees the
+    // line before the head is complete answers 414, and the answer must not depend on whether the
+    // terminator arrived in the same read.
+    let first_line = head
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(head.len());
+    if first_line > limits.max_request_line {
+        return Err(ParseError::RequestLineTooLong);
+    }
     if head.len() > limits.max_head {
         return Err(ParseError::HeadTooLarge);
     }
@@ -458,9 +468,6 @@ pub fn parse_head(head: &[u8], limits: &Limits) -> Result<Request, ParseError> {
     let text = core::str::from_utf8(body).map_err(|_| ParseError::BadByte)?;
     let mut lines = text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
-    if request_line.len() > limits.max_request_line {
-        return Err(ParseError::RequestLineTooLong);
-    }
     let field_lines: Vec<&str> = lines.collect();
     if request_line.contains(['\r', '\n']) || field_lines.iter().any(|l| l.contains(['\r', '\n'])) {
         return Err(ParseError::BareCrOrLf);
