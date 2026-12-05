@@ -307,3 +307,22 @@ fn junction_escape_is_refused() {
         );
     }
 }
+
+#[test]
+fn in_root_junction_follows_link_policy() {
+    let t = Tmp::new("junction-in");
+    let root = t.0.join("root");
+    fs::create_dir_all(root.join("real")).unwrap();
+    fs::write(root.join("real/f.bin"), b"data").unwrap();
+    if !try_junction(&root.join("real"), &root.join("alias")) {
+        eprintln!("SKIPPED: junctions are Windows only");
+        return;
+    }
+    let strict = DirFiles::new(&root, LinkPolicy::Refuse).unwrap();
+    assert!(matches!(
+        strict.open("alias/f.bin"),
+        Err(FileError::AccessDenied)
+    ));
+    let lax = DirFiles::new(&root, LinkPolicy::WithinRoot).unwrap();
+    assert_eq!(read_all(&lax, "alias/f.bin").unwrap(), b"data");
+}
