@@ -4,6 +4,10 @@
 //! Every crate under `crates/` is scanned except `pxeserve`, the only crate PLAN.md allows to touch the
 //! network, the file system or a clock. A new crate is therefore sans-I/O until it is named in [`IO_CRATES`].
 //!
+//! The sibling crates `dhcpkit` and `tftpkit` (path dependencies outside this repository) are not scanned here:
+//! each owns its own scan (`tftpkit/crates/tftpkit/tests/noio.rs`; `dhcpkit` is codec-only and takes no
+//! I/O dependency). Their sans-I/O claim is theirs; only the glue crates in `crates/` are checked from this repository.
+//!
 //! The scan is token aware: comments, string literals (plain, byte, C and raw) and character literals are
 //! blanked first, then `use` trees are expanded into full paths, so a name in a comment or a string is not a
 //! finding and a name inside a `macro_rules!` body, a `use` group or an `as` alias is. Data types that live

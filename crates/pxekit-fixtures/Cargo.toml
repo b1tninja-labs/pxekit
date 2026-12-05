@@ -15,4 +15,4 @@ workspace = true
 [dev-dependencies]
 # Synthetic fixtures are produced by the real encoders, never typed from memory.
 pxekit-dhcp = { path = "../pxekit-dhcp" }
-pxekit-tftp = { path = "../pxekit-tftp" }
+tftpkit = { path = "../../../tftpkit/crates/tftpkit" }

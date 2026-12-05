@@ -4,6 +4,7 @@
 use std::net::{Ipv6Addr, SocketAddrV6};
 
 use pxekit_dhcp::pxe::Arch;
+use pxekit_dhcp::v6::MessageArchExt;
 use pxekit_dhcp::v6::{
     IaNa, Message, MessageType, Opt, Server, ServerConfig, StatusCode, V6BootTable, code,
     parse_bootfile_params,

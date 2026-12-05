@@ -5,7 +5,7 @@
 //! * a DHCP responder on the DHCP port and, in `ProxyDHCP` mode (the default), a boot-server
 //!   responder on the proxy port (4011), both driven by `pxekit_dhcp::v4::Server`;
 //! * a TFTP listener whose read transfers each get their own thread and their own ephemeral UDP
-//!   port, driven by `pxekit_tftp::ServerSession` against a real clock;
+//!   port, driven by `tftpkit::ServerSession` against a real clock;
 //! * an HTTP/1.1 listener, one thread per connection, driven by `pxekit_http::Session`.
 //!
 //! Everything is `std` blocking I/O on plain threads. Every UDP read has a short timeout and
@@ -22,7 +22,7 @@
 //!   session accepted and is paced by the client's ACKs.
 //! * TFTP transfers, HTTP connections, request head size, idle time and total transfer time are
 //!   capped by [`Limits`].
-//! * File names go through the sandbox of `pxekit-tftp` for both file protocols.
+//! * File names go through the sandbox of `tftpkit` for both file protocols.
 //!
 //! # Known limits
 //!
@@ -70,7 +70,7 @@ pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct ServerOptions {
     /// Per-transfer TFTP limits and defaults.
-    pub tftp: pxekit_tftp::ServerConfig,
+    pub tftp: tftpkit::ServerConfig,
     /// HTTP content-type policy and parser limits (the head size is overridden by
     /// [`Limits::max_http_head_bytes`]).
     pub http: pxekit_http::Config,
@@ -85,7 +85,7 @@ pub struct ServerOptions {
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
-            tftp: pxekit_tftp::ServerConfig::default(),
+            tftp: tftpkit::ServerConfig::default(),
             http: pxekit_http::Config::default(),
             pool: None,
             clock: Arc::new(SystemClock),

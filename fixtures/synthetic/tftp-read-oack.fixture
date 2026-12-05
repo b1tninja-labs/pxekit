@@ -7,7 +7,7 @@ guest-generation: none
 guest-firmware: none
 nic-type: none
 source: SYNTHETIC: every value (xid, MAC, UUID, UNDI version, addresses) is a placeholder; none was observed on a Hyper-V guest and nothing here is evidence of what any firmware sends
-source: built by pxekit-tftp Packet::encode in crates/pxekit-fixtures/tests/synthetic.rs
+source: built by tftpkit Packet::encode in crates/pxekit-fixtures/tests/synthetic.rs
 source: RFC 1350 section 5 RRQ and OACK framing; RFC 2347, RFC 2348 (blksize), RFC 2349 (tsize)
 source: the option set and values are a toy; which options a Hyper-V client asks for is unmeasured
 

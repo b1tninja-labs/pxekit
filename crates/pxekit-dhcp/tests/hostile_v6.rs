@@ -10,6 +10,7 @@ use std::net::{Ipv6Addr, SocketAddrV6};
 use common::*;
 use pxekit_dhcp::error::DecodeError;
 use pxekit_dhcp::pxe::Arch;
+use pxekit_dhcp::v6::MessageArchExt;
 use pxekit_dhcp::v6::{
     self, IaAddr, IaNa, Message, MessageType, Opt, StatusCode, code, parse_bootfile_params,
 };

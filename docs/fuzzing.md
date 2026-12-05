@@ -17,7 +17,7 @@ The `std::net` address types (`Ipv4Addr`, `SocketAddr` and friends) are data and
 to carry addresses and open nothing.
 
 Allowlisted today, all `std::fs` unless noted (the former `pxekit-tftp` entries for `DirFiles` and `resolve_under`
-are gone: both moved to `pxeserve/src/files.rs`, the one crate PLAN.md lets touch the file system):
+are gone: both moved to `pxeserve/src/files.rs` and then, with the `switch` branch, to `tftpkit` (`fs`, `sandbox`, feature `dirfs`), which `pxeserve` enables; it is still the one crate PLAN.md lets touch the file system):
 
 - `crates/pxekit-fixtures/src/bin/pcap2fixture.rs` (`fs`, `env`, `process`): a developer command-line tool, not
   library code.
@@ -33,7 +33,7 @@ libFuzzer link; that is the only external dependency and it appears only there.
 | `dhcp4_message` | `pxekit_dhcp::v4::Message::decode` |
 | `dhcp6_message` | `v6::Message::decode`, `IaNa::decode`, `IaAddr::decode`, `StatusCode::decode`, `parse_bootfile_params` |
 | `pxe_option43` | `pxe::PxeVendorOptions::decode`, `pxe::parse_arch_list` |
-| `tftp_packet` | `pxekit_tftp::packet::Packet::decode` |
+| `tftp_packet` | `tftpkit::packet::Packet::decode` (path dependency `../../tftpkit/crates/tftpkit`) |
 | `http_request_head` | `pxekit_http::parse_head` with `Limits::default()` |
 | `fixture_parse` | `pxekit_fixtures::parse` |
 

@@ -14,7 +14,7 @@ Generation 2 guests (UEFI PXE and UEFI HTTP Boot). `ROADMAP.md` holds the rows, 
   ProxyDHCP including the boot-server exchange on port 4011.
 - **DHCPv6** (`pxekit-dhcp`, later): the message and option framing, relay nesting, DUIDs, and the network-boot options
   (boot file URL, parameters, client architecture, network interface identifier), against the current RFC.
-- **TFTP** (`pxekit-tftp`): read transfers per RFC 1350 with the option extensions (negotiation, block size, timeout,
+- **TFTP** (`tftpkit`, a sibling repository since the `switch` branch; formerly `pxekit-tftp`): read transfers per RFC 1350 with the option extensions (negotiation, block size, timeout,
   transfer size, window size). Read-only server side.
 - **HTTP** (`pxekit-http`): the HTTP/1.1 subset a UEFI HTTP Boot client uses: GET and HEAD, Content-Length, single byte
   range, persistent connections, URI target mapping. HTTP only.
@@ -55,13 +55,13 @@ Generation 2 guests (UEFI PXE and UEFI HTTP Boot). `ROADMAP.md` holds the rows, 
 
 | Crate | Holds | Depends on |
 |---|---|---|
-| `pxekit-dhcp` | DHCPv4, PXE, ProxyDHCP, HTTP-boot DHCP handling, DHCPv6 | nothing |
-| `pxekit-tftp` | TFTP packets, options, transfer state machines | nothing |
+| `pxekit-dhcp` | PXE, ProxyDHCP, HTTP-boot DHCP handling and the DHCPv4/DHCPv6 boot servers; re-exports the `dhcpkit` codec paths | external: `dhcpkit` |
+| external: `tftpkit` | TFTP packets, options, transfer state machines, path sandbox, `DirFiles` (sibling repository `../tftpkit`; was `pxekit-tftp`) | nothing |
 | `pxekit-http` | HTTP/1.1 request head, responses, range, target mapping | nothing |
-| `pxekit` | facade and shared test fixtures | the three above |
-| `pxeserve` | sockets, clock, config, logging, sandbox, simulated transport | `pxekit` |
+| `pxekit` | facade and the workspace lint test | none (the lint scans `crates/`) |
+| `pxeserve` | sockets, clock, config, logging, simulated transport; enables `tftpkit`'s `dirfs` file provider | `pxekit-dhcp`, `tftpkit`, `pxekit-http`, `pxekit-fixtures` |
 
-The crate names are owner decision D1 in `ROADMAP.md`. Other agents are building the first three concurrently.
+The crate names are owner decision D1 in `ROADMAP.md`. `pxekit-tftp` and the codec half of `pxekit-dhcp` were extracted to the sibling repositories `tftpkit` and `dhcpkit` (path dependencies, `docs/layout.md`); `pxekit-http` is still in this workspace.
 
 ## Hostile input
 

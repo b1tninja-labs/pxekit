@@ -9,7 +9,8 @@ publish = false
 
 [dependencies]
 pxekit-dhcp = { path = "../pxekit-dhcp" }
-pxekit-tftp = { path = "../pxekit-tftp" }
+# Sibling checkout: D:\code\tftpkit beside D:\code\pxekit. `dirfs` is the file-system provider (DirFiles).
+tftpkit = { path = "../../../tftpkit/crates/tftpkit", features = ["dirfs"] }
 # The server serves HTTP boot: the HTTP core is the session driven per connection.
 pxekit-http = { path = "../pxekit-http" }
 # The simulated clients write their transcripts as fixtures (a std-only crate of this workspace).

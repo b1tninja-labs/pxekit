@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 
 use pxekit_dhcp::pxe::Arch;
 use pxekit_fixtures::{Provenance, parse};
-use pxekit_tftp::{ErrorCode, Outcome};
 use pxeserve::config::{BootFile, Config, ConfigError, Mode, Ports, RawConfig};
 use pxeserve::limits::{Limits, SystemClock};
 use pxeserve::logging::{HexCapture, PacketLog};
 use pxeserve::server::{RunningServer, Server};
 use pxeserve::simclient::{Direction, Flow, Profile, Proto, SimClient, SimError, Targets};
+use tftpkit::{ErrorCode, Outcome};
 
 use Direction::{ClientToServer as C2S, ServerToClient as S2C};
 

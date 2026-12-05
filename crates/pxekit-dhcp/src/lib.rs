@@ -6,10 +6,13 @@
 //! the RFCs relied on and for the items that could not be verified against a
 //! primary source.
 
-pub mod error;
+pub mod error {
+    //! Re-exported from `dhcpkit`.
+    pub use dhcpkit::error::{ConfigError, DecodeError, EncodeError};
+}
 pub mod pxe;
 pub mod user_class;
 pub mod v4;
 pub mod v6;
 
-pub use error::{ConfigError, DecodeError, EncodeError};
+pub use dhcpkit::error::{ConfigError, DecodeError, EncodeError};

@@ -8,7 +8,7 @@ use std::io;
 use pxekit_http::{FileProvider as HttpProvider, SafePath};
 
 use crate::files::DirFiles;
-use pxekit_tftp::{FileError, FileProvider, FileReader};
+use tftpkit::{FileError, FileProvider, FileReader};
 
 /// The HTTP view of the sandboxed directory: URL segments joined into a relative name and
 /// opened by [`DirFiles`], which re-checks the name and refuses links that leave the root.

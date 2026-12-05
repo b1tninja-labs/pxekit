@@ -3,6 +3,33 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-05: `switch`: pxekit onto `tftpkit` and `dhcpkit`
+
+Branch `switch` (from `main` at `085c63e`), the owner having approved the extraction. `crates/pxekit-tftp` is deleted and
+`pxeserve` and `pxekit-fixtures` use the sibling crate `tftpkit` (path `../../../tftpkit/crates/tftpkit`, feature
+`dirfs` for `pxeserve`). `pxekit-dhcp` depends on `dhcpkit` (`../../../dhcpkit/crates/dhcpkit`) for the error types, the
+DHCPv4 message, options and `Leases` and the DHCPv6 message codec, and keeps the PXE layer and both servers; the old
+public paths are re-exported and `v6::MessageArchExt` carries the `Arch`-typed accessors (steps 1 to 6 of
+`dhcpkit/docs/migration.md`).
+
+- **`pxeserve`.** `files.rs` is now a re-export of `tftpkit::fs::DirFiles` and `tftpkit::sandbox::{LinkPolicy,
+  resolve_under}` (option A of the `tftpkit` migration: one copy of the security-critical code). Its two disk-test files
+  `sandbox_fs.rs` and `hostile_sandbox.rs` are deleted because `tftpkit` holds the same tests as `sandbox_fs.rs` and
+  `hostile_sandbox_fs.rs` (same function names, compared). The three `Malformed` event sites pass `was_error` from
+  `tftpkit::packet::is_error_datagram`.
+- **Tests.** `cargo test --workspace` went from 656 passed, 39 ignored to 475 passed, 39 ignored: the difference is
+  the code that moved with its tests (the `pxekit-tftp` suite, the 35 `pxekit-dhcp` codec unit tests, the two `pxeserve`
+  disk tests). The siblings, run from here with a scratch target directory: `tftpkit` plus `dhcpkit` 262 passed, 0 failed.
+- **Pointers.** A script outside the repository reads every `[ok]` row of `ROADMAP.md`, extracts each `path::fn`
+  pointer and checks the file exists and holds `fn`. Pointers that named tests which moved were rewritten to their new
+  location (`../tftpkit/crates/tftpkit/tests/...`, `../dhcpkit/crates/dhcpkit/src/...`), none dropped. After the change:
+  44 `[ok]` rows, 232 pointers, none broken.
+- **Lint.** `crates/pxekit/tests/lint.rs` still scans every crate under `crates/` except `pxeserve`; the siblings own
+  their own scans (`tftpkit` `tests/noio.rs`, `dhcpkit` `tests/lint.rs`) and the header says so.
+- **Not done.** `pxekit-http` is untouched, `httpkit` being extracted elsewhere. The sibling crates keep their own lint
+  tables; clippy here does not lint them. A path dependency on sibling repositories breaks any CI that checks out only
+  `pxekit`.
+
 ## 2026-12-05: `ipxe77`, `v6iface` and `fsmove` merged; `fix3` truth pass
 
 Merged into `main` after `recon2`: `ipxe77` (iPXE user class option 77 decoder and `ipxe_script` selection), `v6iface`

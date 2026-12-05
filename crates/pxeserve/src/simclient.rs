@@ -47,7 +47,7 @@ use pxekit_dhcp::pxe::{
 };
 use pxekit_dhcp::v4::{Message, MessageType, Op, code};
 use pxekit_fixtures::{Fixture, Meta, Packet as FixturePacket, Provenance, WriteError, write};
-use pxekit_tftp::{ClientAction, ClientConfig, ClientEvent, ClientSession, Outcome, Packet};
+use tftpkit::{ClientAction, ClientConfig, ClientEvent, ClientSession, Outcome, Packet};
 
 use crate::server::BoundAddrs;
 
@@ -733,7 +733,11 @@ impl SimClient {
                     );
                     match Packet::decode(&buf[..n]) {
                         Ok(packet) => ClientEvent::Packet { from, packet },
-                        Err(error) => ClientEvent::Malformed { from, error },
+                        Err(error) => ClientEvent::Malformed {
+                            from,
+                            error,
+                            was_error: tftpkit::packet::is_error_datagram(&buf[..n]),
+                        },
                     }
                 }
                 Err(e) if is_timeout(&e) => {

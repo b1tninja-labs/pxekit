@@ -19,7 +19,7 @@ cargo-fuzz = true
 # libFuzzer. It is the only external dependency and exists only here.
 libfuzzer-sys = "0.4"
 pxekit-dhcp = { path = "../crates/pxekit-dhcp" }
-pxekit-tftp = { path = "../crates/pxekit-tftp" }
+tftpkit = { path = "../../tftpkit/crates/tftpkit" }
 pxekit-http = { path = "../crates/pxekit-http" }
 pxekit-fixtures = { path = "../crates/pxekit-fixtures" }
 

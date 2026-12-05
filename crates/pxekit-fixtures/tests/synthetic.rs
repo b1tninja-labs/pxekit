@@ -1,6 +1,6 @@
 //! The committed fixtures under `fixtures/`.
 //!
-//! Synthetic files are produced here by the real `pxekit-dhcp` and `pxekit-tftp` encoders and
+//! Synthetic files are produced here by the real `pxekit-dhcp` and `tftpkit` encoders and
 //! compared byte for byte with what is committed. Regenerate with
 //! `PXEKIT_REGEN_FIXTURES=1 cargo test -p pxekit-fixtures --test synthetic`.
 //! Every value is a placeholder chosen for the test: none of it was observed on any guest.
@@ -155,18 +155,18 @@ fn uefi_fixture() -> Fixture {
 }
 
 fn tftp_fixture() -> Fixture {
-    let rrq = pxekit_tftp::Packet::Rrq(pxekit_tftp::Request {
+    let rrq = tftpkit::Packet::Rrq(tftpkit::Request {
         filename: "ipxe.efi".into(),
-        mode: pxekit_tftp::Mode::Octet,
+        mode: tftpkit::Mode::Octet,
         options: {
-            let mut o = pxekit_tftp::Options::new();
+            let mut o = tftpkit::Options::new();
             o.push("tsize", "0");
             o.push("blksize", "1456");
             o
         },
     });
-    let oack = pxekit_tftp::Packet::Oack({
-        let mut o = pxekit_tftp::Options::new();
+    let oack = tftpkit::Packet::Oack({
+        let mut o = tftpkit::Options::new();
         o.push("tsize", "123456");
         o.push("blksize", "1456");
         o
@@ -176,7 +176,7 @@ fn tftp_fixture() -> Fixture {
             "synthetic-tftp-read-oack",
             &[
                 NOT_OBSERVED,
-                "built by pxekit-tftp Packet::encode in crates/pxekit-fixtures/tests/synthetic.rs",
+                "built by tftpkit Packet::encode in crates/pxekit-fixtures/tests/synthetic.rs",
                 "RFC 1350 section 5 RRQ and OACK framing; RFC 2347, RFC 2348 (blksize), RFC 2349 (tsize)",
                 "the option set and values are a toy; which options a Hyper-V client asks for is unmeasured",
             ],
@@ -260,7 +260,7 @@ fn every_synthetic_file_parses_is_synthetic_and_its_payloads_decode() {
                     Message::decode(&p.data).unwrap();
                 }
                 Proto::Tftp => {
-                    pxekit_tftp::Packet::decode(&p.data).unwrap();
+                    tftpkit::Packet::decode(&p.data).unwrap();
                 }
                 _ => panic!("unexpected proto in {}", path.display()),
             }

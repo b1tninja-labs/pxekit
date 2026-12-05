@@ -1,5 +1,5 @@
 //! Loopback tests for `pxeserve::server`: a real server on 127.0.0.1 with OS-chosen ports,
-//! driven by the TFTP client session of `pxekit-tftp`, `pxekit-dhcp` encoders and plain std
+//! driven by the TFTP client session of `tftpkit`, `pxekit-dhcp` encoders and plain std
 //! sockets. Nothing here depends on a fixed port or on sleeping for a fixed time: waits poll a
 //! condition against a generous deadline.
 
@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 
 use pxekit_dhcp::pxe::{Arch, encode_arch_list};
 use pxekit_dhcp::v4::{Message, MessageType, Op, code};
-use pxekit_tftp::{
-    ClientAction, ClientConfig, ClientEvent, ClientSession, ErrorCode, Mode as TftpMode, Outcome,
-    Packet, Request,
-};
 use pxeserve::config::{BootFile, Config, Mode, Ports};
 use pxeserve::limits::{Limits, SystemClock};
 use pxeserve::logging::{HexCapture, PacketLog};
 use pxeserve::server::{RunningServer, Server};
+use tftpkit::{
+    ClientAction, ClientConfig, ClientEvent, ClientSession, ErrorCode, Mode as TftpMode, Outcome,
+    Packet, Request,
+};
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const WAIT: Duration = Duration::from_secs(20);
@@ -215,7 +215,11 @@ fn tftp_fetch(server: SocketAddr, cfg: ClientConfig) -> Fetch {
                 }
                 match Packet::decode(&buf[..n]) {
                     Ok(packet) => ClientEvent::Packet { from, packet },
-                    Err(error) => ClientEvent::Malformed { from, error },
+                    Err(error) => ClientEvent::Malformed {
+                        from,
+                        error,
+                        was_error: tftpkit::packet::is_error_datagram(&buf[..n]),
+                    },
                 }
             }
             Err(e) if is_timeout(&e) => {
@@ -237,7 +241,7 @@ fn rrq(name: &str) -> Packet {
     Packet::Rrq(Request {
         filename: name.to_owned(),
         mode: TftpMode::Octet,
-        options: pxekit_tftp::Options::new(),
+        options: tftpkit::Options::new(),
     })
 }
 
@@ -464,7 +468,7 @@ fn tftp_write_request_is_refused() {
     let wrq = Packet::Wrq(Request {
         filename: "boot/new.bin".to_owned(),
         mode: TftpMode::Octet,
-        options: pxekit_tftp::Options::new(),
+        options: tftpkit::Options::new(),
     });
     sock.send_to(&wrq.encode().unwrap(), server.addrs().tftp[0])
         .unwrap();
