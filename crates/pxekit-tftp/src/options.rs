@@ -51,15 +51,15 @@ pub fn negotiate_read(cfg: &ServerConfig, req: &Options, file_size: u64) -> Nego
             continue;
         };
         match name {
-            "blksize" if v >= u64::from(MIN_BLKSIZE) => {
+            "blksize" if blk.is_none() && v >= u64::from(MIN_BLKSIZE) => {
                 let cap = clamp_blksize(cfg.max_blksize);
                 blk = Some(u16::try_from(v.min(u64::from(cap))).unwrap_or(cap));
             }
-            "windowsize" if v >= 1 => {
+            "windowsize" if win.is_none() && v >= 1 => {
                 let cap = clamp_windowsize(cfg.max_windowsize);
                 win = Some(u16::try_from(v.min(u64::from(cap))).unwrap_or(cap));
             }
-            "timeout" if (1..=u64::from(MAX_TIMEOUT_SECS)).contains(&v) => {
+            "timeout" if tmo.is_none() && (1..=u64::from(MAX_TIMEOUT_SECS)).contains(&v) => {
                 if let Ok(t) = u8::try_from(v)
                     && (cfg.min_timeout_secs..=cfg.max_timeout_secs).contains(&t)
                 {
@@ -75,7 +75,9 @@ pub fn negotiate_read(cfg: &ServerConfig, req: &Options, file_size: u64) -> Nego
 
     let mut oack = Options::new();
     for (name, value) in req.iter() {
-        if parse_decimal(value).is_none() {
+        // The decoder rejects a repeated option, but a caller can build the list by hand:
+        // answer each option once (RFC 2347: "an option may only be specified once").
+        if parse_decimal(value).is_none() || oack.get(name).is_some() {
             continue;
         }
         match name {

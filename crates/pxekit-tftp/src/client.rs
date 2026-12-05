@@ -18,7 +18,7 @@ use crate::options::parse_decimal;
 use crate::packet::{
     DEFAULT_BLKSIZE, DecodeError, ErrorCode, MIN_BLKSIZE, Mode, Options, Packet, Request,
 };
-use crate::server::Outcome;
+use crate::server::{Outcome, is_replyable};
 
 /// Input to a [`ClientSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,10 +258,13 @@ impl ClientSession {
                 }
             }
             Some(p) if p != from => {
-                acts.push(ClientAction::Send {
-                    to: from,
-                    packet: Packet::error(ErrorCode::UnknownTid, "unknown transfer ID"),
-                });
+                // Never answer an ERROR (RFC 1350 section 7) or an unusable source.
+                if is_replyable(&from) && !matches!(packet, Packet::Error { .. }) {
+                    acts.push(ClientAction::Send {
+                        to: from,
+                        packet: Packet::error(ErrorCode::UnknownTid, "unknown transfer ID"),
+                    });
+                }
                 return;
             }
             Some(_) => {}
