@@ -19,7 +19,7 @@ pub const PROXY_PORT: u16 = 4011;
 const MAX_POOL: u64 = 65_536;
 const DECLINE_QUARANTINE_SECS: u64 = 300;
 /// Longest client identifier (option 61) the server will key a lease on.
-const MAX_CLIENT_ID: usize = 255;
+pub const MAX_CLIENT_ID: usize = 255;
 
 /// One row of the boot file table: which architectures it serves and what
 /// to hand each kind of client.
@@ -222,6 +222,13 @@ impl Server {
             }
         };
         Ok(Self { cfg, leases })
+    }
+
+    /// Whether this server hands out addresses ([`Mode::Full`]) rather than
+    /// only boot information ([`Mode::Proxy`]).
+    #[must_use]
+    pub fn assigns_addresses(&self) -> bool {
+        matches!(self.cfg.mode, Mode::Full(_))
     }
 
     /// Process one received datagram. Malformed or irrelevant packets yield
