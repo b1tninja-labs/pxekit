@@ -22,6 +22,8 @@ which are missing, and what each sibling project should cite. Searches were run 
 returned nothing because nothing is stored. Action: ask the owner to run the openspecs fetch for these before a row cites
 them.
 
+Update 2026-12-05 (recon2): `MS-DHCPE` and `MS-DHCPF` are now stored and served by `openspecs_*`; see "Sources added after M0" in `docs/sources.md` for what was read.
+
 `MS-WDSOSD` (WDS OS Deployment Protocol) returned hits, so it is stored. It matters only if the lab is ever pointed at a
 real WDS server; pxekit does not implement it.
 

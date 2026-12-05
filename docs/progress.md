@@ -1,0 +1,175 @@
+# pxekit progress log
+
+A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
+row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
+
+## 2026-12-05: second reconciliation (`recon2`)
+
+### What merged, and the test count after it
+
+Every branch below merged into `main` on 2026-12-05. Test counts are `cargo test -- --list` on `main` at `e5cee8c`
+(`Merge branch 'sweep-http'`): 623 live tests and 54 `#[ignore]` stubs in `crates/pxekit/tests/roadmap_stubs.rs`.
+
+| Branch | What it added |
+|---|---|
+| `scaffold` | The Rust workspace from the projecthub template (edition 2024, MSRV 1.85) |
+| `plan` | `PLAN.md`, `docs/sources.md`, `docs/rfc-map.md`, the obligation matrix of 83 rows, all of them `[open]` |
+| `research` | The Hyper-V network boot research note, the UEFI 2.11 chapters 24 and 29 notes, the Intel PXE 2.1 text read and its notes, the IANA registry notes |
+| `tftp` | `pxekit-tftp`: sans-I/O codec, options (blksize, timeout, tsize, windowsize), server and client sessions, block-number rollover both ways, path sandbox, directory file provider |
+| `dhcp` | `pxekit-dhcp`: DHCPv4 codec with overload and RFC 3396 long options, lease table, standard and ProxyDHCP servers (ports 67 and 4011), PXE option 43 and the option 60, 93, 94, 97 parsers, DHCPv6 codec and boot-options server |
+| `http` | `pxekit-http`: sans-I/O HTTP/1.1 server core (GET, HEAD, one range, keep-alive, sandboxed targets, boot-URL builder) |
+| `recon` | Audit of `pxekit-dhcp` and `pxekit-tftp` against the raw Intel and UEFI text and the IANA registry; 29 rows to `[ok]` |
+| `assets` | The boot asset catalogue, `assets.lock.json` (nothing pinned, nothing downloaded) and the dry-run-by-default fetch script |
+| `log`, `cfg` | `pxeserve` packet log (`srv.log`) and limits (`srv.limits`); configuration file and command line validated before any socket opens |
+| `fixtures` | `pxekit-fixtures`: fixture format, parser and writer, `pcap2fixture`, three synthetic fixtures, the capture checklist and script (never run) |
+| `xport` | `pxeserve` std-only transport: DHCP, ProxyDHCP, TFTP and HTTP over sockets and threads |
+| `sweep-dhcp`, `sweep-tftp`, `sweep-http` | Hostile-input suites and mutation sweeps of the three protocol crates, `docs/sweeps/` |
+| `simclient` | Simulated BIOS PXE, UEFI PXE and UEFI HTTP Boot clients in `pxeserve::simclient` |
+| `lintfuzz` | The sans-I/O lint (`crates/pxekit/tests/lint.rs`) and the six `cargo fuzz` targets in `fuzz/` (type-checked only) |
+| `dhcp6wire` | A stateless DHCPv6 boot-options responder in `pxeserve` for IPv6 bind addresses (`docs/dhcp6-wire.md`) |
+| `runbook` | JSON `ready`, `stopped` and `error` lines, `--print-config`, `--quiet`, exit code 3 for a bind failure; `docs/running.md`, `docs/hyperv-runbook.md`, `docs/hyperward-contract.md` |
+| `fulldhcp` | End-to-end tests of full DHCP mode and its log lines (`docs/sweeps/full-dhcp.md`) |
+
+Live tests per crate on `main`:
+
+| Crate | Live tests |
+|---|---|
+| `pxekit-dhcp` | 170 |
+| `pxekit-tftp` | 145 |
+| `pxekit-http` | 96 |
+| `pxekit-fixtures` | 36 |
+| `pxeserve` | 167 |
+| `pxekit` (lint, smoke, name) | 9 |
+| total | 623 |
+
+`pxekit` also holds the 54 `#[ignore]` stubs. After this reconciliation 14 stubs are comments and 40 remain, one per
+`[open]` row; the live count is unchanged because a stub never counted as live.
+
+### Rows
+
+43 of 83 rows are `[ok]` (29 before this entry, 14 flipped by it), 40 are `[open]`. Flipped: `http.request-line`,
+`http.fields`, `http.get-head`, `http.length`, `http.tls.refused`, `boot.hostile.truncate`, `boot.hostile.alloc`,
+`boot.hostile.amplify`, `srv.bind`, `srv.dhcp.guard`, `srv.ports`, `srv.sandbox`, `srv.config`, `srv.log`.
+
+Left `[open]` although a crate exists, with the reason in the row after the word `partial`:
+
+| Row | Why it is not `[ok]` |
+|---|---|
+| `http.range` | Single ranges, 206, 416 and `Accept-Ranges` are covered; several ranges get the whole file with 200, the D5 recommendation, and D5 is still the owner's |
+| `http.keepalive` | The idle timeout is not in the clock-free crate and no test makes `pxeserve`'s `idle_timeout_secs` fire |
+| `http.status` | 408 does not exist; the row says an oversize header section is 400 while the code answers 431 (RFC 6585 section 5) |
+| `http.target.map` | Dot segments are refused with 400, not removed by the RFC 3986 algorithm |
+| `httpboot.uri` | The URL builder also accepts a DNS name where the row asks for an IP literal |
+| `httpboot.arch` | `Arch::is_http_boot` exists; there is no `HttpEfi` class (`pxe.classify` is not built) |
+| `httpboot.options` | A DNS list exists in the profile; no domain option and no test |
+| `dhcp4.options.codec` | A missing END is accepted on purpose (RFC 2132 section 8.4); the row says error |
+| `dhcp4.clientid`, `dhcp4.bootp`, `dhcp4.relay`, `pxe.arch-table` | One half of each clause is missing, named in the row |
+| `dhcp6.relay`, `dhcp6.duid`, `dhcp6.bootfile-url`, `dhcp6.exchange`, `dhcp6.oro` | Relay messages are refused, a DUID is opaque, no URI check, no IA_NA, no vendor-class trigger |
+| `tftp.modes`, `tftp.rollover` | netascii is refused, not served; both rollover behaviours exist and D4 is the owner's |
+| `srv.limits` | No test makes the idle timeout or the total transfer time fire |
+| `srv.shutdown` | Stop request and stop file, no operating-system signal handler (no `unsafe`, no dependency) |
+| `srv.transport`, `srv.simclient` | The real transport only; the simulated clients are built from the specifications, not from captured fixtures |
+| `boot.hostile.noio` | The lint passes only through two allowlist entries: tftp file code lives in a sans-I/O crate (`crates/pxekit/tests/lint_allow.txt`) |
+| `boot.hostile.fuzz` | The `cargo fuzz` targets are type-checked and have never run |
+
+Not started, no code: `src.recheck`, `src.intel-pxe` (the text exists from a mirror; Intel's own copy was unreachable),
+`dhcp4.options.core`, `pxe.classify`, `pxe.offer.compose`, `httpboot.*` beyond what is above, `dhcp6.vendor-class`,
+`dhcp6.proxy`, `tftp.firmware-quirks`, `hv.*`.
+
+### How the new `[ok]` rows were checked
+
+For each flipped row the named tests were read against the whole clause, and the evidence that the behaviour was broken
+once is either a mutant of `docs/sweeps/*.md` that a named test killed or one of the checks below. Each check changed one
+expression in a copy of the workspace outside the repository (`D:\temp\claude\pxe-mut`, its own target directory), ran
+only the named test with `--exact`, and restored the file. The tree under test is the one that was committed.
+
+| Check | Row | One change | Named test | Result |
+|---|---|---|---|---|
+| M1 | `http.request-line` | `CONNECT` removed from the known methods | `pxekit-http` `parser::invalid_heads` | failed |
+| M2 | `http.fields` | obs-fold refusal narrowed to a leading space only | `parser::invalid_heads` | failed |
+| M3 | `http.get-head` | no `Allow` header on a 405 | `session::method_and_version_errors_have_allow_and_close` | failed |
+| M4 | `http.length` | positive `Content-Length` threshold moved from 0 to 1 | `hostile_limits::a_bad_request_inside_a_pipeline_ends_it_and_the_rest_is_never_answered` | failed |
+| M5 | `http.tls.refused` | the `https://` boot-URL refusal disabled | `pxeserve` `config::http_boot_urls_are_separate_and_checked` | failed |
+| M7 | `boot.hostile.amplify` | TFTP stops refusing a broadcast source | `pxekit-tftp` `hostile_server::unusable_source_addresses_get_no_reply` | failed |
+| M8 | `boot.hostile.alloc` | client identifier cap raised from 255 to 65535 | `pxekit-dhcp` `hostile_v4::oversize_client_identifier_is_refused` | failed |
+| M9 | `srv.bind` | an empty bind list accepted | `pxeserve` `config::no_bind_refuses_to_start` | failed |
+| M10 | `srv.dhcp.guard` | any acknowledgement text accepted | `config::full_dhcp_needs_mode_ack_and_switch` | failed |
+| M11 | `srv.ports` | bind failure exits 2 instead of 3 | `cli_binary::a_port_in_use_exits_three_with_one_error_line` | failed |
+| M12 | `srv.config` | the "boot file must exist" check disabled | `config::arch_entries_must_name_existing_files_inside_the_root` | failed |
+| M13 | `srv.log` | a line feed in a client string no longer escaped | `logging::hostile_values_stay_on_one_line` | failed |
+| M15 | `boot.hostile.amplify` | every HTTP error body grown by 400 bytes | `hostile_limits::error_responses_are_small_and_do_not_grow_with_the_request` | failed |
+| N1 | `boot.hostile.truncate` | TFTP decoder indexes the first two bytes without a length check | `hostile_codec::every_prefix_of_every_seed_is_an_error_or_a_consistent_shorter_packet` | failed |
+| N2 | `boot.hostile.truncate` | DHCPv4 header length check loosened by 100 | `hostile_v4::every_prefix_of_every_seed_is_an_error_or_a_shorter_reading` | failed |
+| N3 | `boot.hostile.truncate` | DHCPv6 header length check removed | `hostile_v6::every_prefix_of_every_seed` | failed |
+| N4 | `boot.hostile.truncate` | HTTP head accepted without its terminating blank line | `hostile_split::parse_head_on_every_prefix_never_panics_and_only_a_terminated_prefix_parses` | failed |
+| N5 | `boot.hostile.alloc` | TFTP window byte budget replaced by 65535 | `hostile_server::memory_per_transfer_is_bounded_by_policy` | failed |
+| N6 | `boot.hostile.alloc` | HTTP input cap raised by 1000 | `hostile_limits::a_big_feed_takes_only_the_cap_and_an_oversize_head_is_refused_once` | failed |
+| N7 | `srv.sandbox` | the containment check on a resolved link target dropped (only "not the root itself" is left) | `sandbox_sweep::junction_escape_is_refused` | failed |
+| N8 | `srv.sandbox` | `..` no longer refused by name | `sandbox_sweep::hostile_names_are_refused` | failed |
+| N9 | `boot.hostile.amplify` | DHCPv6 client identifier cap raised to 65535 | `pxekit-dhcp` `hostile_amplify::v6_reply_to_every_size_of_client_id_is_bounded` | failed |
+
+Two first attempts did not fail the test they were aimed at, and that is why the table reads as it does. A mutant that
+turned a one-octet TFTP ACK into an ACK for block 0 survived `every_prefix_of_every_seed_is_an_error_or_a_consistent_shorter_packet`,
+because that test accepts "a consistent shorter packet"; it was replaced by N1, which fails. A mutant that stopped
+refusing `..` by name in `pxekit-tftp` survived the two `hostile_sandbox` tests I aimed it at, because the resolver also
+checks the resolved path; N8 aims it at the test that pins the name check. Neither is a bug, but a reader should know the
+name check and the resolved-path check each have a test that notices only one of them.
+
+### Defects found by the sweeps (all fixed, each with a regression test that failed on the unfixed source)
+
+| Sweep | Defect |
+|---|---|
+| `sweep-dhcp` | 1. Option 61 up to 64 KiB by RFC 3396 concatenation was stored twice per lease: a hostile pool of 65 536 leases is 8 GiB. Now ignored over 255 octets. |
+| | 2. `giaddr` or `ciaddr` set to broadcast or multicast, or a port 4011 request from such a source, drew a reply to that group (amplification). Now no reply. |
+| | 3. DHCPv6 echoed a Client Identifier of up to 65 503 octets and an `IA_NA` flood drew 175 KB from 65 KB. Now capped at 130 octets and 65 507 per reply. |
+| | 4. DHCPv6 answered a multicast or unspecified source. Now ignored. |
+| `sweep-tftp` | H1. A stray ERROR was answered with ERROR 5, so two sessions fed one spoofed ERROR bounced errors forever. H2. A reply went to a broadcast, multicast or unspecified source and to port 0. H3. A repeated option name was answered twice in the OACK. |
+| `sweep-http` | 1. A refusal of a HEAD request carried a body. 2. A 404 for an HTTP/1.0 keep-alive request did not say `Connection: keep-alive`. 3. The status of an over-long request line depended on how the bytes arrived (414 against 431). |
+| `fulldhcp` | 1. A real client's DISCOVER from 0.0.0.0 was dropped by `pxeserve`; every simulated client used 127.0.0.1 and could not see it. 2. Full-mode requests with no reply were logged as "no PXEClient or HTTPClient class identifier". |
+| `recon` and `plan` | RFC 8415 is obsolete (RFC 9915 replaces it); RFC 4578 erratum 4624 swaps the EFI BC and x86-64 values (type 7 is x64 UEFI); a missing END in option 43 is legal (RFC 2132 section 8.4); the Intel text names the sub-options and the discovery-control bits that the first notes had as leads. |
+
+Mutation totals: 89 mutants in `pxekit-dhcp` (2 equivalent), 91 in `pxekit-tftp` (4 equivalent), 87 in `pxekit-http`
+(6 equivalent); in all three every survivor of the old suite got a test, none was a defect in the unmutated code.
+
+### Blocked on real Hyper-V captures (D7)
+
+The account used lacks the Hyper-V Administrators group. `fixtures/hyperv/` is empty, `scripts/capture-hyperv.ps1` was
+parse-checked and never run, `docs/hyperv-runbook.md` was never followed on a host. Therefore these rows cannot be `[ok]`:
+`hv.fixtures`, `hv.arch-observed` (what options 60, 93, 94 and 97 a Generation 1 and a Generation 2 guest send),
+`tftp.firmware-quirks`, `hv.gen1.legacy`, `hv.gen2.pxe`, `hv.gen2.http`, `hv.bootorder`, and `srv.simclient` (its clients
+must replay a real fixture). `pxe.arch-table` is partial for the same reason: it is to be built from what a guest sends,
+and `dhcp6.vendor-class` keeps its enterprise number as a lab choice until a capture. Every statement in the runbook about
+what a guest does is an expectation. What the sources already say, read from disk on this date: a Generation 1 guest
+PXE-boots with a legacy network adapter, a Generation 2 guest with a standard adapter, and a Generation 2 guest uses IPv4
+unless `Set-VMFirmware` says otherwise (`docs/sources.md`, "Sources added after M0").
+
+### Open owner decisions
+
+| Id | Question | State |
+|---|---|---|
+| D1 | Crate split and the names | Built as proposed (`pxekit-dhcp`, `pxekit-tftp`, `pxekit-http`, `pxeserve`, the `pxekit` facade, plus `pxekit-fixtures`); `publish = false` stays; the name has not been checked against crates.io |
+| D2 | Default mode | ProxyDHCP by default is built; full DHCP needs the mode, a switch name and an exact acknowledgement on the command line. Needs confirmation |
+| D3 | IPv6 PXE in the lab | DHCPv6 boot options are built and loopback-tested; the proxy case on 4011 is not, and it stays so unless a Generation 2 guest is to boot over IPv6 |
+| D4 | Block-number rollover above 65535 blocks | Both behaviours (wrap and refuse) are built and tested; the choice is the owner's |
+| D5 | Several byte ranges | The whole file with 200 is built (the recommendation); the choice is the owner's |
+| D6 | The Intel PXE specification | A text extract from a third-party mirror is in use and unverified against Intel's own copy |
+| D7 | Hyper-V captures | Blocked, see above |
+| D8 | Configuration format | A hand-written `key = value` file with sections is built, no TOML dependency; needs confirmation |
+| D9 | Create a GitHub repository for pxekit | Not created; there is no remote, so no `projecthub sync` and no issue per row |
+| D10 | Register pxekit in `PORTFOLIO.md` | Not registered: the file has no entry for it |
+| D11 | Extract `dhcpkit`, `tftpkit` and `httpkit` siblings | `docs/research/standards-and-corpus-gaps.md` already names `dhcpkit` and `httpkit` as users of the sources; no extraction was started |
+| D12 | Move the tftp file code (`DirFiles`, `resolve_under`) out of the sans-I/O crate into `pxeserve` | Both are allowlisted in `lint_allow.txt` and `boot.hostile.noio` stays `[open]` until they move. The two servers use them through `DirFiles` |
+| D13 | The 4011 and ARP broadcast question | `std` cannot install an ARP entry, so an OFFER or ACK for a client with `ciaddr` 0 is sent to 255.255.255.255 on the client port instead of unicast to `yiaddr`; whether real firmware accepts that when it did not set the broadcast flag is unverified (`docs/sweeps/full-dhcp.md`) |
+| D14 | The DHCPv6 multicast interface setting | No group is joined: the configuration names addresses, and `join_multicast_v6` needs an interface index, so real clients that send to `ff02::1:2` are not heard (`docs/dhcp6-wire.md`) |
+| D15 | Option 77 (iPXE user class) logic | `pxeserve` has none: an unmodified iPXE would be offered the same file again and loop. The runbook and the hyperward contract say to serve a non-chaining loader until it exists |
+
+### Known stale text
+
+`docs/running.md` still says IPv6 bind addresses get no DHCPv6 responder; `dhcp6wire` merged first and added one
+(`docs/dhcp6-wire.md`). Not changed here.
+
+### Gates
+
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo doc --no-deps` were run in the
+`recon2` worktree after the edits; results are in the commit report. Fuzz targets, the Hyper-V runbook, the capture script
+and every real-network behaviour were not run.
