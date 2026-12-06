@@ -7,6 +7,10 @@ pub enum Provenance {
     Real,
     /// Built from the specification; says nothing about what any real client sends.
     Synthetic,
+    /// Captured from real firmware running under an emulator (QEMU with `EDK II` or `SeaBIOS` and `iPXE`), not
+    /// from a Hyper-V guest. Real client bytes, but they say nothing about what Hyper-V sends, and the
+    /// fixture carries no Hyper-V labels (`guest-generation` and `nic-type` stay `none`). Never edited by hand.
+    Emulated,
 }
 
 /// The protocol of a packet's payload.

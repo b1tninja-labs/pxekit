@@ -99,6 +99,23 @@ fn check_meta(m: &Meta) -> Result<(), ErrorKind> {
                 return Err(ErrorKind::RealFixtureIncomplete("nic-type"));
             }
         }
+        Provenance::Emulated => {
+            if m.capture_date.is_none() {
+                return Err(ErrorKind::EmulatedFixtureIncomplete("capture-date"));
+            }
+            if m.host_os_build.is_none() {
+                return Err(ErrorKind::EmulatedFixtureIncomplete("host-os-build"));
+            }
+            if m.guest_firmware.is_none() {
+                return Err(ErrorKind::EmulatedFixtureIncomplete("guest-firmware"));
+            }
+            if m.guest_generation.is_some() {
+                return Err(ErrorKind::EmulatedFixtureLabelled("guest-generation"));
+            }
+            if m.nic_type.is_some() {
+                return Err(ErrorKind::EmulatedFixtureLabelled("nic-type"));
+            }
+        }
         Provenance::Synthetic => {
             if m.capture_date.is_some() {
                 return Err(ErrorKind::SyntheticFixtureLabelled("capture-date"));
@@ -238,6 +255,7 @@ impl HeaderBuilder {
                 let p = match value {
                     "real" => Provenance::Real,
                     "synthetic" => Provenance::Synthetic,
+                    "emulated" => Provenance::Emulated,
                     _ => return Err(ErrorKind::BadValue("provenance")),
                 };
                 set(&mut self.provenance, "provenance", p)
@@ -616,6 +634,7 @@ fn write_meta(out: &mut String, m: &Meta) {
         match m.provenance {
             Provenance::Real => "real",
             Provenance::Synthetic => "synthetic",
+            Provenance::Emulated => "emulated",
         }
     );
     let _ = writeln!(out, "capture-date: {}", opt_text(m.capture_date.as_ref()));
