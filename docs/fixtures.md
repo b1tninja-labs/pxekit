@@ -10,6 +10,7 @@ A fixture is one exchange: a few packets between a booting client and a server, 
 |---|---|---|---|
 | `fixtures/hyperv/` | Captures from a real Hyper-V guest | `real` | Nobody, ever. Add a new file for a new capture. |
 | `fixtures/synthetic/` | Packets built from a specification | `synthetic` | Regenerate with the test that owns them; never edit by hand. |
+| `fixtures/qemu/` | Captures of real firmware (SeaBIOS/iPXE, EDK II) under QEMU, **not Hyper-V** | `emulated` | Nobody, ever. Requires capture-date, host-os-build and guest-firmware; refuses guest-generation and nic-type. See `fixtures/qemu/README.md`. |
 
 1. **Never edit a real fixture by hand.** Not to fix a typo in a label, not to trim a packet. A wrong real fixture is deleted and recaptured, with the reason in the commit message. The format cannot detect a hand edit that keeps the lengths right, so the rule is the protection.
 2. **A real fixture is fully labelled** or it does not parse: capture date, host OS build, guest generation, guest firmware, NIC type, and at least one `source:` line naming the tool and command. The parser and the writer both refuse a `real` file with any of these `none`.
