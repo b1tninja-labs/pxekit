@@ -1059,6 +1059,49 @@ fn http_slow_head_is_cut_although_every_byte_is_progress() {
 }
 
 #[test]
+fn http_response_that_outlasts_the_total_time_is_cut_even_while_the_client_reads() {
+    let tree = Tree::new();
+    // Far more than loopback buffers in a quarter of a second, so the response cannot be handed
+    // over before the limit; the client keeps reading, so idle never fires (10 s) and only the
+    // total time can end it.
+    let size = 24 << 20;
+    fs::write(
+        tree.root().join("boot").join("huge.bin"),
+        vec![0x5a_u8; size],
+    )
+    .unwrap();
+    let limits = roomy_limits()
+        .with_idle_timeout(Duration::from_secs(10))
+        .with_total_transfer_time(Duration::from_millis(250));
+    let (server, log) = start(&tree, limits);
+    let mut s = connect(server.addrs().http[0]);
+    write!(
+        s,
+        "GET /boot/huge.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let started = Instant::now();
+    let mut chunk = [0u8; 16 * 1024];
+    let mut got = 0usize;
+    loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the response was never cut ({got} bytes read)"
+        );
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got > 0, "nothing was sent before the cut");
+    assert!(got < size, "the whole file was delivered ({got} bytes)");
+    wait_for_line(&log, "total time cut", |l| {
+        l.contains("proto=http") && l.contains("total transfer time exceeded")
+    });
+}
+
+#[test]
 fn http_keep_alive_client_that_keeps_asking_is_not_cut_by_the_head_limit() {
     let tree = Tree::new();
     let limits = roomy_limits().with_idle_timeout(Duration::from_millis(300));
