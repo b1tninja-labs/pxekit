@@ -5,11 +5,30 @@ on:
   pull_request:
 permissions:
   contents: read
+# pxekit depends on the sibling repositories dhcpkit, tftpkit and httpkit by relative
+# path (../dhcpkit, ../tftpkit, ../httpkit), so each job checks them out beside pxekit.
 jobs:
   check:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pxekit
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: pxekit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/dhcpkit
+          path: dhcpkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/tftpkit
+          path: tftpkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/httpkit
+          path: httpkit
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -21,7 +40,24 @@ jobs:
           RUSTDOCFLAGS: -D warnings
   msrv:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pxekit
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: pxekit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/dhcpkit
+          path: dhcpkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/tftpkit
+          path: tftpkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/httpkit
+          path: httpkit
       - uses: dtolnay/rust-toolchain@1.85
       - run: cargo test

@@ -16,7 +16,7 @@ Status: scaffold. Nothing here is implemented beyond `name()`.
     cargo test
     cargo doc --no-deps
 
-Sibling checkouts: TFTP, the generic DHCP codecs and the generic HTTP/1.1 core are the path dependencies `../tftpkit`, `../dhcpkit` and `../httpkit` (beside this directory); see `docs/layout.md`. Without them nothing builds.
+Sibling checkouts: TFTP, the generic DHCP codecs and the generic HTTP/1.1 core are the path dependencies `../tftpkit`, `../dhcpkit` and `../httpkit` (beside this directory); see `docs/layout.md`. Without them nothing builds: clone `b1tninja-labs/dhcpkit`, `tftpkit` and `httpkit` into the same parent directory as `pxekit`.
 
 Minimum supported Rust version: 1.85 (see `docs/msrv.md`). Contributing: `CONTRIBUTING.md`.
 

@@ -16,7 +16,7 @@ must be checked out beside this one:
 | `httpkit` | `../../../httpkit/crates/httpkit` | `pxekit-http` (and through its re-exports `pxeserve`) | HTTP/1.1 request head parser, `Status` and `encode_head`, `Range`, `SafePath` and `sanitize_path`, `FileProvider`, `Session` and `Config` |
 
 With this repository at `D:\code\pxekit` the siblings are `D:\code\dhcpkit`, `D:\code\tftpkit` and `D:\code\httpkit`. A checkout of
-`pxekit` alone does not build, and CI that checks out only this repository breaks. A git worktree somewhere else needs
+`pxekit` alone does not build, and CI that checks out only this repository breaks, so `.github/workflows/ci.yml` checks out `b1tninja-labs/dhcpkit`, `tftpkit` and `httpkit` beside `pxekit`, and a clone from GitHub needs the same layout (`git clone` all four into one parent directory). A git worktree somewhere else needs
 the three siblings reachable at the same relative place (`mklink /J` junctions beside the worktree). Their lints are
 their own: this workspace's `[workspace.lints]` do not apply to them, and `cargo clippy` here does not lint them.
 `pxekit-dhcp` keeps the PXE layer and the boot servers and re-exports the `dhcpkit` paths it used to define. `pxekit-http` keeps only what is
