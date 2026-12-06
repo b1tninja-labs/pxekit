@@ -3,6 +3,18 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-05: `recon3`: third ROADMAP truth pass
+
+Branch `recon3` (from `main` at `3ede0aa`, after `limitsrows`, `pxerows`, `switch` and `switch2`). Every break below was done in a scratch copy outside the repository (the `httpkit` ones in a copy of `httpkit`), the named test was seen to fail, and the copy was never committed.
+
+- **Flipped to `[ok]` (10):** `srv.limits`, `http.keepalive`, `pxe.classify`, `httpboot.arch`, `pxe.offer.compose`, `httpboot.uri`, `httpboot.options`, `dhcp4.clientid`, `dhcp6.bootfile-url`, `dhcp6.vendor-class`. Counts: 54 `[ok]`, 29 `[open]` of 83; the milestone table is M1 18 of 23, M2 13 of 19, M3 10 of 13, M4 5 of 10, M5 7 of 15; `roadmap_stubs.rs` has 29 `#[ignore]` stubs.
+- **A gap the check found.** `limitsrows` reported the HTTP and TFTP time limits as tested. Breaking the HTTP total-transfer-time comparison (`drain` in `pxeserve/src/server/http.rs`) left every test green; only the TFTP one was tested. New test `http_response_that_outlasts_the_total_time_is_cut_even_while_the_client_reads` (24 MiB file, client reading 16 KiB every 10 ms, idle limit 10 s, total limit 250 ms) fails with that comparison times 1000.
+- **Pointers dropped.** Two `httpkit` tests the `http.keepalive` cell could have named, `pipelined_requests_are_answered_in_order` and `pipelining_thousands_deep_is_answered_in_order_with_bounded_input`, passed under every break tried (close on error, close on `Connection: close`, the response-pending guard), so they are not named. Of the pipeline tests, `input_pipelined_behind_an_unread_response_is_bounded_by_the_cap` and `bytes_after_a_complete_request_are_the_next_request_or_nothing` are the ones the guard break fails.
+- **Judgment calls recorded in the rows.** `pxe.classify`: the code has a fifth class, `Other`, which the row does not name. `httpboot.uri`: the row says IP-literal host; the code accepts a registered name and offers such a URL only while a name server is configured (`httpboot.options`), so the lab server alone offers only IP-literal URLs. `dhcp6.vendor-class`: the enterprise number stays a lab choice (the reply uses the client's), as the row says.
+- **Left `[open]`.** `srv.shutdown`: no operating-system signal handler (D16, `std` has none and `unsafe` is forbidden); the row's partial note now lists the tests through the binary, including the two `limitsrows` added. `srv.transport` needs `simnet`.
+- **`boot.hostile.noio`** keeps `[ok]`; its text now says exactly what `tests/lint.rs` scans (the `src/` of `pxekit`, `pxekit-dhcp`, `pxekit-fixtures` and `pxekit-http`, the last since `switch2` only the UEFI layer) and what it does not (`pxeserve`; `tftpkit` and `dhcpkit` with their own scans; `httpkit`, the HTTP/1.1 core, with none).
+- **Tidied.** D16 sat above D15 in the owner-decision table; reordered, no text lost.
+
 ## 2026-12-05: `limitsrows`: time limits that fire, shutdown through the binary, and the clock seam
 
 Branch `limitsrows` (from `main` at `cac9ad3`). No sibling crate and no `pxekit-dhcp` file was touched.
@@ -302,8 +314,8 @@ unless `Set-VMFirmware` says otherwise (`docs/sources.md`, "Sources added after 
 | D12 | Move the tftp file code (`DirFiles`, `resolve_under`) out of the sans-I/O crate into `pxeserve` | Done by `fsmove`: both live in `pxeserve/src/files.rs`, the allowlist entries are gone and `boot.hostile.noio` is `[ok]` |
 | D13 | The 4011 and ARP broadcast question | `std` cannot install an ARP entry, so an OFFER or ACK for a client with `ciaddr` 0 is sent to 255.255.255.255 on the client port instead of unicast to `yiaddr`; whether real firmware accepts that when it did not set the broadcast flag is unverified (`docs/sweeps/full-dhcp.md`) |
 | D14 | The DHCPv6 multicast interface setting | Done by `v6iface`: the configuration takes an interface index, DHCPv6 joins `ff02::1:2` and a link-local bind takes it as scope id. Not tried against a real client |
-| D16 | Handle Ctrl-C and other operating-system signals | Not built: `std` has no signal API and `unsafe` is forbidden, so it needs a dependency or an exception to the lint table. `quit` on standard input and `PXESERVE_STOP_FILE` are the clean stops. The choice is the owner's; the `srv.shutdown` row's "second signal" is implemented for the second `quit` line only |
 | D15 | Option 77 (iPXE user class) logic | Done by `ipxe77`: a user class option 77 decoder, `ipxe_script` selection in the DHCPv4 core and the `pxeserve` configuration. Not tried against a real iPXE; the runbook and the hyperward contract may still carry the older advice to serve a non-chaining loader |
+| D16 | Handle Ctrl-C and other operating-system signals | Not built: `std` has no signal API and `unsafe` is forbidden, so it needs a dependency or an exception to the lint table. `quit` on standard input and `PXESERVE_STOP_FILE` are the clean stops. The choice is the owner's; the `srv.shutdown` row's "second signal" is implemented for the second `quit` line only |
 
 ### Known stale text
 

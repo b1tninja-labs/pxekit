@@ -27,9 +27,7 @@ fn dhcp4_options_codec() {}
 #[ignore = "dhcp4.options.core: not built; see ROADMAP.md"]
 fn dhcp4_options_core() {}
 
-#[test]
-#[ignore = "dhcp4.clientid: not built; see ROADMAP.md"]
-fn dhcp4_clientid() {}
+// dhcp4.clientid: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "dhcp4.bootp: not built; see ROADMAP.md"]
@@ -45,9 +43,7 @@ fn dhcp4_relay() {}
 
 // dhcp4.boot-fields: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "pxe.classify: not built; see ROADMAP.md"]
-fn pxe_classify() {}
+// pxe.classify: built; the real tests are named in ROADMAP.md.
 
 // pxe.opt60: built; the real tests are named in ROADMAP.md.
 
@@ -71,23 +67,15 @@ fn pxe_classify() {}
 #[ignore = "pxe.arch-table: not built; see ROADMAP.md"]
 fn pxe_arch_table() {}
 
-#[test]
-#[ignore = "pxe.offer.compose: not built; see ROADMAP.md"]
-fn pxe_offer_compose() {}
+// pxe.offer.compose: built; the real tests are named in ROADMAP.md.
 
 // httpboot.opt60: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "httpboot.arch: not built; see ROADMAP.md"]
-fn httpboot_arch() {}
+// httpboot.arch: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "httpboot.uri: not built; see ROADMAP.md"]
-fn httpboot_uri() {}
+// httpboot.uri: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "httpboot.options: not built; see ROADMAP.md"]
-fn httpboot_options() {}
+// httpboot.options: built; the real tests are named in ROADMAP.md.
 
 // http.request-line: built; the real tests are named in ROADMAP.md.
 
@@ -101,9 +89,7 @@ fn httpboot_options() {}
 #[ignore = "http.range: not built; see ROADMAP.md"]
 fn http_range() {}
 
-#[test]
-#[ignore = "http.keepalive: not built; see ROADMAP.md"]
-fn http_keepalive() {}
+// http.keepalive: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "http.status: not built; see ROADMAP.md"]
@@ -133,13 +119,9 @@ fn dhcp6_exchange() {}
 #[ignore = "dhcp6.oro: not built; see ROADMAP.md"]
 fn dhcp6_oro() {}
 
-#[test]
-#[ignore = "dhcp6.vendor-class: not built; see ROADMAP.md"]
-fn dhcp6_vendor_class() {}
+// dhcp6.vendor-class: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "dhcp6.bootfile-url: not built; see ROADMAP.md"]
-fn dhcp6_bootfile_url() {}
+// dhcp6.bootfile-url: built; the real tests are named in ROADMAP.md.
 
 // dhcp6.bootfile-param: built; the real tests are named in ROADMAP.md.
 
@@ -229,9 +211,7 @@ fn hv_nbp() {}
 
 // srv.log: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "srv.limits: not built; see ROADMAP.md"]
-fn srv_limits() {}
+// srv.limits: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "srv.transport: not built; see ROADMAP.md"]
