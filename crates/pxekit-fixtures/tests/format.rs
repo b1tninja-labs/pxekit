@@ -439,3 +439,71 @@ fn garbage_inputs_are_errors() {
         assert!(parse(g).is_err(), "{g:?}");
     }
 }
+
+fn emulated_meta() -> Meta {
+    Meta {
+        name: "toy-emulated".into(),
+        provenance: Provenance::Emulated,
+        capture_date: Some("2026-12-06".into()),
+        host_os_build: Some("TEST-HOST (QEMU TEST)".into()),
+        guest_generation: None,
+        guest_firmware: Some("TEST-FIRMWARE (EDK II)".into()),
+        nic_type: None,
+        sources: vec!["unit test, not a capture".into()],
+    }
+}
+
+#[test]
+fn emulated_round_trips_and_is_labelled_in_the_text() {
+    let mut fx = toy();
+    fx.meta = emulated_meta();
+    let t = text(&fx);
+    assert!(t.contains("\nprovenance: emulated\n"));
+    assert_eq!(parse(t.as_bytes()).unwrap(), fx);
+}
+
+#[test]
+fn emulated_must_state_when_where_and_which_firmware() {
+    for field in ["capture-date", "host-os-build", "guest-firmware"] {
+        let mut m = emulated_meta();
+        match field {
+            "capture-date" => m.capture_date = None,
+            "host-os-build" => m.host_os_build = None,
+            _ => m.guest_firmware = None,
+        }
+        let fx = Fixture {
+            meta: m,
+            packets: vec![toy_packet(0, 4)],
+        };
+        let e = write(&fx).expect_err("incomplete emulated fixture must not be written");
+        assert!(
+            matches!(e.0, ErrorKind::EmulatedFixtureIncomplete(f) if f == field),
+            "{field}: {:?}",
+            e.0
+        );
+    }
+}
+
+#[test]
+fn emulated_must_not_claim_hyperv_guest_labels() {
+    let mut m = emulated_meta();
+    m.guest_generation = Some(2);
+    let fx = Fixture {
+        meta: m,
+        packets: vec![toy_packet(0, 4)],
+    };
+    assert_eq!(
+        write(&fx).unwrap_err().0,
+        ErrorKind::EmulatedFixtureLabelled("guest-generation")
+    );
+    let mut m = emulated_meta();
+    m.nic_type = Some(NicType::Legacy);
+    let fx = Fixture {
+        meta: m,
+        packets: vec![toy_packet(0, 4)],
+    };
+    assert_eq!(
+        write(&fx).unwrap_err().0,
+        ErrorKind::EmulatedFixtureLabelled("nic-type")
+    );
+}

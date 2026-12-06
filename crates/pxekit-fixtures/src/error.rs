@@ -54,6 +54,10 @@ pub enum ErrorKind {
     RealFixtureIncomplete(&'static str),
     /// A synthetic fixture claims a capture or host field it cannot have.
     SyntheticFixtureLabelled(&'static str),
+    /// An emulated fixture lacks a field that makes it a record of a capture.
+    EmulatedFixtureIncomplete(&'static str),
+    /// An emulated fixture claims a Hyper-V label it cannot have.
+    EmulatedFixtureLabelled(&'static str),
 }
 
 impl fmt::Display for ErrorKind {
@@ -82,6 +86,13 @@ impl fmt::Display for ErrorKind {
             Self::TimeBackwards => write!(f, "packet time goes backwards"),
             Self::RealFixtureIncomplete(k) => {
                 write!(f, "a real fixture must state `{k}`")
+            }
+            Self::EmulatedFixtureIncomplete(k) => write!(f, "an emulated fixture must state `{k}`"),
+            Self::EmulatedFixtureLabelled(k) => {
+                write!(
+                    f,
+                    "an emulated fixture must not state `{k}` (a Hyper-V label)"
+                )
             }
             Self::SyntheticFixtureLabelled(k) => {
                 write!(f, "a synthetic fixture must not state `{k}`")

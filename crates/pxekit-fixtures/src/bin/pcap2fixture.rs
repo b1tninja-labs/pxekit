@@ -47,7 +47,8 @@ fn run() -> Result<(), String> {
                 meta.provenance = match val()?.as_str() {
                     "real" => Provenance::Real,
                     "synthetic" => Provenance::Synthetic,
-                    _ => return Err("--provenance is real or synthetic".into()),
+                    "emulated" => Provenance::Emulated,
+                    _ => return Err("--provenance is real, synthetic or emulated".into()),
                 }
             }
             "--capture-date" => meta.capture_date = Some(val()?),
