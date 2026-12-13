@@ -412,12 +412,12 @@ fn an_http_boot_url_for_a_missing_file_is_a_404() {
 #[test]
 fn a_boot_file_name_that_escapes_the_root_is_rejected_before_any_socket_opens() {
     let tree = Tree::new();
-    for escape in [
-        "../secret.txt",
-        "boot/../../secret.txt",
-        "/secret.txt",
-        "C:/secret.txt",
-    ] {
+    // A drive prefix leaves the root only on Windows; elsewhere `C:` is an ordinary file name.
+    let drive = cfg!(windows).then_some("C:/secret.txt");
+    for escape in ["../secret.txt", "boot/../../secret.txt", "/secret.txt"]
+        .into_iter()
+        .chain(drive)
+    {
         let text = format!(
             "bind = 127.0.0.1\nroot = {}\n[arch]\n0 = {escape}\n",
             tree.root().display()

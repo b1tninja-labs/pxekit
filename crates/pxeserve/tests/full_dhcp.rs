@@ -520,11 +520,16 @@ fn a_selecting_request_for_an_address_not_offered_is_nakked() {
     rig.send(&r);
     let line = rig.wait_line("nak", |l| l.contains("NAK"));
     assert!(line.contains("decision=refused"), "{line}");
-    // A NAK is always broadcast (RFC 2131 4.3.2); the loopback client's socket receives it.
-    let nak = rig.recv();
-    assert_eq!(nak.message_type(), Some(MessageType::Nak));
-    assert_eq!(nak.yiaddr, Ipv4Addr::UNSPECIFIED);
-    assert!(nak.options.get(code::LEASE_TIME).is_none());
+    // A NAK is always broadcast (RFC 2131 4.3.2). As below, only Windows is known to deliver
+    // that broadcast to a loopback socket; elsewhere the log is all there is to check.
+    let port = rig.client.local_addr().unwrap().port();
+    assert!(line.contains(&format!("255.255.255.255:{port}")), "{line}");
+    if cfg!(windows) {
+        let nak = rig.recv();
+        assert_eq!(nak.message_type(), Some(MessageType::Nak));
+        assert_eq!(nak.yiaddr, Ipv4Addr::UNSPECIFIED);
+        assert!(nak.options.get(code::LEASE_TIME).is_none());
+    }
     // The offer is still good afterwards.
     let ack = rig.select(1, None, &offer);
     assert_eq!(ack.message_type(), Some(MessageType::Ack));
