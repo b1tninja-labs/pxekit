@@ -129,9 +129,18 @@ struct Rig {
     _tree: Tree,
 }
 
+/// Where the rig's client listens. The server's broadcasts must reach it: Windows delivers them
+/// to a socket bound to 127.0.0.1, Linux only to one bound to the wildcard address. Windows keeps
+/// loopback so that the test binary does not ask for a firewall exception.
+const CLIENT_BIND: &str = if cfg!(windows) {
+    "127.0.0.1:0"
+} else {
+    "0.0.0.0:0"
+};
+
 fn rig_with(pool: PoolConfig, limits: Limits) -> Rig {
     let tree = Tree::new();
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = UdpSocket::bind(CLIENT_BIND).unwrap();
     client.set_read_timeout(Some(WAIT)).unwrap();
     let mut config = tree.config();
     config.ports.dhcp_client = client.local_addr().unwrap().port();
@@ -520,16 +529,13 @@ fn a_selecting_request_for_an_address_not_offered_is_nakked() {
     rig.send(&r);
     let line = rig.wait_line("nak", |l| l.contains("NAK"));
     assert!(line.contains("decision=refused"), "{line}");
-    // A NAK is always broadcast (RFC 2131 4.3.2). As below, only Windows is known to deliver
-    // that broadcast to a loopback socket; elsewhere the log is all there is to check.
+    // A NAK is always broadcast (RFC 2131 4.3.2); the rig's client receives it.
     let port = rig.client.local_addr().unwrap().port();
     assert!(line.contains(&format!("255.255.255.255:{port}")), "{line}");
-    if cfg!(windows) {
-        let nak = rig.recv();
-        assert_eq!(nak.message_type(), Some(MessageType::Nak));
-        assert_eq!(nak.yiaddr, Ipv4Addr::UNSPECIFIED);
-        assert!(nak.options.get(code::LEASE_TIME).is_none());
-    }
+    let nak = rig.recv();
+    assert_eq!(nak.message_type(), Some(MessageType::Nak));
+    assert_eq!(nak.yiaddr, Ipv4Addr::UNSPECIFIED);
+    assert!(nak.options.get(code::LEASE_TIME).is_none());
     // The offer is still good afterwards.
     let ack = rig.select(1, None, &offer);
     assert_eq!(ack.message_type(), Some(MessageType::Ack));
@@ -716,27 +722,20 @@ fn an_unanswerable_client_port_zero_source_cannot_be_forged_over_loopback_so_onl
 fn a_client_with_no_ciaddr_is_answered_by_broadcast_not_by_a_unicast_to_yiaddr() {
     // What a real client looks like: ciaddr 0. The core wants a layer 2 unicast to yiaddr, which
     // std cannot do, so the server broadcasts to 255.255.255.255:<client port> (the real
-    // destination logic, `real_destination`). Whether the datagram arrives is up to the stack:
-    // Windows delivers a limited broadcast sent from a loopback-bound socket to a loopback
-    // socket, other systems may refuse the send. Both outcomes are logged by destination.
-    // Unverified on a real network: no second machine was involved.
+    // destination logic, `real_destination`). `CLIENT_BIND` is what lets the rig receive it; the
+    // send needs a route for the broadcast. Unverified on a real network: no second machine was
+    // involved.
     let rig = rig(50, 52);
     let mut d = msg(MessageType::Discover, 1, Some(0));
     d.ciaddr = Ipv4Addr::UNSPECIFIED;
     rig.send(&d);
     let port = rig.client.local_addr().unwrap().port();
     let sent = format!("OFFER to 255.255.255.255:{port}");
-    let failed = format!("send to 255.255.255.255:{port} failed");
-    let line = rig.wait_line("broadcast outcome", |l| {
-        l.contains(&sent) || l.contains(&failed)
-    });
+    let line = rig.wait_line("broadcast", |l| l.contains(&sent));
     assert!(!line.contains("127.0.0.5"), "no unicast to yiaddr: {line}");
-    if cfg!(windows) {
-        assert!(line.contains(&sent), "{line}");
-        let offer = rig.recv();
-        assert_eq!(offer.message_type(), Some(MessageType::Offer));
-        assert!(in_pool(offer.yiaddr, 50, 52));
-    }
+    let offer = rig.recv();
+    assert_eq!(offer.message_type(), Some(MessageType::Offer));
+    assert!(in_pool(offer.yiaddr, 50, 52));
 }
 
 #[test]
