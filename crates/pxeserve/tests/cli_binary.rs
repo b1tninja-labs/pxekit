@@ -279,18 +279,25 @@ struct Ports {
 impl Ports {
     /// Distinct free ports, found by holding all of them at once and then releasing them.
     fn free() -> Self {
+        Self::held().0
+    }
+
+    /// The same ports, still bound. A test that needs a port to be taken keeps these sockets:
+    /// releasing a port and binding it again races with the tests running beside it.
+    fn held() -> (Self, Vec<UdpSocket>, TcpListener) {
         let udp: Vec<UdpSocket> = (0..4)
             .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
             .collect();
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let p = |i: usize| udp[i].local_addr().unwrap().port();
-        Self {
+        let ports = Self {
             dhcp: p(0),
             client: p(1),
             tftp: p(2),
             proxy: p(3),
             http: tcp.local_addr().unwrap().port(),
-        }
+        };
+        (ports, udp, tcp)
     }
     fn args(&self) -> Vec<String> {
         let list = [
@@ -411,12 +418,7 @@ fn with(mut args: Vec<String>, extra: &[&str]) -> Vec<String> {
 fn print_config_prints_one_json_line_and_opens_no_socket() {
     let dir = Dir::new("root");
     // Hold every port: a server that bound anything would fail with exit 3.
-    let ports = Ports::free();
-    let _held: Vec<UdpSocket> = [ports.dhcp, ports.client, ports.tftp, ports.proxy]
-        .iter()
-        .map(|p| UdpSocket::bind(("127.0.0.1", *p)).unwrap())
-        .collect();
-    let _tcp = TcpListener::bind(("127.0.0.1", ports.http)).unwrap();
+    let (ports, _udp, _tcp) = Ports::held();
     let args = with(
         base(&dir, &ports),
         &[
@@ -826,9 +828,8 @@ fn a_log_file_inside_the_root_exits_two() {
 #[test]
 fn a_port_in_use_exits_three_with_one_error_line() {
     let dir = Dir::new("root");
-    let ports = Ports::free();
-    // Take the DHCP port on the same address so the first bind fails.
-    let _squatter = UdpSocket::bind(("127.0.0.1", ports.dhcp)).unwrap();
+    // The DHCP port stays taken on the same address so the first bind fails.
+    let (ports, _squatters, _) = Ports::held();
     let (code, events, err) = run_to_exit(&base(&dir, &ports), &[]);
     assert_eq!(code, 3, "stderr: {err}");
     only_error(&events, "bind", 3);
@@ -843,8 +844,9 @@ fn a_port_in_use_exits_three_with_one_error_line() {
 #[test]
 fn a_tcp_port_in_use_exits_three() {
     let dir = Dir::new("root");
-    let ports = Ports::free();
-    let _squatter = TcpListener::bind(("127.0.0.1", ports.http)).unwrap();
+    // Release the UDP ports and keep the TCP one, so the TCP bind is what fails.
+    let (ports, udp, _squatter) = Ports::held();
+    drop(udp);
     let (code, events, _) = run_to_exit(&base(&dir, &ports), &[]);
     assert_eq!(code, 3);
     only_error(&events, "bind", 3);

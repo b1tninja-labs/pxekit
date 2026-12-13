@@ -645,9 +645,7 @@ impl RawConfig {
     }
 
     fn validate_mode(&self, binds: &[IpAddr]) -> Result<(Mode, Option<String>), ConfigError> {
-        if let Some(s) = &self.switch
-            && s.trim().is_empty()
-        {
+        if let Some(s) = self.switch.as_ref().filter(|s| s.trim().is_empty()) {
             return Err(ConfigError::InvalidValue {
                 key: "switch".to_owned(),
                 value: s.clone(),
