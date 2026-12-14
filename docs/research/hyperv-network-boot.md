@@ -1,5 +1,7 @@
 # Hyper-V network boot: research for pxekit
 
+**Local paths.** Paths that begin `D:\` in this file are on the author's machine and are not part of this repository. They are kept as a record of what was read.
+
 Status: research, 2026-12-05. Nothing here was run on a Hyper-V host; no binary was downloaded or executed.
 
 Every URL was accessed on 2026-12-05. RFC text was read through the `primarysource` MCP server (`rfc_read`, `rfc_grep`, `rfc_errata`, `rfc_info`). The Microsoft Open Specifications corpus (`openspecs_*`) was searched and holds nothing for the Hyper-V WMI v2 provider (the hit list was MS-WDSOSD, an unrelated WDS protocol), so all Hyper-V facts come from Microsoft Learn pages.

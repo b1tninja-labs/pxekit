@@ -1,11 +1,13 @@
 # pxekit-http: hostile-input and mutation sweep
 
+**Local paths.** Paths that begin `D:\` in this file are on the author's machine and are not part of this repository. They are kept as a record of what was read.
+
 Status: done 2026-12-05 against `main` at `aeb4fdf`, on branch `sweep-http`. It adds tests, fixes
 three small real bugs in `crates/pxekit-http/src/` (each with a regression test) and changes nothing
 else. Protocol rules were taken from the RFC text through the `primarysource` tools (RFC 9110, RFC 9112),
 not from memory; the section is cited in the comment of the test that pins it.
 
-Pointer note (2026-12-05, branch `switch2`): the code this sweep mutated and the tests it names moved to the sibling repository `httpkit` (`D:\code\httpkit`, `crates/httpkit/src/` and `crates/httpkit/tests/`; `docs/layout.md`). Where this file says `crates/pxekit-http/src/<module>.rs` or `tests/<file>.rs`, read `../httpkit/crates/httpkit/src/<module>.rs` or `../httpkit/crates/httpkit/tests/<file>.rs`; the file names are unchanged. `crates/pxekit-http` now holds only `bootfile.rs` and `content_type.rs`, so the one sweep row in the boot URL composer (`O02`, `boot_url_name_length_limit_is_inclusive`) is still run by `cargo test -p pxekit-http`; every other row is re-run in `httpkit` (`httpkit/docs/evidence.md`: 77 of 83 mutants killed, the six survivors being this sweep's equivalent mutants). The tables below are the original record, unedited. After the move `httpkit` answers an endless over-limit request line of token characters with `501`, not `414`.
+Pointer note (2026-12-05, branch `switch2`): the code this sweep mutated and the tests it names moved to the sibling repository [`httpkit`](https://github.com/b1tninja-labs/httpkit) (`crates/httpkit/src/` and `crates/httpkit/tests/`; `docs/layout.md`). Where this file says `crates/pxekit-http/src/<module>.rs` or `tests/<file>.rs`, read `../httpkit/crates/httpkit/src/<module>.rs` or `../httpkit/crates/httpkit/tests/<file>.rs`; the file names are unchanged. `crates/pxekit-http` now holds only `bootfile.rs` and `content_type.rs`, so the one sweep row in the boot URL composer (`O02`, `boot_url_name_length_limit_is_inclusive`) is still run by `cargo test -p pxekit-http`; every other row is re-run in `httpkit` (`httpkit/docs/evidence.md`: 77 of 83 mutants killed, the six survivors being this sweep's equivalent mutants). The tables below are the original record, unedited. After the move `httpkit` answers an endless over-limit request line of token characters with `501`, not `414`.
 
 ## Result
 

@@ -1,5 +1,7 @@
 # Intel PXE Specification 2.1: notes for pxekit
 
+**Local paths.** Paths that begin `D:\` in this file are on the author's machine and are not part of this repository. They are kept as a record of what was read.
+
 Status: research, 2026-12-05. Source: Intel Preboot Execution Environment (PXE) Specification, Version 2.1, 20 September 1999, read as text from a third-party mirror (provenance and hashes in `docs/sources.md`, row `src.intel-pxe`; text in `D:\reference\pxe\`, not in this repository).
 
 Conventions:

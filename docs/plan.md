@@ -1,5 +1,7 @@
 # Portfolio position
 
+Note for readers of the public repository: `PORTFOLIO.md`, `projecthub`, `hyperward` and the `D:\code` workspace named below are the author's own planning files and projects; the first is not published here.
+
 This file has the shape `projecthub shells generate` gives generated projects, written by hand because `pxekit` is **not
 yet registered** in `D:\code\PORTFOLIO.md`. When it is registered, regenerate this file from the portfolio plan and
 discard this one. Two documents govern this project and they govern different things: the obligation table in
@@ -15,7 +17,7 @@ network booting can be tested, which makes `hyperward` the first consumer.
 
 ## Depends on
 
-- **`dhcpkit`, `tftpkit` and `httpkit`**, sibling repositories in the workspace (`D:\code\dhcpkit`, `D:\code\tftpkit`, `D:\code\httpkit`), as path dependencies since the `switch` and `switch2` branches (`docs/layout.md`). The path dependency is the answer to `tftpkit` decision D4; both are `publish = false`, so a version dependency waits for their publication. A checkout of `pxekit` alone does not build. Since the `switch2` branch the generic HTTP/1.1 core is the sibling `httpkit` (`D:\code\httpkit`, path dependency of `pxekit-http`); `pxekit-http` keeps only the UEFI layer.
+- **[dhcpkit](https://github.com/b1tninja-labs/dhcpkit), [tftpkit](https://github.com/b1tninja-labs/tftpkit) and [httpkit](https://github.com/b1tninja-labs/httpkit)**, sibling repositories checked out beside this one, as path dependencies since the `switch` and `switch2` branches (`docs/layout.md`). The path dependency is the answer to `tftpkit` decision D4; both are `publish = false`, so a version dependency waits for their publication. A checkout of `pxekit` alone does not build. Since the `switch2` branch the generic HTTP/1.1 core is the sibling `httpkit` (path dependency of `pxekit-http`); `pxekit-http` keeps only the UEFI layer.
 - The remaining protocol crates are sans-I/O.
 - **Intel PXE Specification 2.1 as text** (`ROADMAP.md` row `src.intel-pxe`, owner decision D6). It blocks the rows that
   need PXE sub-option codes and the ProxyDHCP exchange (`pxe.opt43.*`, `pxe.proxy.*`); DHCPv4, TFTP and HTTP rows do not
@@ -31,7 +33,7 @@ network booting can be tested, which makes `hyperward` the first consumer.
 ## Sequencing rules
 
 - At most two projects in the portfolio carry real effort at once; check `PORTFOLIO.md` before starting `pxeserve`.
-- Do not start M5 (`pxeserve`) before M1 to M3 rows it drives are `[ok]`: a server over unbuilt cores is a shell.
+- Do not start M5 (`pxeserve`) before M1 to M3 rows it drives are `[ok]`: a server over unbuilt cores is a shell. (`pxeserve` has since been built; `ROADMAP.md` has the row states.)
 - No row is closed on a source marked web-read in `docs/sources.md`; re-read it raw first (`src.recheck`).
 
 Protocol facts come from `docs/rfc-map.md` and the RFC Editor record, never from memory. This file positions the work; it

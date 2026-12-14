@@ -1,12 +1,12 @@
 # pxekit-http
 
-The UEFI HTTP Boot layer over [`httpkit`](../../../httpkit), the sibling repository that holds the generic, sans-I/O
+The UEFI HTTP Boot layer over [`httpkit`](https://github.com/b1tninja-labs/httpkit), the sibling repository that holds the generic, sans-I/O
 HTTP/1.1 server core (request head parser, responses, `Range`, path sandbox, `Session`, `Config`). Std only, no
 `unsafe`. This crate keeps what is about booting: the boot-URL composer and the opt-in UEFI `Content-Type` labels. It
 re-exports the `httpkit` names (`Session`, `Config`, `parse_head`, `sanitize_path`, ...) so a caller that wrote
 `pxekit_http::Session` keeps compiling. The behaviours of the HTTP core (methods, versions, targets, `Host`, limits,
 line discipline, field lines, request bodies, persistence, `GET` and `HEAD`, `Range`, the sandbox) are documented in
-the `httpkit` README (`../../../httpkit/README.md`) and tested there.
+the [`httpkit` README](https://github.com/b1tninja-labs/httpkit#readme) and tested there.
 
 **No TLS in v1.** Everything here is plain `http://`. HTTPS Boot needs a TLS layer in the
 caller, trust configuration in the firmware and a different URL scheme; none of that is built or
@@ -52,6 +52,10 @@ The UEFI specification is not an RFC and is not in any `primarysource` corpus (R
 USB, Bluetooth, GM, ISO, SAE, W3C, FIDO, Open Specifications were considered; none carries it).
 Status: **web-read, re-read raw before building.**
 
+Later note: chapter 24 of UEFI **2.11** was read raw on 2026-12-05 from a local copy (`docs/sources.md`,
+`docs/research/uefi-network-boot-notes.md`); that reading supersedes the summarised one below. It did not
+specify the HTTP request headers, `HEAD`, `Range`, chunked or redirect behaviour.
+
 * URL: `https://uefi.org/specs/UEFI/2.10/24_Network_Protocols_SNP_PXE_BIS.html`, section 24.7
   (HTTP Boot). Accessed 2026-12-05. It was read through a summarising fetch tool, not as raw
   text, and nothing from it is quoted here.
@@ -69,8 +73,8 @@ Unverified firmware behaviours (nothing in this crate relies on them being true 
    EDK II behaviour, not a verified fact. The default avoids the question.
 3. Any maximum URI length in firmware. The option 67 limit of 255 octets is an RFC 2132 fact; a
    firmware may be stricter or may copy the URL into a smaller buffer.
-4. The exact `HTTPClient:Arch:...:UNDI:...` string format, and how a DHCP server must answer it
-   (the vendor class echo belongs to the DHCP crate).
+4. What a real firmware sends as its `HTTPClient:Arch:...:UNDI:...` string. Parsing it and answering with the
+   bare `HTTPClient` class belong to the DHCP crate (`crates/pxekit-dhcp/README.md`).
 5. Behaviour with absolute-form targets, HTTP/1.0 fallback, keep-alive reuse, pipelining, and
    how firmware treats 206 versus 200 for a range it asked for.
 6. Whether firmware tolerates `Connection: close` after every response, or a 416 or 404 body.
@@ -79,10 +83,10 @@ Unverified firmware behaviours (nothing in this crate relies on them being true 
 
 ## Tests
 
-`cargo test -p pxekit-http` runs `tests/boot_url.rs` (the composer, including the 253-octet host name limit) and
+`cargo test -p pxekit-http` (from the workspace root) runs `tests/boot_url.rs` (the composer, including the 253-octet host name limit) and
 `tests/content_type.rs` (the UEFI labels driven through `httpkit::Session`). The HTTP core's suites (parser, smuggling,
 session, range, response, sandbox, fuzz and the `hostile_*` files) moved with the code to
-`../../../httpkit/crates/httpkit/tests/`; there `HTTPKIT_FUZZ_ITERATIONS` scales the seeded (splitmix64) loops (it was
-`PXEKIT_FUZZ_ITERATIONS` here). The original mutation sweep (85 one-expression mutants) is in `docs/sweeps/http.md`
-at the workspace root, with a pointer note for the move.
+[`httpkit`'s `crates/httpkit/tests/`](https://github.com/b1tninja-labs/httpkit/tree/main/crates/httpkit/tests); there `HTTPKIT_FUZZ_ITERATIONS` scales the seeded (splitmix64) loops (it was
+`PXEKIT_FUZZ_ITERATIONS` here). The original mutation sweep (87 one-expression mutants) is in this repository's
+`docs/sweeps/http.md`, with a pointer note for the move.
 

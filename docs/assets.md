@@ -73,7 +73,7 @@ Two routes; each produces a file the builder hashes and keeps outside git. pxeki
    UEFI: an `EFI_APPLICATION` PE built with `clang --target=x86_64-unknown-windows -ffreestanding -fuse-ld=lld-link
    -Wl,-subsystem:efi_application -Wl,-entry:efi_main` (flags from general toolchain knowledge, **unverified**), whose entry
    point calls `OutputString` on `ConOut` from the system table and then loops forever. The structures come from UEFI 2.11
-   (`D:\reference\uefi\pages\uefi-2.11`). It is unsigned, so Gen 2 Secure Boot must be off. Neither source exists in this
+   (a local copy at `D:\reference\uefi\pages\uefi-2.11` on the author's machine, not part of this repository). It is unsigned, so Gen 2 Secure Boot must be off. Neither source exists in this
    repository yet; writing them is the remaining work of `hv.nbp`.
 
 The marker string must be one the lab greps for on the console capture and in the TFTP or HTTP log, so a success is two

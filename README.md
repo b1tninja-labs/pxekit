@@ -2,12 +2,26 @@
 
 Sans-I/O PXE and network-boot toolkit (DHCP/ProxyDHCP, TFTP, UEFI HTTP Boot) with a lab server for testing Hyper-V network booting
 
-Status: scaffold. Nothing here is implemented beyond `name()`.
+Status: the DHCPv4 and DHCPv6 boot layers (`crates/pxekit-dhcp`), the UEFI HTTP Boot layer (`crates/pxekit-http`), the fixture format (`crates/pxekit-fixtures`) and the lab server `pxeserve` (`crates/pxeserve`) are built and tested on loopback. `pxeserve` has served one real BIOS PXE client under QEMU (iPXE, `docs/research/qemu-capture-notes.md`); **nothing has been run against Hyper-V**. The `pxekit` crate itself is still an empty facade (`name()` only). Nothing is published to crates.io. `ROADMAP.md` lists what is done and what is open.
 
 ## Use
 
-    cargo add pxekit    # after the first publish; the name is not yet reserved
-    cargo run
+The workspace depends on three sibling repositories by relative path, so clone all four into one parent directory:
+
+    git clone https://github.com/b1tninja-labs/pxekit.git
+    git clone https://github.com/b1tninja-labs/dhcpkit.git
+    git clone https://github.com/b1tninja-labs/tftpkit.git
+    git clone https://github.com/b1tninja-labs/httpkit.git
+    cd pxekit
+    cargo build
+    cargo test
+    cargo run -p pxeserve -- --help
+
+A first run, serving a directory as ProxyDHCP (see `docs/running.md` for the flags, the config file and the firewall):
+
+    cargo run -p pxeserve -- --bind 192.168.77.1 --root path/to/root --arch 0=undionly.kpxe --arch 7=snponly.efi
+
+The boot files are not shipped (`docs/assets.md`). `cargo add pxekit` does not work: nothing is published and the name is not reserved.
 
 ## Develop
 
@@ -16,7 +30,7 @@ Status: scaffold. Nothing here is implemented beyond `name()`.
     cargo test
     cargo doc --no-deps
 
-Sibling checkouts: TFTP, the generic DHCP codecs and the generic HTTP/1.1 core are the path dependencies `../tftpkit`, `../dhcpkit` and `../httpkit` (beside this directory); see `docs/layout.md`. Without them nothing builds: clone `b1tninja-labs/dhcpkit`, `tftpkit` and `httpkit` into the same parent directory as `pxekit`.
+TFTP, the generic DHCP codecs and the generic HTTP/1.1 core live in [tftpkit](https://github.com/b1tninja-labs/tftpkit), [dhcpkit](https://github.com/b1tninja-labs/dhcpkit) and [httpkit](https://github.com/b1tninja-labs/httpkit), checked out beside this directory (`docs/layout.md`). Without them nothing builds.
 
 Minimum supported Rust version: 1.85 (see `docs/msrv.md`). Contributing: `CONTRIBUTING.md`.
 
@@ -25,4 +39,5 @@ Minimum supported Rust version: 1.85 (see `docs/msrv.md`). Contributing: `CONTRI
 - `PLAN.md`: scope, boundaries and what is deliberately not built (no TLS in v1, no kernel parsing, no iSCSI or NBP execution).
 - `ROADMAP.md`: the obligation matrix (`Status | Obligation | Anchor | Test`), milestones M0 to M5 and the owner decisions.
 - `docs/sources.md` and `docs/rfc-map.md`: every source with its status, and the RFC spine with status checked.
-- `docs/plan.md`: portfolio position (not yet registered in `PORTFOLIO.md`).
+- `docs/running.md`, `docs/hyperv-runbook.md`, `docs/hyperward-contract.md`: running `pxeserve`, the lab procedure (never run) and the interface for a calling program.
+- `docs/plan.md`: how this project is sequenced against the author's other projects.

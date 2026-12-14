@@ -1,10 +1,12 @@
 # Running pxeserve
 
-Status: written 2026-12-05 from the source of `crates/pxeserve/src/{cli,config,main}.rs` and `server.rs`. The command line, the JSON lines and the exit codes are exercised by `crates/pxeserve/tests/cli_binary.rs` on loopback. Nothing here has been run against a Hyper-V guest, and no firewall command below was executed: the firewall sections are things the operator does. The contract for a calling program is `docs/hyperward-contract.md`; the lab procedure is `docs/hyperv-runbook.md`.
+Status: written 2026-12-05 from the source of `crates/pxeserve/src/{cli,config,main}.rs` and `server.rs`. The command line, the JSON lines and the exit codes are exercised by `crates/pxeserve/tests/cli_binary.rs` on loopback. Nothing here has been run against a Hyper-V guest (one BIOS PXE client under QEMU was served, `docs/research/qemu-capture-notes.md`), and no firewall command below was executed: the firewall sections are things the operator does. The contract for a calling program is `docs/hyperward-contract.md`; the lab procedure is `docs/hyperv-runbook.md`.
 
 `pxeserve` is a lab server. It binds only the addresses it is told to, defaults to ProxyDHCP, and does nothing until the whole configuration has been validated.
 
 ## Build and run
+
+Clone `dhcpkit`, `tftpkit` and `httpkit` beside `pxekit` first (`README.md`), then from the `pxekit` directory:
 
     cargo build -p pxeserve --release
     target\release\pxeserve.exe --bind 192.168.77.1 --root D:\lab\root --arch 0=undionly.kpxe --arch 7=snponly.efi
@@ -20,13 +22,13 @@ At least `--bind` and `--root` are needed. Nothing is bound unless named: with n
 | `--allow-wildcard` | Permit `0.0.0.0` or `::` as a bind address. A wildcard bind gets TFTP and HTTP but no DHCP responder (the responder must know which address to advertise). Not allowed with full DHCP. |
 | `--mode proxydhcp\|dhcp` | `proxydhcp` (default) never hands out addresses. `dhcp` answers as the DHCP server. |
 | `--switch NAME` | Free text naming the switch or interface the lab runs on. Required for `--mode dhcp`; shown in the startup text and the JSON lines. |
-| `--i-am-the-only-dhcp-server TEXT` | Required for `--mode dhcp`; `TEXT` must be exactly `no-other-dhcp-server-on-this-switch`. Refused on the command line only, never accepted from a config file. |
+| `--i-am-the-only-dhcp-server TEXT` | Required for `--mode dhcp`; `TEXT` must be exactly `no-other-dhcp-server-on-this-switch`. Read from the command line only, never accepted from a config file. |
 | `--root DIR` | Directory to serve over TFTP and HTTP. Must exist; it is canonicalised. |
 | `--log-file FILE` | Append the decision log here. Must be outside the root (a log inside the root would be downloadable). The parent directory must exist. |
 | `--arch N=FILE` | TFTP boot file for DHCP client architecture `N` (option 93), relative to the root; the file must exist at start. Repeatable, `N` at most once. |
 | `--http-boot-url N=URL` | URL to give an HTTP Boot client of architecture `N`. `http://` only; `https://` is rejected. |
 | `--limit KEY=VALUE` | Pass a limit through (see below). |
-| `--dhcp-port`, `--dhcp-client-port`, `--tftp-port`, `--proxy-port`, `--http-port` | Override 67, 68, 69, 4011 (UDP) and 80 (TCP). Range 1 to 65535; the four UDP ports must differ. Port 0 is not accepted. |
+| `--dhcp-port`, `--dhcp-client-port`, `--tftp-port`, `--proxy-port`, `--http-port` | Override 67, 68, 69, 4011 (UDP) and 80 (TCP). Range 1 to 65535; the UDP ports (these four and the DHCPv6 port) must differ. Port 0 is not accepted. The DHCPv6 port (547) has no flag: set `dhcp6` under `[ports]`. |
 | `--config FILE` | Read settings from a file; flags win over the file. |
 | `--print-config` | Validate everything (file, flags, limits, root, boot files), print the result as one JSON line `{"event":"config",...}` and exit 0. No socket is opened and no log file is created. |
 | `--quiet` | Keep the startup text and the per-packet decision echo off standard error. Errors and the full-DHCP warning still go there. The `--log-file` is unaffected. |
@@ -57,7 +59,7 @@ A hand-written `key = value` format with `[section]` headers (owner decision D8:
     [limits]
     max_tftp_transfers = 8
 
-Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `mode`, `switch`, `interface`. Sections: `ports` (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`), `arch`, `http_boot`, `limits`. An unknown key or section is an error that names it. Full DHCP cannot be switched on from a file.
+Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `mode`, `switch`, `interface`, `ipxe_script`, `ipxe_script_url` (the last two have no flag, see "Chainloading iPXE"). Sections: `ports` (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`, `dhcp6`), `arch`, `http_boot`, `limits`. An unknown key or section is an error that names it. Full DHCP cannot be switched on from a file.
 
 Limits (all at least 1 except `rate_per_sec`, at most 1 000 000): `max_tftp_transfers` (16), `max_http_connections` (32), `max_http_head_bytes` (8192), `idle_timeout_secs` (30), `total_transfer_secs` (300), `max_leases` (1024), `rate_burst` (20), `rate_per_sec` (10; 0 never refills), `rate_table_entries` (1024).
 
@@ -107,8 +109,9 @@ top-level keys break the loop:
 A request whose user class (option 77) is exactly `iPXE` (case-sensitive) gets the script instead of the
 per-architecture file; any other request, and any class without a configured target, is unchanged. The option is decoded
 as RFC 3004 length-prefixed instances, and a value that is not laid out that way is read as one plain class, because
-iPXE's own documentation says it sends the bare string (ipxe.org, web-read, summarised, unverified). No real iPXE has
-been run against this.
+iPXE's own documentation says it sends the bare string (ipxe.org, web-read, summarised, unverified). The iPXE ROM in
+QEMU was seen sending option 77 `iPXE` (`docs/research/qemu-capture-notes.md`), but that run set no script, so no real
+iPXE has been handed one.
 
 ## Stopping
 
@@ -149,15 +152,15 @@ TFTP data is not on port 69: each transfer uses its own ephemeral UDP port on th
 Example rules, scoped to the program and the lab address, as PowerShell text (replace the paths and the address; `-Profile Any` because a new Hyper-V internal adapter often lands in the Public profile, which is unconfirmed):
 
     New-NetFirewallRule -DisplayName "pxekit-pxeserve-in" -Direction Inbound -Action Allow `
-      -Program "D:\code\pxekit\target\release\pxeserve.exe" -Protocol UDP `
+      -Program "C:\path\to\pxekit\target\release\pxeserve.exe" -Protocol UDP `
       -LocalAddress 192.168.77.1 -LocalPort 67,69,4011 -Profile Any
     New-NetFirewallRule -DisplayName "pxekit-pxeserve-http-in" -Direction Inbound -Action Allow `
-      -Program "D:\code\pxekit\target\release\pxeserve.exe" -Protocol TCP `
+      -Program "C:\path\to\pxekit\target\release\pxeserve.exe" -Protocol TCP `
       -LocalAddress 192.168.77.1 -LocalPort 8080 -Profile Any
 
 The same as `netsh`, as text only:
 
-    netsh advfirewall firewall add rule name="pxekit-pxeserve-in" dir=in action=allow program="D:\code\pxekit\target\release\pxeserve.exe" protocol=UDP localip=192.168.77.1 localport=67,69,4011
+    netsh advfirewall firewall add rule name="pxekit-pxeserve-in" dir=in action=allow program="C:\path\to\pxekit\target\release\pxeserve.exe" protocol=UDP localip=192.168.77.1 localport=67,69,4011
 
 Remove them when the lab is done:
 
