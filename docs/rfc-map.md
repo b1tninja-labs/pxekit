@@ -41,6 +41,8 @@ listed in "Errata that matter".
 | RFC 7230 | HTTP/1.1 Message Syntax and Routing | Proposed Standard, **OBSOLETE** (RFC 9110, 9112) | 2014-06 | 8 verified | do not cite; superseded by the two documents above |
 | RFC 2119 | Key words | BCP 14, current; updated by RFC 8174 | 1997-03 | 8 verified | normative wording convention |
 
+TFTP (the RFC 1350, 2347, 2348, 2349 and 7440 rows above) is implemented in the sibling crate `tftpkit`, which keeps its own record of those documents. The `tftp.*` rows in `ROADMAP.md` point at its tests, except `tftp.firmware-quirks`, which stays in pxekit.
+
 ## Errata that matter
 
 | Document | Erratum | Section | Effect on this repository |
