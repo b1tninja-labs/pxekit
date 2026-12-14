@@ -84,11 +84,11 @@ There is no Ctrl-C handler: the standard library has no signal API and the works
 
 Standard error holds human text: the plan, notes, the `*** WARNING: FULL DHCP MODE ***` block, and one decision line per packet. A caller that connects a pipe must read it continuously, or redirect it to a file, or pass `--quiet` (which keeps the plan and the per-packet echo off standard error; errors and the full-DHCP warning stay). Never leave it unread.
 
-The durable record is `--log-file FILE` (the file must be outside the root and its directory must exist; the server appends; it does not rotate). The caller should always pass a per-run path. One line per decision, `key=value` pairs:
+The durable record is `--log-file FILE` (the file must be outside the root and its directory must exist; the server appends; when the file would pass `max_log_mib` it is renamed to `<name>.1` and started again). The caller should always pass a per-run path. One line per decision, `key=value` pairs:
 
     ts=2026-01-02T03:04:05.678Z proto=dhcp peer="192.0.2.7:68" mac="aa:bb:cc:dd:ee:ff" xid=0x1234abcd class="PXEClient" arch="7" decision=offered reason="proxy offer"
 
-`proto` is `dhcp`, `proxydhcp`, `tftp` or `http`; `decision` is `offered`, `served`, `refused` or `dropped`; absent fields are `-`. Client-controlled strings are sanitised and capped, so a guest cannot forge a line. No packet payload is logged. The format is stable in its keys; the reasons are human text.
+`proto` is `dhcp`, `proxydhcp`, `dhcp6`, `tftp` or `http`; `decision` is `offered`, `served`, `refused` or `dropped`; absent fields are `-`. Client-controlled strings are sanitised and capped, so a guest cannot forge a line. No packet payload is logged. The format is stable in its keys; the reasons are human text.
 
 ## Served root and the boot-file table
 
