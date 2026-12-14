@@ -1155,6 +1155,83 @@ fn http_head_over_the_size_limit_is_answered_431_and_closed() {
     assert!(r.status == 431 || r.status == 414, "{}", r.status);
 }
 
+/// Send `request` in one write, with more behind what the server needs to answer it, and check
+/// the close is staged (RFC 9112 section 9.6): the whole reply arrives and ends in a clean end of
+/// stream, not a reset, and the server still takes what the client had yet to send.
+fn assert_answered_and_closed_without_reset(addr: SocketAddr, request: &[u8], status: &str) {
+    let mut s = connect(addr);
+    s.write_all(request).unwrap();
+    let mut reply = Vec::new();
+    s.read_to_end(&mut reply)
+        .unwrap_or_else(|e| panic!("{status}: reset instead of the end of the reply: {e}"));
+    let text = String::from_utf8_lossy(&reply);
+    assert!(
+        text.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{status}: {text:?}"
+    );
+    // A server that had fully closed answers this with a reset, which the next call reports.
+    s.write_all(b"X-Late: 1\r\n")
+        .unwrap_or_else(|e| panic!("{status}: first late write: {e}"));
+    std::thread::sleep(Duration::from_millis(50));
+    s.write_all(b"\r\n")
+        .unwrap_or_else(|e| panic!("{status}: the server stopped reading: {e}"));
+    let error = s.take_error().unwrap();
+    assert!(error.is_none(), "{status}: {error:?}");
+}
+
+#[test]
+fn http_replies_that_close_reach_a_client_that_is_still_sending() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits().with_max_http_head_bytes(256));
+    let http = server.addrs().http[0];
+    // More than the server reads in one call (16 KiB), so some is unread when it answers.
+    let more = "a".repeat(32 * 1024);
+    let lines = "X-A: aaaaaaaaaaaaaaaaaaaaaaaa\r\n".repeat(1100);
+    let cases = [
+        ("431", format!("GET / HTTP/1.1\r\nHost: x\r\n{lines}\r\n")),
+        ("414", format!("GET /{more} HTTP/1.1\r\nHost: x\r\n\r\n")),
+        ("400", format!("GET / HTTP/1.1\nHost: x\n\n{more}")),
+        (
+            "405",
+            format!("PUT /a HTTP/1.1\r\nHost: x\r\nContent-Length: 32768\r\n\r\n{more}"),
+        ),
+        // Not an error, but closed by the same code.
+        (
+            "200",
+            format!("GET /pxelinux.0 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n{more}"),
+        ),
+    ];
+    for (status, request) in cases {
+        assert_answered_and_closed_without_reset(http, request.as_bytes(), status);
+    }
+}
+
+/// The wait for the client to finish is bounded in time: one that never closes, silent or still
+/// trickling, loses the connection and its slot.
+#[test]
+fn http_client_that_never_closes_after_a_refusal_loses_the_connection() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits().with_max_http_connections(1));
+    let http = server.addrs().http[0];
+    let mut hold = connect(http);
+    hold.write_all(b"BAD\r\n\r\n").unwrap();
+    assert_eq!(read_response(&mut hold, false).status, 400);
+    let started = Instant::now();
+    // Trickle until the server has closed and a write fails.
+    while hold.write_all(b"a").is_ok() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a trickling client still holds the connection"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let end = Instant::now() + WAIT;
+    while get(http, "/pxelinux.0", "").status != 200 {
+        assert!(Instant::now() < end, "slot never freed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Ask for `name`, return the socket and the first DATA datagram's sender.
 fn tftp_start(listen: SocketAddr, name: &str) -> (UdpSocket, SocketAddr, Packet) {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
