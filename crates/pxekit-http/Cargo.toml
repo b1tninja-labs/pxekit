@@ -14,5 +14,5 @@ workspace = true
 [dependencies]
 # The generic sans-I/O HTTP/1.1 core (request head, responses, Range, sandbox, Session) was extracted to the sibling
 # repository httpkit; this crate keeps only what is UEFI-specific (httpkit docs/migration.md). Sibling checkout:
-# D:\code\httpkit beside D:\code\pxekit.
+# the `httpkit` repository beside this one.
 httpkit = { path = "../../../httpkit/crates/httpkit" }

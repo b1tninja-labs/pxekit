@@ -4,7 +4,7 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use super::code;
-use super::{Message, MessageType, Op};
+use super::{BootOptions, Message, MessageType, Op};
 use crate::classify::{Class, classify};
 use crate::error::ConfigError;
 use crate::pxe::{
@@ -34,6 +34,9 @@ pub struct ArchRule {
     pub tftp_file: Option<String>,
     /// Boot URL for `HTTPClient` (UEFI HTTP Boot).
     pub http_url: Option<String>,
+    /// The boot server that holds [`tftp_file`](Self::tftp_file): sent to a `PXEClient` as `siaddr`
+    /// and option 66. `None` uses [`ServerConfig::next_server`]. An HTTP URL names its own host.
+    pub boot_server: Option<Ipv4Addr>,
 }
 
 /// What to hand a client that announced itself as iPXE (user class `iPXE`, option 77) instead of
@@ -82,6 +85,11 @@ impl BootTable {
     /// architecture is treated as architecture 0 (BIOS).
     #[must_use]
     pub fn select(&self, kind: ClientKind, archs: &[Arch]) -> Option<&str> {
+        self.select_rule(kind, archs).map(|(_, t)| t)
+    }
+
+    /// [`select`](Self::select), with the row the target came from.
+    fn select_rule(&self, kind: ClientKind, archs: &[Arch]) -> Option<(&ArchRule, &str)> {
         let default = [Arch::INTEL_X86PC];
         let archs = if archs.is_empty() {
             &default[..]
@@ -94,8 +102,8 @@ impl BootTable {
                     ClientKind::Pxe => r.tftp_file.as_deref(),
                     ClientKind::Http => r.http_url.as_deref(),
                 };
-                if t.is_some() {
-                    return t;
+                if let Some(t) = t {
+                    return Some((r, t));
                 }
             }
         }
@@ -248,20 +256,48 @@ impl NameInfo {
     }
 }
 
+/// Service to plain BOOTP clients: requests without option 53. Off unless
+/// [`Server::with_bootp`] is called, because a DHCP server's support of BOOTP clients is at the
+/// administrator's discretion (RFC 1534 section 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootpConfig {
+    /// The boot file named in `file`: 1 to 127 octets. A BOOTP client states no architecture, so
+    /// there is one file and the boot table is not consulted.
+    pub boot_file: String,
+    /// Give a client that has no address one from the pool, with an infinite lease
+    /// ([`Mode::Full`] only). RFC 1534 section 2 requires this to be a switch of its own that is
+    /// off unless the administrator turns it on. With it off, only a client that already has an
+    /// address (`ciaddr`) is answered.
+    pub automatic_addresses: bool,
+}
+
+/// The largest BOOTREPLY: the 300-octet BOOTP packet (RFC 951 section 3).
+const BOOTREPLY_LEN: usize = dhcpkit::v4::MIN_PACKET;
+/// Octets for option data in a BOOTREPLY: what follows the magic cookie, less END.
+const BOOTREPLY_OPTION_ROOM: usize = BOOTREPLY_LEN - dhcpkit::v4::FIXED_LEN - 1;
+
+/// What the boot table gives one client.
+struct Target<'a> {
+    file: &'a str,
+    server: Ipv4Addr,
+}
+
 /// The server state machine.
 #[derive(Debug)]
 pub struct Server {
     cfg: ServerConfig,
     leases: Option<Leases>,
     names: NameInfo,
+    bootp: Option<BootpConfig>,
 }
 
 impl Server {
     /// Validate `cfg` and build a server.
     ///
     /// # Errors
-    /// [`ConfigError`] for an empty or oversized pool, zero lease time, or a
-    /// zero `max_reply_len`.
+    /// [`ConfigError`] for an empty or oversized pool, zero lease time, a
+    /// zero `max_reply_len`, an HTTP boot URL that is not an absolute `http` URI, or a boot table
+    /// row whose boot server is unspecified, broadcast or multicast.
     pub fn new(cfg: ServerConfig) -> Result<Self, ConfigError> {
         if cfg.max_reply_len < 300 {
             return Err(ConfigError("max_reply_len below 300"));
@@ -277,6 +313,17 @@ impl Server {
         for u in urls {
             BootUri::http_boot_long(u)
                 .map_err(|_| ConfigError("HTTP boot URL is not an absolute http URI"))?;
+        }
+        if cfg
+            .boot
+            .rules
+            .iter()
+            .filter_map(|r| r.boot_server)
+            .any(|a| a.is_unspecified() || group_address(a))
+        {
+            return Err(ConfigError(
+                "boot server of a boot table row is unspecified, broadcast or multicast",
+            ));
         }
         let leases = match &cfg.mode {
             Mode::Full(p) => {
@@ -318,7 +365,27 @@ impl Server {
             cfg,
             leases,
             names: NameInfo::default(),
+            bootp: None,
         })
+    }
+
+    /// Answer plain BOOTP clients as `bootp` says.
+    ///
+    /// # Errors
+    /// [`ConfigError`] for a boot file that is empty or does not fit the `file` field, or automatic
+    /// addresses on a server that has no pool.
+    pub fn with_bootp(mut self, bootp: BootpConfig) -> Result<Self, ConfigError> {
+        let file = bootp.boot_file.as_bytes();
+        if file.is_empty() || file.len() > 127 || file.contains(&0) {
+            return Err(ConfigError("BOOTP boot file must be 1 to 127 octets"));
+        }
+        if bootp.automatic_addresses && !self.assigns_addresses() {
+            return Err(ConfigError(
+                "automatic BOOTP addresses need a server with an address pool",
+            ));
+        }
+        self.bootp = Some(bootp);
+        Ok(self)
     }
 
     /// Set the name service information passed to `HTTPClient` clients.
@@ -363,16 +430,37 @@ impl Server {
     }
 
     /// The boot target for a client, with the HTTP rule applied: a URL whose host is a name is not
-    /// offered while no name server is configured.
-    fn target_for(&self, ci: &ClientInfo) -> Option<&str> {
-        let t = self.cfg.boot.select_for(ci.kind, &ci.archs, ci.ipxe)?;
+    /// offered while no name server is configured. A target from a row of the boot table comes with
+    /// that row's boot server; the iPXE script is not a row and keeps the configured next server.
+    fn target_for(&self, ci: &ClientInfo) -> Option<Target<'_>> {
+        let script = self.cfg.boot.ipxe.as_ref().filter(|_| ci.ipxe);
+        let script = script.and_then(|s| match ci.kind {
+            ClientKind::Pxe => s.tftp_file.as_deref(),
+            ClientKind::Http => s.http_url.as_deref(),
+        });
+        let (file, server) = if let Some(file) = script {
+            (file, None)
+        } else {
+            let (rule, file) = self.cfg.boot.select_rule(ci.kind, &ci.archs)?;
+            (file, rule.boot_server)
+        };
         if ci.kind == ClientKind::Http
             && !self.dns_known()
-            && BootUri::http_boot_long(t).is_ok_and(|b| b.needs_name_server())
+            && BootUri::http_boot_long(file).is_ok_and(|b| b.needs_name_server())
         {
             return None;
         }
-        Some(t)
+        Some(Target {
+            file,
+            server: server.unwrap_or(self.cfg.next_server),
+        })
+    }
+
+    /// Whether `req` comes from a boot client for which the boot table has nothing to offer. No
+    /// default image stands in: the server offers none, and a caller logs the refusal.
+    #[must_use]
+    pub fn has_no_boot_target(&self, req: &Message) -> bool {
+        Self::classify(req).is_some_and(|ci| self.target_for(&ci).is_none())
     }
 
     /// Whether this server hands out addresses ([`Mode::Full`]) rather than
@@ -388,12 +476,9 @@ impl Server {
         let Ok(msg) = Message::decode(rx.data) else {
             return Vec::new();
         };
-        if msg.op != Op::Request || !msg.has_cookie {
+        if msg.op != Op::Request {
             return Vec::new();
         }
-        let Some(mt) = msg.message_type() else {
-            return Vec::new();
-        };
         // The lease table keys every client by this identifier, twice. A
         // single option is at most 255 octets; RFC 3396 concatenation can
         // build one of 64 KiB, so cap it before it is stored.
@@ -404,6 +489,14 @@ impl Server {
         {
             return Vec::new();
         }
+        // RFC 1534 section 2: a message without the DHCP Message Type option is from a BOOTP
+        // client, and one with it is from a DHCP client, whatever its value.
+        if !msg.options.contains(code::MESSAGE_TYPE) {
+            return self.handle_bootp(rx, &msg).into_iter().collect();
+        }
+        let Some(mt) = msg.message_type() else {
+            return Vec::new();
+        };
         // Direct unicast to someone else's server id is not for us.
         if let Some(sid) = msg.options.get_ipv4(code::SERVER_ID) {
             if sid != self.cfg.server_ip && mt != MessageType::Request {
@@ -466,20 +559,26 @@ impl Server {
         }
     }
 
-    fn add_boot_fields(&self, req: &Message, reply: &mut Message, ci: &ClientInfo, target: &str) {
+    fn add_boot_fields(
+        &self,
+        req: &Message,
+        reply: &mut Message,
+        ci: &ClientInfo,
+        target: &Target<'_>,
+    ) {
         match ci.kind {
             ClientKind::Pxe => {
-                reply.siaddr = self.cfg.next_server;
-                if target.len() <= 127 {
-                    reply.file = target.as_bytes().to_vec();
+                reply.siaddr = target.server;
+                if target.file.len() <= 127 {
+                    reply.file = target.file.as_bytes().to_vec();
                 }
                 reply
                     .options
-                    .set(code::TFTP_SERVER_NAME, self.cfg.next_server.to_string());
-                reply.options.set(code::BOOTFILE_NAME, target);
+                    .set(code::TFTP_SERVER_NAME, target.server.to_string());
+                reply.options.set(code::BOOTFILE_NAME, target.file);
             }
             ClientKind::Http => {
-                reply.options.set(code::BOOTFILE_NAME, target);
+                reply.options.set(code::BOOTFILE_NAME, target.file);
                 self.add_name_options(reply);
             }
         }
@@ -498,10 +597,7 @@ impl Server {
     }
 
     fn max_len(&self, req: &Message) -> usize {
-        let asked = req
-            .options
-            .get_u16(code::MAX_MESSAGE_SIZE)
-            .map_or(576, |v| usize::from(v).max(576));
+        let asked = req.options.maximum_message_size().map_or(576, usize::from);
         asked.min(self.cfg.max_reply_len)
     }
 
@@ -663,7 +759,93 @@ impl Server {
     fn maybe_boot(&self, req: &Message, reply: &mut Message, ci: Option<&ClientInfo>) {
         let Some(ci) = ci else { return };
         if let Some(t) = self.target_for(ci) {
-            self.add_boot_fields(req, reply, ci, t);
+            self.add_boot_fields(req, reply, ci, &t);
+        }
+    }
+
+    // --------------------------------------------------------------- bootp
+
+    /// A BOOTREPLY to a BOOTREQUEST without option 53 (RFC 951 section 7.3, RFC 1534 section 2,
+    /// RFC 1542 section 5.4): `file` and `siaddr` filled, no DHCP message type, at most 300 octets.
+    fn handle_bootp(&mut self, rx: &Received<'_>, req: &Message) -> Option<Datagram> {
+        let cfg = self.bootp.as_ref()?;
+        // RFC 951 7.3: the BOOTP server port only; a request for a server of another name (this
+        // one has none) or for a file this server does not have is discarded.
+        if rx.local_port != SERVER_PORT
+            || !req.sname.is_empty()
+            || !(req.file.is_empty() || req.file == cfg.boot_file.as_bytes())
+        {
+            return None;
+        }
+        if group_address(req.ciaddr) || group_address(req.giaddr) {
+            return None;
+        }
+        let mut r = req.reply_skeleton();
+        r.siaddr = self.cfg.next_server;
+        r.file = cfg.boot_file.as_bytes().to_vec();
+        r.ciaddr = req.ciaddr;
+        if req.ciaddr.is_unspecified() {
+            // Without an address the client can only be served one from the pool, and only if the
+            // administrator switched that on.
+            if !cfg.automatic_addresses || req.hlen == 0 {
+                return None;
+            }
+            let leases = self.leases.as_mut()?;
+            let key = req.client_key();
+            let ip = leases.allocate(&key, None, rx.now, u64::MAX)?;
+            // RFC 1534 section 2: an infinite lease, as the client knows nothing of leases.
+            leases.bind(ip, &key, rx.now, u64::MAX);
+            r.yiaddr = Ipv4Addr::from(ip);
+        }
+        if let (true, Mode::Full(pool)) = (req.has_cookie, &self.cfg.mode) {
+            Self::vendor_extensions(&mut r, pool);
+        }
+        let mut payload = r.encode(BOOTREPLY_LEN).ok()?;
+        payload.truncate(BOOTREPLY_LEN);
+        if !req.has_cookie {
+            // A client that sent no magic cookie gets none back: a zero vendor area (RFC 951 3).
+            payload[dhcpkit::v4::HEADER_LEN..].fill(0);
+        }
+        // RFC 1542 section 5.4: `ciaddr` first, then `giaddr`, then the broadcast flag.
+        let mut dst_hw = None;
+        let dst = if !req.ciaddr.is_unspecified() {
+            SocketAddrV4::new(req.ciaddr, CLIENT_PORT)
+        } else if !req.giaddr.is_unspecified() {
+            SocketAddrV4::new(req.giaddr, SERVER_PORT)
+        } else if req.broadcast() {
+            SocketAddrV4::new(Ipv4Addr::BROADCAST, CLIENT_PORT)
+        } else {
+            dst_hw = Some(req.hw_addr().to_vec());
+            SocketAddrV4::new(r.yiaddr, CLIENT_PORT)
+        };
+        Some(Datagram {
+            dst,
+            src_port: SERVER_PORT,
+            dst_hw,
+            payload,
+        })
+    }
+
+    /// The pool's network parameters as RFC 1497 vendor extensions, as far as they fit a
+    /// BOOTREPLY: subnet mask first (RFC 2132 section 3.3), then routers, then name servers.
+    fn vendor_extensions(r: &mut Message, p: &PoolConfig) {
+        let mut room = BOOTREPLY_OPTION_ROOM;
+        let mut fits = |addresses: usize| {
+            let need = 2 + 4 * addresses;
+            let ok = addresses > 0 && need <= room;
+            if ok {
+                room -= need;
+            }
+            ok
+        };
+        if fits(1) {
+            r.options.set_ipv4(code::SUBNET_MASK, p.subnet_mask);
+        }
+        if fits(p.routers.len()) {
+            r.options.set_ipv4_list(code::ROUTER, &p.routers);
+        }
+        if fits(p.dns.len()) {
+            r.options.set_ipv4_list(code::DNS, &p.dns);
         }
     }
 
@@ -708,6 +890,8 @@ impl Server {
                 Self::echo_identity(req, &mut r, ci.kind);
                 match (&pc.menu, ci.kind) {
                     (Some(m), ClientKind::Pxe) => {
+                        // The menu sends the client to this server; the row's boot server is in
+                        // the port 4011 ACK.
                         let v = PxeVendorOptions {
                             boot_servers: vec![BootServer {
                                 kind: m.boot_server_type,
@@ -734,14 +918,14 @@ impl Server {
                         r.options.set(code::VENDOR_SPECIFIC, v.encode().ok()?);
                     }
                     (None, ClientKind::Pxe) => {
-                        self.add_boot_fields(req, &mut r, &ci, target);
+                        self.add_boot_fields(req, &mut r, &ci, &target);
                         let v = PxeVendorOptions {
                             discovery_control: Some(discovery::USE_BOOTFILE),
                             ..Default::default()
                         };
                         r.options.set(code::VENDOR_SPECIFIC, v.encode().ok()?);
                     }
-                    (_, ClientKind::Http) => self.add_boot_fields(req, &mut r, &ci, target),
+                    (_, ClientKind::Http) => self.add_boot_fields(req, &mut r, &ci, &target),
                 }
                 Some(r)
             }
@@ -766,11 +950,11 @@ impl Server {
                 self.send(req, &mut r).pop()
             }
             (MessageType::Request | MessageType::Inform, true) => {
-                self.boot_service_ack(rx, req, &ci, target, pc, mt)
+                self.boot_service_ack(rx, req, &ci, &target, pc, mt)
             }
             (MessageType::Inform, false) => {
                 let mut r = self.base_reply(req, MessageType::Ack);
-                self.add_boot_fields(req, &mut r, &ci, target);
+                self.add_boot_fields(req, &mut r, &ci, &target);
                 self.send(req, &mut r).pop()
             }
             _ => None,
@@ -785,7 +969,7 @@ impl Server {
         rx: &Received<'_>,
         req: &Message,
         ci: &ClientInfo,
-        target: &str,
+        target: &Target<'_>,
         pc: &ProxyConfig,
         mt: MessageType,
     ) -> Option<Datagram> {

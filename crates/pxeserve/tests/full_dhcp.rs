@@ -11,6 +11,8 @@
 //! Waits poll the log against a deadline; "no reply" is asserted with a short read timeout only
 //! after the log shows the server has decided.
 
+#![allow(clippy::assert_is_empty)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -743,6 +745,88 @@ fn an_unanswerable_client_port_zero_source_cannot_be_forged_over_loopback_so_onl
     // unit test in `server/dhcp.rs`. This test pins that a datagram from a real socket works.
     let rig = rig(50, 52);
     assert!(in_pool(rig.discover(1, None).yiaddr, 50, 52));
+}
+
+#[test]
+fn a_relayed_request_is_answered_with_the_address_it_arrived_on_as_server_identifier() {
+    // `dhcp4.relay`: two bound addresses; the server identifier of each relayed offer is the one
+    // the request came in on, and the reply goes to `giaddr` port 67. The packet capture of the
+    // log is how the offer is read, so that the test does not need to listen on port 67.
+    let second = Ipv4Addr::new(127, 0, 0, 2);
+    let tree = Tree::new();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut config = tree.config();
+    config.binds = vec![LOCAL, IpAddr::V4(second)];
+    config.relays = vec![Ipv4Addr::LOCALHOST];
+    let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::On).with_memory());
+    let options = ServerOptions {
+        pool: Some(pool(50, 52)),
+        ..ServerOptions::default()
+    };
+    let server = Server::start_with(&config, Arc::clone(&log), roomy(), &options).unwrap();
+    for (n, bound) in [(1u8, server.addrs().dhcp[0]), (2, server.addrs().dhcp[1])] {
+        let mut d = msg(MessageType::Discover, n, None);
+        d.giaddr = Ipv4Addr::LOCALHOST;
+        d.ciaddr = Ipv4Addr::UNSPECIFIED;
+        client.send_to(&d.encode(1472).unwrap(), bound).unwrap();
+        let xid = format!("{:08x}", d.xid);
+        let deadline = Instant::now() + WAIT;
+        let offer = loop {
+            let sent = log
+                .lines()
+                .iter()
+                .filter(|l| l.contains("kind=packet") && l.contains("dir=out"))
+                .filter_map(|l| l.split_once(" hex=").map(|(_, hex)| unhex(hex)))
+                .filter_map(|b| Message::decode(&b).ok())
+                .find(|m| format!("{:08x}", m.xid) == xid);
+            if let Some(m) = sent {
+                break m;
+            }
+            assert!(Instant::now() < deadline, "no offer for client {n}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let SocketAddr::V4(bound) = bound else {
+            panic!("an IPv4 bind")
+        };
+        assert_eq!(offer.message_type(), Some(MessageType::Offer));
+        assert_eq!(offer.options.get_ipv4(code::SERVER_ID), Some(*bound.ip()));
+        assert!(
+            log.lines()
+                .iter()
+                .any(|l| l.contains("OFFER to 127.0.0.1:67")),
+            "relayed replies go to the relay"
+        );
+    }
+    assert_ne!(server.addrs().dhcp[0].ip(), server.addrs().dhcp[1].ip());
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    text.trim()
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_full_mode_offer_says_that_no_boot_file_was_offered_for_the_architecture() {
+    // `pxe.arch-table`: the client still gets an address, the log says the boot file is refused.
+    let rig = rig(50, 52);
+    rig.send(&msg(MessageType::Discover, 1, Some(11)));
+    let line = rig.wait_line("offer", |l| l.contains("OFFER to"));
+    assert!(
+        line.contains("no boot file for this architecture"),
+        "{line}"
+    );
+    let offer = rig.recv();
+    assert!(!offer.options.contains(code::BOOTFILE_NAME));
+    assert!(offer.file.is_empty());
+    // An architecture with a row is not reported as refused.
+    rig.send(&msg(MessageType::Discover, 2, Some(7)));
+    let line = rig.wait_line("offer with a file", |l| {
+        l.contains("0x00001002") && l.contains("OFFER to")
+    });
+    assert!(!line.contains("no boot file"), "{line}");
 }
 
 // ============================================================ destination

@@ -8,7 +8,9 @@ this crate re-exports them and keeps the PXE layer and the two boot servers.
 ## What is here
 
 - `v4`: the DHCPv4/BOOTP codec of `dhcpkit` (fixed header, magic cookie, options, option overload via
-  `file`/`sname`, long option split and concatenation), re-exported, and a server state machine with two modes:
+  `file`/`sname`, long option split and concatenation), re-exported, typed accessors for the options a boot exchange
+  needs (`BootOptions`), opt-in service to plain BOOTP clients (`Server::with_bootp`) and a server state machine with
+  two modes:
   - **Full**: small lease pool; DISCOVER/OFFER, REQUEST/ACK/NAK (SELECTING, INIT-REBOOT, RENEWING/REBINDING),
     DECLINE, RELEASE, INFORM; boot info added for `PXEClient` and `HTTPClient`.
   - **Proxy** (ProxyDHCP): never assigns addresses; `PXEClient` only by default (`answer_http` opts in
@@ -16,12 +18,13 @@ this crate re-exports them and keeps the PXE layer and the two boot servers.
     Either the boot file is in the offer (PXE_DISCOVERY_CONTROL = use boot file) or a two-step menu flow.
 - `pxe`: option 93 (architecture list), 94 (NDI), 97 (GUID), option 60 grammar, option 43 PXE sub-options.
 - `v6`: the DHCPv6 codec of `dhcpkit`, re-exported, and a stateless boot server (SOLICIT/ADVERTISE,
-  REQUEST/REPLY, INFORMATION-REQUEST/REPLY) with RFC 5970 options and the option 16 vendor class reply.
+  REQUEST/REPLY, INFORMATION-REQUEST/REPLY) with RFC 5970 options and the option 16 vendor class reply; relayed
+  messages are answered in Relay-reply, and the `dhcpkit` DUID types are re-exported.
 - `classify` (BIOS, UEFI, UEFI HTTP, other or not PXE, from options 60 and 93), `uri` (boot URL grammar) and
   `user_class` (option 77, used to hand iPXE a script instead of the boot file again).
 
 Boot file selection is a table (`BootTable`): rows of architecture numbers with a TFTP file name (for
-`PXEClient`) and/or a URL (for `HTTPClient`). The client's option 93 list is walked in preference order; a
+`PXEClient`) and/or a URL (for `HTTPClient`), and optionally the boot server that holds the file. The client's option 93 list is walked in preference order; a
 client that states no architecture is treated as 0 (BIOS). Option 60's `Arch:` field is the fallback when
 option 93 is absent or malformed.
 
@@ -76,10 +79,11 @@ These could not be checked against a primary source available to the tools. Trea
 7. `IA_TA` is option code 4 (RFC 9915 section 24 "IA_TA (option code 4)", IANA registry agrees) and is
    obsolete (section 21.5: SHOULD be ignored). The server still discards an INFORMATION-REQUEST that
    carries it, as section 16.12 says for "an IA option"; ignoring it would also be defensible.
-8. DHCPv6 rapid commit, reconfigure, relay messages (types 12/13), authentication, DUID parsing and
-   address assignment are not implemented (the option 16 vendor class reply is, in `v6::vendor_class`). The DHCPv6 server never assigns addresses and answers an IA_NA
+8. DHCPv6 rapid commit, reconfigure, authentication and address assignment are not implemented (the option 16
+   vendor class reply is, in `v6::vendor_class`; relay messages are answered, and which relay agents to trust is the
+   caller's choice). The DHCPv6 server never assigns addresses and answers an IA_NA
    with `NoAddrsAvail` (status 2).
-9. DHCPv4: no option 82 relay agent information, no BOOTP (cookie-less) replies, no ICMP/ARP probing before
+9. DHCPv4: no option 82 relay agent information, no ICMP/ARP probing before
     offering (RFC 2131 section 2.2 says SHOULD), no persistence of leases, lease table is in memory.
 10. Replies are zero padded to 300 octets (BOOTP minimum) without citing a section.
 11. Client-side numbers in the Intel text have no code here, since this crate is a server: the option 55

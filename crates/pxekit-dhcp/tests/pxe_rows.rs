@@ -22,6 +22,7 @@ fn table(url: &str) -> BootTable {
             archs: vec![Arch(16), Arch::EFI_X86_64],
             tftp_file: Some("snp.efi".into()),
             http_url: Some(url.into()),
+            boot_server: None,
         }],
     }
 }

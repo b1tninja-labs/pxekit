@@ -4,8 +4,12 @@
 //! REQUEST with a REPLY, both carrying only the boot options of RFC 5970 and
 //! a `NoAddrsAvail` status for any `IA_NA` the client sent; an
 //! INFORMATION-REQUEST gets a REPLY. Validation follows RFC 9915 section 16.
+//! A message that arrives in Relay-forward messages is answered in matching Relay-reply messages
+//! (sections 18.3 and 19.3), to the relay agent's port.
 
 use std::net::SocketAddrV6;
+
+use dhcpkit::v6::relay::{self, RELAY_FORW, RelayKind};
 
 use super::vendor_class::{OPTION_VENDOR_CLASS, boot_class, reply_item};
 use super::{IaNa, Message, MessageArchExt, MessageType, Opt, StatusCode, code};
@@ -15,6 +19,9 @@ use crate::uri::BootUri;
 
 /// UDP port clients listen on (RFC 9915 section 7.2).
 const CLIENT_PORT: u16 = 546;
+/// UDP port relay agents listen on: "Servers MUST send Relay-reply messages to UDP destination
+/// port 547" (RFC 9915 section 7.2).
+const RELAY_PORT: u16 = 547;
 /// `IA_PD` option code (RFC 9915 section 21.21), an IA option for validation.
 const OPT_IA_PD: u16 = 25;
 /// `IA_TA` option code 4: RFC 9915 section 24 says the "Option Codes" registry
@@ -108,30 +115,61 @@ impl Server {
         Ok(Self { cfg })
     }
 
-    /// Process one received datagram from `src`.
+    /// Process one received datagram from `src`, a client or a relay agent. Nesting deeper than
+    /// [`dhcpkit::v6::relay::MAX_RELAY_DEPTH`] Relay-forward levels is refused.
     #[must_use]
     pub fn handle(&self, data: &[u8], src: SocketAddrV6) -> Vec<Datagram> {
-        let Ok(msg) = Message::decode(data) else {
-            return Vec::new();
-        };
         if src.ip().is_multicast() || src.ip().is_unspecified() {
             // A client message never comes from these; answering one would
             // reflect the reply to a group or to nobody.
             return Vec::new();
         }
-        if msg.client_id().is_some_and(|c| c.len() > MAX_DUID_OPTION) {
+        let (payload, port) = if data.first() == Some(&RELAY_FORW) {
+            (self.relayed(data), RELAY_PORT)
+        } else {
+            (self.answer(data), CLIENT_PORT)
+        };
+        let Some(payload) = payload else {
             return Vec::new();
+        };
+        if payload.len() > MAX_REPLY {
+            return Vec::new();
+        }
+        vec![Datagram {
+            dst: SocketAddrV6::new(*src.ip(), port, 0, src.scope_id()),
+            payload,
+        }]
+    }
+
+    /// The Relay-reply chain around the answer to the client message inside `data`. Each level
+    /// copies the Relay-forward's hop count, link address, peer address and Interface-Id
+    /// (RFC 9915 sections 19.3 and 21.18).
+    fn relayed(&self, data: &[u8]) -> Option<Vec<u8>> {
+        let chain = relay::decode_relay(data).ok()?;
+        // A Relay-reply inside a Relay-forward is not something a relay sends.
+        if chain.layers.iter().any(|l| l.kind != RelayKind::Forward) {
+            return None;
+        }
+        let reply = self.answer(chain.inner)?;
+        relay::wrap_reply(&chain.layers, &reply).ok()
+    }
+
+    /// The encoded answer to one client message, if it gets one.
+    fn answer(&self, data: &[u8]) -> Option<Vec<u8>> {
+        let msg = Message::decode(data).ok()?;
+        if msg.client_id().is_some_and(|c| c.len() > MAX_DUID_OPTION) {
+            return None;
         }
         let reply_type = match msg.msg_type {
             MessageType::Solicit => {
                 if msg.client_id().is_none() || msg.server_id().is_some() {
-                    return Vec::new();
+                    return None;
                 }
                 MessageType::Advertise
             }
             MessageType::Request => {
                 if msg.client_id().is_none() || msg.server_id() != Some(&self.cfg.server_duid[..]) {
-                    return Vec::new();
+                    return None;
                 }
                 MessageType::Reply
             }
@@ -144,25 +182,13 @@ impl Server {
                         .iter()
                         .any(|o| matches!(o.code, code::IA_NA | OPT_IA_TA | OPT_IA_PD))
                 {
-                    return Vec::new();
+                    return None;
                 }
                 MessageType::Reply
             }
-            _ => return Vec::new(),
+            _ => return None,
         };
-        let Some(out) = self.build(&msg, reply_type) else {
-            return Vec::new();
-        };
-        let Ok(payload) = out.encode() else {
-            return Vec::new();
-        };
-        if payload.len() > MAX_REPLY {
-            return Vec::new();
-        }
-        vec![Datagram {
-            dst: SocketAddrV6::new(*src.ip(), CLIENT_PORT, 0, src.scope_id()),
-            payload,
-        }]
+        self.build(&msg, reply_type)?.encode().ok()
     }
 
     fn build(&self, req: &Message, reply_type: MessageType) -> Option<Message> {
@@ -196,16 +222,22 @@ impl Server {
         // UEFI 2.11 24.7.9.1.2: a server that recognises the HTTP extensions "must respond with an
         // Advertisement that has Option 16 ... set to HTTPClient"; 24.3.18.3 has the proxy answer
         // `PXEClient` the same way. The reply uses the enterprise number the client used.
-        if let Some((enterprise, vc)) = boot_class(req) {
+        let class = boot_class(req);
+        let boot_client = class.is_some();
+        if let Some((enterprise, vc)) = class {
             r.set(OPTION_VENDOR_CLASS, reply_item(enterprise, vc.kind).ok()?);
         }
-        // RFC 5970 section 4: boot options go in answer to the ORO.
+        // Boot options go to a client that asks for them in its ORO (RFC 9915 section 21.7), or
+        // whose vendor class says it is booting from the network: a server "MAY return additional
+        // options" it was not asked for (RFC 9915 section 18.3).
         let oro = req.oro().unwrap_or_default();
         let archs = req.client_arch().ok().flatten();
-        if oro.contains(&code::BOOTFILE_URL) {
+        if boot_client || oro.contains(&code::BOOTFILE_URL) {
             if let Some((matched, url)) = self.cfg.boot.select(archs.as_deref()) {
                 r.set(code::BOOTFILE_URL, url);
-                if oro.contains(&code::BOOTFILE_PARAM) && !self.cfg.params.is_empty() {
+                if (boot_client || oro.contains(&code::BOOTFILE_PARAM))
+                    && !self.cfg.params.is_empty()
+                {
                     let mut p = Vec::new();
                     for s in &self.cfg.params {
                         p.extend_from_slice(&u16::try_from(s.len()).ok()?.to_be_bytes());

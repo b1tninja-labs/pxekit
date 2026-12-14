@@ -11,5 +11,5 @@ workspace = true
 
 [dependencies]
 # Generic DHCP codecs and the lease pool; PXE and the boot servers stay here (dhcpkit docs/migration.md).
-# Sibling checkout: D:\code\dhcpkit beside D:\code\pxekit.
+# Sibling checkout: the `dhcpkit` repository beside this one.
 dhcpkit = { path = "../../../dhcpkit/crates/dhcpkit" }

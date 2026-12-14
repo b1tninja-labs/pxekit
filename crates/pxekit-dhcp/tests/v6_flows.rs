@@ -5,6 +5,9 @@ use std::net::{Ipv6Addr, SocketAddrV6};
 
 use pxekit_dhcp::pxe::Arch;
 use pxekit_dhcp::v6::MessageArchExt;
+use pxekit_dhcp::v6::vendor_class::{
+    OPTION_VENDOR_CLASS, UEFI_EXAMPLE_ENTERPRISE, VendorClassOption,
+};
 use pxekit_dhcp::v6::{
     IaNa, Message, MessageType, Opt, Server, ServerConfig, StatusCode, V6BootTable, code,
     parse_bootfile_params,
@@ -258,4 +261,45 @@ fn config_validation() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn boot_options_also_go_to_a_client_whose_vendor_class_says_it_is_booting() {
+    // `dhcp6.oro`: no Option Request at all, or one that does not name the boot options.
+    let class = |s: &str| {
+        VendorClassOption {
+            enterprise: UEFI_EXAMPLE_ENTERPRISE,
+            items: vec![s.as_bytes().to_vec()],
+        }
+        .encode()
+        .unwrap()
+    };
+    for word in [
+        "PXEClient:Arch:00007:UNDI:003016",
+        "HTTPClient:Arch:00016:UNDI:003001",
+    ] {
+        for oro in [None, Some(23u16)] {
+            let mut m = msg(MessageType::InformationRequest);
+            m.options.retain(|o| o.code != code::ORO);
+            if let Some(c) = oro {
+                m.set_oro(&[c]);
+            }
+            m.set_client_arch(&[Arch::EFI_X86_64]);
+            m.set(OPTION_VENDOR_CLASS, class(word));
+            let (_, r) = one(&server(), &m);
+            assert_eq!(
+                r.get(code::BOOTFILE_URL),
+                Some(&b"tftp://[2001:db8::1]/snp.efi"[..]),
+                "{word} {oro:?}"
+            );
+            assert!(r.get(code::BOOTFILE_PARAM).is_some(), "{word} {oro:?}");
+        }
+    }
+    // A vendor class that is not a boot class asks for nothing.
+    let mut m = msg(MessageType::InformationRequest);
+    m.options.retain(|o| o.code != code::ORO);
+    m.set(OPTION_VENDOR_CLASS, class("MSFT 5.0"));
+    let (_, r) = one(&server(), &m);
+    assert!(r.get(code::BOOTFILE_URL).is_none());
+    assert!(r.get(code::BOOTFILE_PARAM).is_none());
 }

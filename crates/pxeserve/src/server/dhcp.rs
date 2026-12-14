@@ -135,6 +135,7 @@ pub(super) fn boot_table(config: &crate::config::Config) -> BootTable {
                 archs: vec![Arch(a)],
                 tftp_file: config.boot_files.get(&a).map(|f| f.name.replace('\\', "/")),
                 http_url: config.http_boot_urls.get(&a).cloned(),
+                boot_server: None,
             })
             .collect(),
     }
@@ -242,6 +243,8 @@ impl Responder {
             return;
         }
         let identify = |rec: Record| describe(rec, &msg);
+        // The boot table has nothing for this client: a refusal, logged as one (`pxe.arch-table`).
+        let no_target = self.core().has_no_boot_target(&msg);
         let replies = self.core().handle(&Received {
             data,
             src,
@@ -249,7 +252,16 @@ impl Responder {
             now,
         });
         if replies.is_empty() {
-            let (decision, reason) = no_answer(&msg, self.core().assigns_addresses());
+            let assigns = self.core().assigns_addresses();
+            // A proxy that was asked for a boot file (a DISCOVER, or anything on the boot server
+            // port) and has none says so; in full mode no answer is about the address.
+            let asked = self.logical_port == PROXY_PORT
+                || msg.message_type() == Some(MessageType::Discover);
+            let (decision, reason) = if no_target && asked && !assigns {
+                (Decision::Dropped, NO_BOOT_FILE)
+            } else {
+                no_answer(&msg, assigns)
+            };
             let rec = identify(Record::new(
                 self.protocol(),
                 peer.to_string(),
@@ -262,7 +274,7 @@ impl Responder {
             return;
         }
         for dg in replies {
-            self.send_reply(&dg, data.len(), peer, &identify);
+            self.send_reply(&dg, data.len(), peer, no_target, &identify);
         }
     }
 
@@ -271,6 +283,7 @@ impl Responder {
         dg: &Datagram,
         request_len: usize,
         peer: SocketAddr,
+        no_target: bool,
         identify: &dyn Fn(Record) -> Record,
     ) {
         let log = &self.shared.log;
@@ -303,6 +316,9 @@ impl Responder {
             .map(|v| String::from_utf8_lossy(v).into_owned());
         let reason = match file {
             Some(f) => format!("{what} to {dst} with boot file {f}"),
+            None if no_target && kind != Some(MessageType::Nak) => {
+                format!("{what} to {dst}; {NO_BOOT_FILE}")
+            }
             None => format!("{what} to {dst}"),
         };
         match self.socket.send_to(&dg.payload, SocketAddr::V4(dst)) {
@@ -349,6 +365,9 @@ fn describe(mut rec: Record, msg: &Message) -> Record {
     }
     rec
 }
+
+/// The refusal of a boot client that the boot table has no entry for.
+const NO_BOOT_FILE: &str = "not offered: no boot file for this architecture";
 
 /// Why a request got no reply, and how to log that. In full mode the answer depends on the
 /// message type: the PXE class identifier is optional there.
@@ -400,7 +419,7 @@ fn no_answer_reason(msg: &Message) -> &'static str {
     } else if msg.message_type().is_none() {
         "not answered: no DHCP message type"
     } else {
-        "not answered: no boot file for this architecture, or not a message for this server"
+        "not answered: not a message for this server"
     }
 }
 

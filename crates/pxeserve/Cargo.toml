@@ -4,12 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Lab network-boot server: drives the pxekit sans-I/O cores over std::net, plus a simulated transport"
+description = "Lab network-boot server: drives the pxekit sans-I/O cores over std::net, plus simulated boot clients"
 publish = false
 
 [dependencies]
 pxekit-dhcp = { path = "../pxekit-dhcp" }
-# Sibling checkout: D:\code\tftpkit beside D:\code\pxekit. `dirfs` is the file-system provider (DirFiles).
+# Sibling checkout: the `tftpkit` repository beside this one. `dirfs` is the file-system provider (DirFiles).
 tftpkit = { path = "../../../tftpkit/crates/tftpkit", features = ["dirfs"] }
 # The server serves HTTP boot: the HTTP core is the session driven per connection.
 pxekit-http = { path = "../pxekit-http" }
