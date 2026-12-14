@@ -18,7 +18,7 @@ use tftpkit::{
 };
 
 use super::common::{MAX_DATAGRAM, POLL, Shared, bad_source, decide, transient};
-use crate::limits::{Gate, Permit, RateLimiter};
+use crate::limits::{Gate, PeerPermit, Permit, RateLimiter};
 use crate::logging::{Decision, Direction, Protocol, Record};
 
 /// Everything the listener and its workers share.
@@ -73,6 +73,14 @@ impl Listener {
         }
     }
 
+    /// Turn a request away: a tiny ERROR (RFC 1350 error 0) so the client stops retrying.
+    fn busy(&self, listen: &UdpSocket, src: SocketAddr, reason: &str, data: &[u8]) {
+        self.log(src, Decision::Refused, reason, data);
+        if let Ok(bytes) = Packet::error(ErrorCode::NotDefined, "server busy").encode() {
+            let _ = listen.send_to(&bytes, src);
+        }
+    }
+
     fn request(&self, listen: &UdpSocket, data: &[u8], src: SocketAddr) {
         if bad_source(src.ip()) || src.port() == 0 {
             self.log(
@@ -117,17 +125,13 @@ impl Listener {
             );
             return;
         };
+        let Some(peer_permit) = self.shared.tftp_peers.acquire(src.ip()) else {
+            let reason = "too many concurrent transfers for this address";
+            self.busy(listen, src, reason, data);
+            return;
+        };
         let Some(permit) = self.gate.acquire() else {
-            self.log(
-                src,
-                Decision::Refused,
-                "too many concurrent transfers",
-                data,
-            );
-            // A tiny ERROR (RFC 1350 error 0) so the client stops retrying.
-            if let Ok(bytes) = Packet::error(ErrorCode::NotDefined, "server busy").encode() {
-                let _ = listen.send_to(&bytes, src);
-            }
+            self.busy(listen, src, "too many concurrent transfers", data);
             return;
         };
         // A fresh port per transfer: binding port 0 makes the operating system pick one.
@@ -157,6 +161,7 @@ impl Listener {
                 _ => String::new(),
             },
             _permit: permit,
+            _peer_permit: peer_permit,
             _guard: guard,
         };
         let spawned = self
@@ -210,7 +215,34 @@ struct Transfer {
     peer: SocketAddr,
     name: String,
     _permit: Permit,
+    _peer_permit: PeerPermit,
     _guard: ActiveGuard,
+}
+
+/// What a transfer is waiting on.
+struct Waiting {
+    started: Instant,
+    last_rx: Instant,
+    deadline: Option<Instant>,
+    why: Option<CancelWhy>,
+    /// The peer has acknowledged something. Until then its address may be forged: what it is
+    /// sent is repeated once, after at most half of `tftp_first_ack_time`.
+    acked: bool,
+    resent: bool,
+}
+
+impl Waiting {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_rx: now,
+            deadline: None,
+            why: None,
+            acked: false,
+            resent: false,
+        }
+    }
 }
 
 /// Why the loop made the session stop, for the log.
@@ -252,13 +284,9 @@ impl Transfer {
     }
 
     fn run(self, first: Packet) {
-        let limits = &self.shared.limits;
-        let started = Instant::now();
-        let mut last_rx = started;
-        let mut deadline: Option<Instant> = None;
+        let mut wait = Waiting::new();
         let mut reader: Option<Box<dyn FileReader>> = None;
         let mut size = 0u64;
-        let mut why: Option<CancelWhy> = None;
         let mut buf = vec![0u8; MAX_DATAGRAM];
         let (mut session, first_actions) = ServerSession::start(self.cfg.clone(), self.peer, first);
         let mut queue: VecDeque<ServerAction> = first_actions.into();
@@ -266,7 +294,14 @@ impl Transfer {
             while let Some(action) = queue.pop_front() {
                 match action {
                     ServerAction::Send { to, packet } => self.send(to, &packet),
-                    ServerAction::SetTimer(d) => deadline = Some(Instant::now() + d),
+                    ServerAction::SetTimer(d) => {
+                        let d = if wait.acked {
+                            d
+                        } else {
+                            d.min(self.shared.limits.tftp_first_ack_time / 2)
+                        };
+                        wait.deadline = Some(Instant::now() + d);
+                    }
                     ServerAction::Open { name } => {
                         let event = match self.files.open(&name) {
                             Ok(r) => {
@@ -287,56 +322,82 @@ impl Transfer {
                         queue.extend(session.handle(event));
                     }
                     ServerAction::Finish(outcome) => {
-                        self.finish(&outcome, size, why);
+                        self.finish(&outcome, size, wait.why);
                         return;
                     }
                 }
             }
-            // Wait for the next thing that can move the session.
-            let event = loop {
-                let now = Instant::now();
-                if self.shared.stopping() {
-                    why = Some(CancelWhy::Shutdown);
-                    break ServerEvent::Cancel;
-                }
-                if now.duration_since(started) > limits.total_transfer_time {
-                    why = Some(CancelWhy::TotalTime);
-                    break ServerEvent::Cancel;
-                }
-                if now.duration_since(last_rx) > limits.idle_timeout {
-                    why = Some(CancelWhy::Idle);
-                    break ServerEvent::Cancel;
-                }
-                if deadline.is_some_and(|d| now >= d) {
-                    deadline = None;
-                    break ServerEvent::Timeout;
-                }
-                let wait = deadline
-                    .map_or(POLL, |d| d.saturating_duration_since(now))
-                    .clamp(Duration::from_millis(1), POLL);
-                let _ = self.socket.set_read_timeout(Some(wait));
-                match self.socket.recv_from(&mut buf) {
-                    Ok((n, from)) => {
-                        if bad_source(from.ip()) || from.port() == 0 {
-                            continue;
-                        }
-                        if from == self.peer {
-                            last_rx = Instant::now();
-                        }
-                        break match Packet::decode(&buf[..n]) {
-                            Ok(packet) => ServerEvent::Packet { from, packet },
-                            Err(error) => ServerEvent::Malformed {
-                                from,
-                                error,
-                                was_error: is_error_datagram(&buf[..n]),
-                            },
-                        };
-                    }
-                    Err(e) if transient(&e) => {}
-                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
-                }
+            let Some(event) = self.next_event(&mut wait, &mut buf) else {
+                // The peer never acknowledged anything: nothing more is sent, not even an ERROR.
+                let reason = format!("{}: no acknowledgement from peer", self.name);
+                self.log(Decision::Dropped, &reason);
+                return;
             };
-            queue.extend(session.handle(event));
+            let is_ack = matches!(
+                &event,
+                ServerEvent::Packet { from, packet: Packet::Ack { .. } } if *from == self.peer
+            );
+            let actions = session.handle(event);
+            // The session answers only an acknowledgement it accepts.
+            wait.acked |= is_ack && !actions.is_empty();
+            queue.extend(actions);
+        }
+    }
+
+    /// Wait for the next thing that can move the session. `None`: the peer is unproven and
+    /// has had everything twice, so the transfer is dropped.
+    fn next_event(&self, wait: &mut Waiting, buf: &mut [u8]) -> Option<ServerEvent> {
+        let limits = &self.shared.limits;
+        loop {
+            let now = Instant::now();
+            let cancel = if self.shared.stopping() {
+                Some(CancelWhy::Shutdown)
+            } else if now.duration_since(wait.started) > limits.total_transfer_time {
+                Some(CancelWhy::TotalTime)
+            } else if now.duration_since(wait.last_rx) > limits.idle_timeout {
+                Some(CancelWhy::Idle)
+            } else {
+                None
+            };
+            if cancel.is_some() {
+                wait.why = cancel;
+                return Some(ServerEvent::Cancel);
+            }
+            if wait.deadline.is_some_and(|d| now >= d) {
+                wait.deadline = None;
+                if !wait.acked {
+                    if wait.resent {
+                        return None;
+                    }
+                    wait.resent = true;
+                }
+                return Some(ServerEvent::Timeout);
+            }
+            let pause = wait
+                .deadline
+                .map_or(POLL, |d| d.saturating_duration_since(now))
+                .clamp(Duration::from_millis(1), POLL);
+            let _ = self.socket.set_read_timeout(Some(pause));
+            match self.socket.recv_from(buf) {
+                Ok((n, from)) => {
+                    if bad_source(from.ip()) || from.port() == 0 {
+                        continue;
+                    }
+                    if from == self.peer {
+                        wait.last_rx = Instant::now();
+                    }
+                    return Some(match Packet::decode(&buf[..n]) {
+                        Ok(packet) => ServerEvent::Packet { from, packet },
+                        Err(error) => ServerEvent::Malformed {
+                            from,
+                            error,
+                            was_error: is_error_datagram(&buf[..n]),
+                        },
+                    });
+                }
+                Err(e) if transient(&e) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
         }
     }
 

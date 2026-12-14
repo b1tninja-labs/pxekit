@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use pxeserve::limits::{Gate, Limits, LimitsError, ManualClock, RateLimiter};
+use pxeserve::limits::{Gate, Limits, LimitsError, ManualClock, PeerGate, RateLimiter};
 
 fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
     v.iter()
@@ -290,4 +290,45 @@ fn rate_limiter_from_limits_and_threads() {
         h.join().unwrap();
     }
     assert_eq!(allowed.load(Ordering::SeqCst), 50);
+}
+
+#[test]
+fn peer_gate_caps_each_address_and_releases_on_drop() {
+    let gate = PeerGate::new(2);
+    let a = gate.acquire(ip(1)).unwrap();
+    let _b = gate.acquire(ip(1)).unwrap();
+    assert!(gate.acquire(ip(1)).is_none());
+    assert!(gate.acquire(ip(2)).is_some(), "another address has its own");
+    // The mapped form of an IPv4 address is the same peer.
+    let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+    assert!(gate.acquire(mapped).is_none());
+    drop(a);
+    assert!(gate.clone().acquire(ip(1)).is_some());
+}
+
+#[test]
+fn parse_the_hostile_peer_keys() {
+    let d = Limits::default();
+    assert_eq!(
+        (d.max_tftp_transfers_per_ip, d.max_http_connections_per_ip),
+        (4, 4)
+    );
+    assert_eq!(d.http_connection_time, Duration::from_secs(600));
+    assert_eq!(d.tftp_first_ack_time, Duration::from_secs(5));
+    assert_eq!(d.max_log_bytes, 32 << 20);
+    let l = Limits::from_pairs(&pairs(&[
+        ("max_tftp_transfers_per_ip", "2"),
+        ("max_http_connections_per_ip", "3"),
+        ("http_connection_secs", "7"),
+        ("tftp_first_ack_secs", "8"),
+        ("max_log_mib", "9"),
+    ]))
+    .unwrap();
+    let want = Limits::default()
+        .with_max_tftp_transfers_per_ip(2)
+        .with_max_http_connections_per_ip(3)
+        .with_http_connection_time(Duration::from_secs(7))
+        .with_tftp_first_ack_time(Duration::from_secs(8))
+        .with_max_log_bytes(9 << 20);
+    assert_eq!(l, want);
 }

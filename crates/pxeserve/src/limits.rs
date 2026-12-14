@@ -4,6 +4,7 @@
 //!   by [`Limits::from_pairs`].
 //! * [`Gate`]: a counting cap shared across threads; [`Gate::acquire`] hands out a [`Permit`]
 //!   that releases on drop and refuses once the cap is reached.
+//! * [`PeerGate`]: the same per source address.
 //! * [`RateLimiter`]: a token bucket per peer IP address with an injected [`Clock`] and a
 //!   bounded table; when the table is full the least recently used peer is evicted, so a
 //!   flood of spoofed source addresses cannot grow memory without bound.
@@ -23,6 +24,11 @@
 //! | `rate_burst` | 20 | per-peer token bucket size |
 //! | `rate_per_sec` | 10 | per-peer refill, tokens per second (0 = never refills) |
 //! | `rate_table_entries` | 1024 | peers tracked by the rate limiter |
+//! | `max_tftp_transfers_per_ip` | 4 | concurrent TFTP transfers for one source address |
+//! | `max_http_connections_per_ip` | 4 | concurrent HTTP connections for one source address |
+//! | `http_connection_secs` | 600 | wall-clock ceiling for one HTTP connection, however busy |
+//! | `tftp_first_ack_secs` | 5 | a TFTP transfer the peer has not acknowledged is dropped within this long, whatever `timeout` it asked for; its first packet is sent at most twice |
+//! | `max_log_mib` | 32 | size of the log file in MiB before it is rotated to `<log>.1` (one previous file is kept) |
 //!
 //! Every numeric value must be at least 1 (except `rate_per_sec`) and at most
 //! [`Limits::MAX_VALUE`]; a limit of zero would silently disable the service.
@@ -34,6 +40,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::logging::DEFAULT_MAX_FILE_BYTES;
 pub use crate::logging::{Clock, ManualClock, SystemClock};
 
 /// The configured caps.
@@ -57,6 +64,17 @@ pub struct Limits {
     pub rate_per_sec: u32,
     /// Peers tracked by the rate limiter.
     pub rate_table_entries: usize,
+    /// Concurrent TFTP transfers for one source address.
+    pub max_tftp_transfers_per_ip: usize,
+    /// Concurrent HTTP connections for one source address.
+    pub max_http_connections_per_ip: usize,
+    /// Wall-clock ceiling for one HTTP connection, across all its requests.
+    pub http_connection_time: Duration,
+    /// A TFTP transfer whose peer has acknowledged nothing is dropped within this long.
+    pub tftp_first_ack_time: Duration,
+    /// Size of the log file before it is rotated; apply it with
+    /// [`PacketLog::with_max_file_bytes`](crate::logging::PacketLog::with_max_file_bytes).
+    pub max_log_bytes: u64,
 }
 
 impl Default for Limits {
@@ -71,6 +89,11 @@ impl Default for Limits {
             rate_burst: 20,
             rate_per_sec: 10,
             rate_table_entries: 1024,
+            max_tftp_transfers_per_ip: 4,
+            max_http_connections_per_ip: 4,
+            http_connection_time: Duration::from_secs(600),
+            tftp_first_ack_time: Duration::from_secs(5),
+            max_log_bytes: DEFAULT_MAX_FILE_BYTES,
         }
     }
 }
@@ -144,6 +167,36 @@ impl Limits {
         rate_table_entries,
         usize
     );
+    builder!(
+        /// Set [`Limits::max_tftp_transfers_per_ip`].
+        with_max_tftp_transfers_per_ip,
+        max_tftp_transfers_per_ip,
+        usize
+    );
+    builder!(
+        /// Set [`Limits::max_http_connections_per_ip`].
+        with_max_http_connections_per_ip,
+        max_http_connections_per_ip,
+        usize
+    );
+    builder!(
+        /// Set [`Limits::http_connection_time`].
+        with_http_connection_time,
+        http_connection_time,
+        Duration
+    );
+    builder!(
+        /// Set [`Limits::tftp_first_ack_time`].
+        with_tftp_first_ack_time,
+        tftp_first_ack_time,
+        Duration
+    );
+    builder!(
+        /// Set [`Limits::max_log_bytes`].
+        with_max_log_bytes,
+        max_log_bytes,
+        u64
+    );
 
     /// Build from `[limits]` key/value pairs; unspecified keys keep their defaults.
     ///
@@ -175,6 +228,11 @@ impl Limits {
                 "rate_burst" => out.rate_burst = small,
                 "rate_per_sec" => out.rate_per_sec = small,
                 "rate_table_entries" => out.rate_table_entries = size,
+                "max_tftp_transfers_per_ip" => out.max_tftp_transfers_per_ip = size,
+                "max_http_connections_per_ip" => out.max_http_connections_per_ip = size,
+                "http_connection_secs" => out.http_connection_time = Duration::from_secs(n),
+                "tftp_first_ack_secs" => out.tftp_first_ack_time = Duration::from_secs(n),
+                "max_log_mib" => out.max_log_bytes = n << 20,
                 _ => return Err(LimitsError::UnknownKey(key.to_owned())),
             }
         }
@@ -182,7 +240,7 @@ impl Limits {
     }
 }
 
-const KNOWN_KEYS: [&str; 9] = [
+const KNOWN_KEYS: [&str; 14] = [
     "max_tftp_transfers",
     "max_http_connections",
     "max_http_head_bytes",
@@ -192,6 +250,11 @@ const KNOWN_KEYS: [&str; 9] = [
     "rate_burst",
     "rate_per_sec",
     "rate_table_entries",
+    "max_tftp_transfers_per_ip",
+    "max_http_connections_per_ip",
+    "http_connection_secs",
+    "tftp_first_ack_secs",
+    "max_log_mib",
 ];
 
 fn parse_number(key: &str, value: &str, min: u64) -> Result<u64, LimitsError> {
@@ -319,6 +382,62 @@ pub struct Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         self.inner.in_use.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A counting cap per source address. An IPv4-mapped IPv6 address counts as its IPv4 address.
+/// The table holds only addresses with a live permit, so it is no larger than the number of
+/// holders.
+#[derive(Debug, Clone)]
+pub struct PeerGate {
+    cap: usize,
+    held: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl PeerGate {
+    /// A gate admitting at most `cap` concurrent holders per address.
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            held: Arc::default(),
+        }
+    }
+
+    /// Take a slot for `peer`, or `None` when that address is at the cap. The slot returns on
+    /// drop.
+    #[must_use]
+    pub fn acquire(&self, peer: IpAddr) -> Option<PeerPermit> {
+        let peer = peer.to_canonical();
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = held.get(&peer).copied().unwrap_or(0);
+        if count >= self.cap {
+            return None;
+        }
+        held.insert(peer, count + 1);
+        Some(PeerPermit {
+            held: Arc::clone(&self.held),
+            peer,
+        })
+    }
+}
+
+/// A held slot of a [`PeerGate`]; dropping it releases the slot.
+#[derive(Debug)]
+pub struct PeerPermit {
+    held: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    peer: IpAddr,
+}
+
+impl Drop for PeerPermit {
+    fn drop(&mut self) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = held.get_mut(&self.peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&self.peer);
+            }
+        }
     }
 }
 

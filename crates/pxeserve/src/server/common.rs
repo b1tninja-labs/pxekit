@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::limits::Limits;
+use crate::limits::{Limits, PeerGate};
 use crate::logging::{Decision, Direction, PacketLog, Protocol, Record};
 
 /// How often a blocked socket read wakes to look at the stop flag.
@@ -18,6 +18,8 @@ pub(super) struct Shared {
     stop: AtomicBool,
     pub(super) log: Arc<PacketLog>,
     pub(super) limits: Limits,
+    pub(super) tftp_peers: PeerGate,
+    pub(super) http_peers: PeerGate,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -26,6 +28,8 @@ impl Shared {
         Arc::new(Self {
             stop: AtomicBool::new(false),
             log,
+            tftp_peers: PeerGate::new(limits.max_tftp_transfers_per_ip),
+            http_peers: PeerGate::new(limits.max_http_connections_per_ip),
             limits,
             workers: Mutex::new(Vec::new()),
         })
@@ -65,6 +69,16 @@ pub(super) fn bad_source(ip: IpAddr) -> bool {
         IpAddr::V4(a) => a.is_unspecified() || a.is_broadcast() || a.is_multicast(),
         IpAddr::V6(a) => a.is_unspecified() || a.is_multicast(),
     }
+}
+
+/// Whether a failed read or write on a TCP stream is worth retrying. Unlike [`transient`], a
+/// reset or an abort is not: the connection is gone, and the error returns at once every time,
+/// so retrying it spins.
+pub(super) fn stream_retry(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
 }
 
 /// Whether a failed `recv` or `accept` only means "nothing arrived yet" (or an ICMP echo of an

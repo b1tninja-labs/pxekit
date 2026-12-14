@@ -1250,3 +1250,287 @@ fn tftp_transfer_that_outlasts_the_total_time_is_aborted_even_while_the_client_a
         0
     );
 }
+
+// ================================================================== hostile peers
+//
+// One guest on the segment must not be able to spin a worker, hold every slot, fill the log
+// disk or use a forged source address as a target.
+
+fn huge_file(tree: &Tree) -> usize {
+    let size = 24 << 20;
+    fs::write(
+        tree.root().join("boot").join("huge.bin"),
+        vec![0x5a_u8; size],
+    )
+    .unwrap();
+    size
+}
+
+/// Ask for `path`, wait for the answer to start, then close with it unread: that sends a reset.
+fn reset_mid_response(addr: SocketAddr, path: &str) {
+    let mut s = connect(addr);
+    write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    s.set_read_timeout(Some(WAIT)).unwrap();
+    s.peek(&mut [0u8; 1]).unwrap();
+}
+
+fn reset_frees_the_slot(path: &str) {
+    let tree = Tree::new();
+    huge_file(&tree);
+    // The idle limit is the default 30 s, longer than the wait: only the reset can end it.
+    let (server, log) = start(&tree, roomy_limits().with_max_http_connections(1));
+    let http = server.addrs().http[0];
+    let started = Instant::now();
+    reset_mid_response(http, path);
+    wait_for_line(&log, "reset", |l| {
+        l.contains("proto=http")
+            && l.contains("decision=dropped")
+            && (l.contains("connection reset")
+                || l.contains("connection aborted")
+                || l.contains("connection error"))
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the reset was noticed after {:?}",
+        started.elapsed()
+    );
+    let end = Instant::now() + WAIT;
+    loop {
+        if get(http, "/pxelinux.0", "").status == 200 {
+            break;
+        }
+        assert!(Instant::now() < end, "slot never freed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn http_reset_while_waiting_for_a_request_ends_the_connection_and_frees_its_slot() {
+    reset_frees_the_slot("/pxelinux.0");
+}
+
+#[test]
+fn http_reset_while_a_response_is_being_written_ends_the_connection_and_frees_its_slot() {
+    reset_frees_the_slot("/boot/huge.bin");
+}
+
+#[test]
+fn http_one_address_cannot_hold_more_than_its_share_of_connections() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits());
+    let http = server.addrs().http[0];
+    let mut held: Vec<TcpStream> = (0..4).map(|_| connect(http)).collect();
+    let mut fifth = connect(http);
+    assert_eq!(read_response(&mut fifth, false).status, 503);
+    wait_for_line(&log, "per-address cap", |l| {
+        l.contains("proto=http") && l.contains("connection cap for this address")
+    });
+    drop(held.pop());
+    let end = Instant::now() + WAIT;
+    loop {
+        if get(http, "/pxelinux.0", "").status == 200 {
+            break;
+        }
+        assert!(Instant::now() < end, "slot never freed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn http_quiet_connection_past_its_lifetime_is_closed() {
+    let tree = Tree::new();
+    let limits = roomy_limits()
+        .with_idle_timeout(Duration::from_secs(10))
+        .with_http_connection_time(Duration::from_millis(200));
+    let (server, log) = start(&tree, limits);
+    let mut s = connect(server.addrs().http[0]);
+    assert!(closes_within(&mut s, Duration::from_secs(5)));
+    wait_for_line(&log, "lifetime", |l| {
+        l.contains("proto=http") && l.contains("connection lifetime exceeded")
+    });
+}
+
+#[test]
+fn http_response_past_the_connection_lifetime_is_cut_even_while_the_client_reads() {
+    let tree = Tree::new();
+    let size = huge_file(&tree);
+    // Neither the idle nor the transfer limit can fire first.
+    let limits = roomy_limits()
+        .with_idle_timeout(Duration::from_secs(10))
+        .with_http_connection_time(Duration::from_millis(250));
+    let (server, log) = start(&tree, limits);
+    let mut s = connect(server.addrs().http[0]);
+    write!(
+        s,
+        "GET /boot/huge.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let started = Instant::now();
+    let mut chunk = [0u8; 16 * 1024];
+    let mut got = 0usize;
+    loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the response was never cut ({got} bytes read)"
+        );
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got < size, "the whole file was delivered ({got} bytes)");
+    wait_for_line(&log, "lifetime cut", |l| {
+        l.contains("proto=http") && l.contains("connection lifetime exceeded")
+    });
+}
+
+/// Every datagram that arrives at `sock` within `window`.
+fn datagrams_for(sock: &UdpSocket, window: Duration) -> Vec<Packet> {
+    sock.set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let end = Instant::now() + window;
+    let mut buf = [0u8; 2048];
+    let mut got = Vec::new();
+    while Instant::now() < end {
+        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            got.push(Packet::decode(&buf[..n]).unwrap());
+        }
+    }
+    got
+}
+
+/// Send one request from a socket that will never acknowledge anything.
+fn unacked(listen: SocketAddr, from: &str, request: &Packet) -> std::io::Result<UdpSocket> {
+    let sock = UdpSocket::bind(from)?;
+    sock.send_to(&request.encode().unwrap(), listen)?;
+    Ok(sock)
+}
+
+#[test]
+fn tftp_one_address_cannot_hold_more_than_its_share_of_transfers() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits().with_max_tftp_transfers_per_ip(2));
+    let listen = server.addrs().tftp[0];
+    let request = rrq("boot/payload.bin");
+    let held: Vec<UdpSocket> = (0..2)
+        .map(|_| unacked(listen, "127.0.0.1:0", &request).unwrap())
+        .collect();
+    let third = unacked(listen, "127.0.0.1:0", &request).unwrap();
+    assert!(error_within(&third, WAIT), "the third was not turned away");
+    wait_for_line(&log, "per-address cap", |l| {
+        l.contains("proto=tftp") && l.contains("too many concurrent transfers for this address")
+    });
+    // Another address is still served (where the system gives loopback more than one).
+    if let Ok(other) = unacked(listen, "127.0.0.2:0", &request) {
+        let got = datagrams_for(&other, Duration::from_millis(500));
+        assert!(matches!(got.first(), Some(Packet::Data { .. })), "{got:?}");
+    }
+    drop(held);
+}
+
+#[test]
+fn tftp_unacknowledged_data_is_sent_at_most_twice() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits());
+    let sock = unacked(
+        server.addrs().tftp[0],
+        "127.0.0.1:0",
+        &rrq("boot/payload.bin"),
+    )
+    .unwrap();
+    // The default retransmission timeout is a second: six would fit in here.
+    let got = datagrams_for(&sock, Duration::from_millis(4500));
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(
+        got.iter()
+            .all(|p| matches!(p, Packet::Data { block: 1, .. }))
+    );
+    wait_for_line(&log, "given up", |l| {
+        l.contains("proto=tftp") && l.contains("no acknowledgement from peer")
+    });
+}
+
+#[test]
+fn tftp_unacknowledged_oack_is_dropped_within_seconds_whatever_timeout_it_asked_for() {
+    let tree = Tree::new();
+    let limits = roomy_limits()
+        .with_max_tftp_transfers(1)
+        .with_tftp_first_ack_time(Duration::from_millis(600));
+    let (server, log) = start(&tree, limits);
+    let listen = server.addrs().tftp[0];
+    let mut options = tftpkit::Options::new();
+    options.push("timeout", "60");
+    let request = Packet::Rrq(Request {
+        filename: "boot/payload.bin".to_owned(),
+        mode: TftpMode::Octet,
+        options,
+    });
+    let sock = unacked(listen, "127.0.0.1:0", &request).unwrap();
+    let got = datagrams_for(&sock, Duration::from_millis(2000));
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|p| matches!(p, Packet::Oack(_))), "{got:?}");
+    wait_for_line(&log, "given up", |l| {
+        l.contains("proto=tftp") && l.contains("no acknowledgement from peer")
+    });
+    // The only slot is free again.
+    let end = Instant::now() + WAIT;
+    loop {
+        let (_s, _from, p) = tftp_start(listen, "pxelinux.0");
+        if matches!(p, Packet::Data { .. }) {
+            break;
+        }
+        assert!(Instant::now() < end, "slot never freed: {p:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn tftp_after_the_first_acknowledgement_the_usual_retries_apply() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits());
+    let (sock, from, first) = tftp_start(server.addrs().tftp[0], "boot/payload.bin");
+    assert!(matches!(first, Packet::Data { block: 1, .. }));
+    sock.send_to(&Packet::Ack { block: 1 }.encode().unwrap(), from)
+        .unwrap();
+    let got = datagrams_for(&sock, Duration::from_millis(3500));
+    let repeats = got
+        .iter()
+        .filter(|p| matches!(p, Packet::Data { block: 2, .. }))
+        .count();
+    assert!(repeats >= 3, "block 2 was sent {repeats} times: {got:?}");
+}
+
+#[test]
+fn a_datagram_flood_is_summed_in_the_log_and_every_drop_is_counted() {
+    const FLOOD: u64 = 200;
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits());
+    let listen = server.addrs().tftp[0];
+    let flooder = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ack = Packet::Ack { block: 0 }.encode().unwrap();
+    for n in 0..FLOOD {
+        flooder.send_to(&ack, listen).unwrap();
+        if n % 20 == 19 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    // The listener takes datagrams in order: once this is answered the flood has been read.
+    let (_sock, _from, _first) = tftp_start(listen, "pxelinux.0");
+    let _ = server.shutdown();
+    let lines: Vec<String> = log
+        .lines()
+        .into_iter()
+        .filter(|l| l.contains("not a request on the listening port"))
+        .collect();
+    assert!(lines.len() <= 8, "{} lines", lines.len());
+    let counted: u64 = lines
+        .iter()
+        .map(|l| {
+            l.split_once(" more dropped: ").map_or(1, |(head, _)| {
+                head.rsplit('"').next().unwrap().parse().unwrap()
+            })
+        })
+        .sum();
+    assert_eq!(counted, FLOOD, "{lines:?}");
+}

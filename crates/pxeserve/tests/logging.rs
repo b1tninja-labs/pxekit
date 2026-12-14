@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pxeserve::logging::{
-    DEFAULT_MAX_LINE, Decision, Direction, HexCapture, LogPathError, MAX_CAPTURE_BYTES,
-    ManualClock, PacketLog, Protocol, Record, format_mac, reject_log_inside_root,
+    DEFAULT_MAX_LINE, DROP_KINDS, Decision, Direction, HexCapture, LogPathError, MAX_CAPTURE_BYTES,
+    MIN_MAX_FILE_BYTES, ManualClock, PacketLog, Protocol, Record, format_mac,
+    reject_log_inside_root,
 };
 
 const T0: u64 = 1_709_210_096_789; // 2024-02-29T12:34:56.789Z
@@ -332,4 +333,158 @@ fn truncation_never_leaves_a_dangling_escape() {
         let run = body.chars().rev().take_while(|c| *c == '\\').count();
         assert_eq!(run % 2, 0, "dangling escape in {line}");
     }
+}
+
+/// Datagrams the dropped lines stand for.
+fn drops_in(lines: &[String]) -> u64 {
+    lines
+        .iter()
+        .filter(|l| l.contains("decision=dropped"))
+        .map(|l| {
+            l.split_once(" more dropped: ").map_or(1, |(head, _)| {
+                head.rsplit('"').next().unwrap().parse().unwrap()
+            })
+        })
+        .sum()
+}
+
+fn dropped(peer: impl Into<String>, reason: &str) -> Record {
+    Record::new(Protocol::Tftp, peer, Decision::Dropped, reason)
+}
+
+#[test]
+fn repeated_drops_are_summed_once_a_second_and_none_goes_uncounted() {
+    let (log, clock) = mem(HexCapture::Off);
+    for port in 0..1000 {
+        log.log(&dropped(format!("192.0.2.7:{port}"), "rate limited"));
+    }
+    log.log(&dropped("192.0.2.8:1", "rate limited"));
+    log.log(&dropped("192.0.2.7:1", "malformed"));
+    assert_eq!(log.lines().len(), 3, "one line per source and reason");
+    clock.advance(999);
+    log.flush();
+    assert_eq!(log.lines().len(), 3, "the window has not ended");
+    clock.advance(1);
+    log.flush();
+    let lines = log.lines();
+    assert_eq!(lines.len(), 4);
+    assert!(
+        lines[3].contains("peer=\"192.0.2.7\"")
+            && lines[3].ends_with("reason=\"999 more dropped: rate limited\""),
+        "{}",
+        lines[3]
+    );
+    assert_eq!(drops_in(&lines), 1002);
+    // The next window starts again with a line of its own.
+    log.log(&dropped("192.0.2.7:1", "rate limited"));
+    assert_eq!(log.lines().len(), 5);
+}
+
+#[test]
+fn drops_from_more_sources_than_are_tracked_are_still_counted() {
+    let (log, _) = mem(HexCapture::Off);
+    for n in 0..10_000 {
+        log.log(&dropped(
+            format!("10.0.{}.{}:9", n / 256, n % 256),
+            "rate limited",
+        ));
+    }
+    assert_eq!(log.lines().len(), DROP_KINDS);
+    log.flush_all();
+    let lines = log.lines();
+    assert_eq!(lines.len(), DROP_KINDS + 1);
+    assert!(lines[DROP_KINDS].contains("more dropped: from other sources"));
+    assert_eq!(drops_in(&lines), 10_000);
+}
+
+#[test]
+fn only_drops_are_summed_and_a_held_back_drop_is_not_captured() {
+    let (log, _) = mem(HexCapture::On);
+    for _ in 0..3 {
+        log.log_packet(
+            &Record::new(Protocol::Tftp, "p", Decision::Served, "r"),
+            Direction::In,
+            &[1],
+            "s",
+        );
+    }
+    assert_eq!(log.lines().len(), 6);
+    for _ in 0..3 {
+        log.log_packet(&dropped("p", "junk"), Direction::In, &[2], "s");
+    }
+    assert_eq!(log.lines().len(), 8, "one drop line and its packet");
+}
+
+#[test]
+fn dropping_the_log_reports_what_was_still_being_counted() {
+    let dir = scratch("drop-counts");
+    let path = dir.join("pxe.log");
+    let log = PacketLog::new(Arc::new(ManualClock::new(T0)), HexCapture::Off)
+        .with_file(&path)
+        .unwrap();
+    for _ in 0..5 {
+        log.log(&dropped("p", "junk"));
+    }
+    drop(log);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("4 more dropped: junk"), "{text}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn capped(path: &std::path::Path) -> PacketLog {
+    PacketLog::new(Arc::new(ManualClock::new(T0)), HexCapture::Off)
+        .with_max_file_bytes(MIN_MAX_FILE_BYTES)
+        .with_file(path)
+        .unwrap()
+}
+
+fn served(log: &PacketLog, n: u32) {
+    log.log(&Record::new(
+        Protocol::Tftp,
+        "p",
+        Decision::Served,
+        format!("file {n}"),
+    ));
+}
+
+#[test]
+fn the_log_file_is_rotated_once_past_its_cap() {
+    let dir = scratch("cap");
+    let path = dir.join("pxe.log");
+    let log = capped(&path);
+    for n in 0..1000 {
+        served(&log, n);
+    }
+    log.flush();
+    assert_eq!(log.write_errors(), 0);
+    for name in ["pxe.log", "pxe.log.1"] {
+        let len = fs::metadata(dir.join(name)).unwrap().len();
+        assert!(len <= MIN_MAX_FILE_BYTES, "{name} is {len} bytes");
+    }
+    assert!(fs::read_to_string(&path).unwrap().contains("file 999"));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_log_that_cannot_be_rotated_stops_with_a_notice() {
+    let dir = scratch("stuck");
+    let path = dir.join("pxe.log");
+    // Something that cannot be replaced sits where the previous file would go.
+    fs::create_dir_all(dir.join("pxe.log.1").join("occupied")).unwrap();
+    let log = capped(&path);
+    for n in 0..1000 {
+        served(&log, n);
+    }
+    log.flush();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.len() as u64 <= MIN_MAX_FILE_BYTES + 200,
+        "{}",
+        text.len()
+    );
+    assert!(text.lines().last().unwrap().contains("log full"), "{text}");
+    assert_eq!(text.matches("log full").count(), 1);
+    assert!(log.write_errors() > 0, "lost lines are counted");
+    fs::remove_dir_all(dir).unwrap();
 }

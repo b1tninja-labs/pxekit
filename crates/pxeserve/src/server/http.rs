@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use crate::files::DirFiles;
 use pxekit_http::Session;
 
-use super::common::{POLL, Shared, transient};
+use super::common::{POLL, Shared, stream_retry, transient};
 use super::files::HttpFiles;
-use crate::limits::{Gate, Permit, RateLimiter};
+use crate::limits::{Gate, PeerPermit, Permit, RateLimiter};
 use crate::logging::{Decision, Protocol, Record};
 
 const REFUSAL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n";
@@ -80,6 +80,15 @@ impl Listener {
             self.log(peer, Decision::Dropped, "rate limited");
             return;
         }
+        let Some(peer_permit) = self.shared.http_peers.acquire(peer.ip()) else {
+            self.log(
+                peer,
+                Decision::Refused,
+                "connection cap for this address reached",
+            );
+            self.refuse(stream);
+            return;
+        };
         let Some(permit) = self.gate.acquire() else {
             self.log(peer, Decision::Refused, "connection cap reached");
             self.refuse(stream);
@@ -91,7 +100,9 @@ impl Listener {
             cfg: self.session_cfg,
             stream,
             peer,
+            opened: Instant::now(),
             _permit: permit,
+            _peer_permit: peer_permit,
         };
         if let Err(e) = self
             .shared
@@ -112,7 +123,9 @@ struct Connection {
     cfg: pxekit_http::Config,
     stream: TcpStream,
     peer: SocketAddr,
+    opened: Instant,
     _permit: Permit,
+    _peer_permit: PeerPermit,
 }
 
 /// How a connection ended other than by an orderly close.
@@ -122,6 +135,8 @@ enum End {
     /// A request head that did not finish within the idle time, however steadily it trickled in.
     SlowHead,
     TotalTime,
+    /// The connection is older than the lifetime cap, however busy.
+    Lifetime,
     Io(io::Error),
 }
 
@@ -132,6 +147,13 @@ impl End {
             Self::Idle => "idle timeout".to_owned(),
             Self::SlowHead => "request head too slow".to_owned(),
             Self::TotalTime => "total transfer time exceeded".to_owned(),
+            Self::Lifetime => "connection lifetime exceeded".to_owned(),
+            Self::Io(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                "connection reset by peer".to_owned()
+            }
+            Self::Io(e) if e.kind() == io::ErrorKind::ConnectionAborted => {
+                "connection aborted".to_owned()
+            }
             Self::Io(e) => format!("connection error: {e}"),
         }
     }
@@ -159,10 +181,13 @@ impl Connection {
             if self.shared.stopping() {
                 break Some(End::Shutdown);
             }
+            if self.outlived() {
+                break Some(End::Lifetime);
+            }
             let n = match (&self.stream).read(&mut inbuf) {
                 Ok(0) => break None,
                 Ok(n) => n,
-                Err(e) if transient(&e) => {
+                Err(e) if stream_retry(&e) => {
                     if last_progress.elapsed() > self.shared.limits.idle_timeout {
                         break Some(End::Idle);
                     }
@@ -247,17 +272,24 @@ impl Connection {
         Ok(())
     }
 
-    /// `write_all` that notices shutdown and a peer that stopped reading.
+    fn outlived(&self) -> bool {
+        self.opened.elapsed() > self.shared.limits.http_connection_time
+    }
+
+    /// `write_all` that notices shutdown, the lifetime cap and a peer that stopped reading.
     fn write_all(&self, mut data: &[u8]) -> Result<(), End> {
         let mut stalled = Instant::now();
         while !data.is_empty() {
+            if self.outlived() {
+                return Err(End::Lifetime);
+            }
             match (&self.stream).write(data) {
                 Ok(0) => return Err(End::Io(io::Error::from(io::ErrorKind::WriteZero))),
                 Ok(n) => {
                     data = &data[n..];
                     stalled = Instant::now();
                 }
-                Err(e) if transient(&e) => {
+                Err(e) if stream_retry(&e) => {
                     if self.shared.stopping() {
                         return Err(End::Shutdown);
                     }
