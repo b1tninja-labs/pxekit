@@ -105,9 +105,11 @@ fn print_config_line(config: &Config) -> ExitCode {
     write_identity(&mut s, config);
     let _ = write!(
         s,
-        ",\"ports\":{},\"allow_wildcard\":{},\"arch\":{},\"http_boot\":{},\"limits\":{},\"log_file\":{},\"stop_file\":{}}}",
+        ",\"ports\":{},\"allow_wildcard\":{},\"broadcast_listen\":{},\"relays\":{},\"arch\":{},\"http_boot\":{},\"limits\":{},\"log_file\":{},\"stop_file\":{}}}",
         configured_ports(config),
         config.allow_wildcard,
+        config.broadcast_listen,
+        strings(&config.relays),
         object(
             config
                 .boot_files
@@ -134,16 +136,11 @@ fn write_identity(s: &mut String, config: &Config) {
         Mode::ProxyDhcp => "proxydhcp",
         Mode::Dhcp { .. } => "dhcp",
     };
-    let binds = config
-        .binds
-        .iter()
-        .map(|b| jstr(&b.to_string()))
-        .collect::<Vec<_>>()
-        .join(",");
     let _ = write!(
         s,
-        "\"mode\":{},\"binds\":[{binds}],\"root\":{},\"switch\":{}",
+        "\"mode\":{},\"binds\":{},\"root\":{},\"switch\":{}",
         jstr(mode),
+        strings(&config.binds),
         jstr(&config.root.display().to_string()),
         config
             .switch
@@ -155,8 +152,8 @@ fn write_identity(s: &mut String, config: &Config) {
 fn configured_ports(config: &Config) -> String {
     let p = &config.ports;
     format!(
-        "{{\"dhcp\":{},\"dhcp_client\":{},\"tftp\":{},\"proxy\":{},\"http\":{}}}",
-        p.dhcp, p.dhcp_client, p.tftp, p.proxy, p.http
+        "{{\"dhcp\":{},\"dhcp_client\":{},\"tftp\":{},\"proxy\":{},\"http\":{},\"dhcp6\":{}}}",
+        p.dhcp, p.dhcp_client, p.tftp, p.proxy, p.http, p.dhcp6
     )
 }
 
@@ -170,24 +167,23 @@ fn ready_line(config: &Config, addrs: &BoundAddrs, stop_file: Option<&Path>) -> 
         v.first()
             .map_or_else(|| "null".to_owned(), |a| a.port().to_string())
     };
-    let list = |v: &[std::net::SocketAddr]| {
-        let items: Vec<String> = v.iter().map(|a| jstr(&a.to_string())).collect();
-        format!("[{}]", items.join(","))
-    };
     let mut s = String::from("{\"event\":\"ready\",");
     write_identity(&mut s, config);
     let _ = write!(
         s,
-        ",\"ports\":{{\"dhcp\":{},\"dhcp_client\":{},\"tftp\":{},\"proxy\":{},\"http\":{}}},\"bound\":{{\"dhcp\":{},\"proxy\":{},\"tftp\":{},\"http\":{}}},\"log_file\":{},\"stop_file\":{},\"pid\":{}}}",
+        ",\"ports\":{{\"dhcp\":{},\"dhcp_client\":{},\"tftp\":{},\"proxy\":{},\"http\":{},\"dhcp6\":{}}},\"bound\":{{\"dhcp\":{},\"dhcp_broadcast\":{},\"proxy\":{},\"tftp\":{},\"http\":{},\"dhcp6\":{}}},\"log_file\":{},\"stop_file\":{},\"pid\":{}}}",
         first(&addrs.dhcp),
         config.ports.dhcp_client,
         first(&addrs.tftp),
         first(&addrs.proxy),
         first(&addrs.http),
-        list(&addrs.dhcp),
-        list(&addrs.proxy),
-        list(&addrs.tftp),
-        list(&addrs.http),
+        first(&addrs.dhcp6),
+        strings(&addrs.dhcp),
+        strings(&addrs.dhcp_broadcast),
+        strings(&addrs.proxy),
+        strings(&addrs.tftp),
+        strings(&addrs.http),
+        strings(&addrs.dhcp6),
         opt_path(config.log_file.as_deref()),
         opt_path(stop_file),
         std::process::id(),
@@ -221,6 +217,12 @@ fn jstr(text: &str) -> String {
 /// A path as a JSON string, or `null`. A path that is not valid Unicode is written lossily.
 fn opt_path(path: Option<&Path>) -> String {
     path.map_or_else(|| "null".to_owned(), |p| jstr(&p.display().to_string()))
+}
+
+/// A JSON array of strings, one per item as it is displayed.
+fn strings<T: std::fmt::Display>(items: &[T]) -> String {
+    let items: Vec<String> = items.iter().map(|i| jstr(&i.to_string())).collect();
+    format!("[{}]", items.join(","))
 }
 
 /// A JSON object from keys and values that are already JSON text (keys are escaped here).

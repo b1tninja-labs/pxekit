@@ -83,7 +83,7 @@ A DISCOVER is sent to 255.255.255.255. Windows delivers it to the socket bound t
 
 With it, a second, receive-only socket is bound to 255.255.255.255 on the DHCP port. This is wider than `--bind`:
 
-- It receives from **every** interface of the host. `std` cannot tie a socket to an interface. A warning is printed at start, also with `--quiet`.
+- It receives from **every** interface of the host. `std` cannot tie a socket to an interface. A warning is printed at start, also with `--quiet`. The `ready` line lists the socket under `bound.dhcp_broadcast`.
 - Replies leave only by the interface that has the `--bind` address. The socket takes only messages with `ciaddr` and `giaddr` zero, so every reply to them is a broadcast, which Linux sends by the interface of the address it is sent from, whatever the default route is.
 - A client on another network is still read and logged. It gets no reply on its own network, but the reply is broadcast on yours, and in full DHCP mode each new hardware address holds a pool address for 60 seconds. On a host with other networks, firewall UDP 67 on them.
 - A broadcast REQUEST from a rebinding client (`ciaddr` set, RFC 2131 4.3.2) is dropped. Renewal by unicast is answered as before.
@@ -149,7 +149,7 @@ Why there is no Ctrl-C handler: the Rust standard library has no signal API, ins
 
 ## Output
 
-Standard output carries JSON lines only (see `docs/hyperward-contract.md`): `config` (from `--print-config`), `ready`, `stopped`, `error`. Standard error carries the human text: the plan, notes (for example a bind address that got no DHCP responder), the full-DHCP warning and one decision line per packet, unless `--quiet`. A caller that pipes standard error must drain it, or the process blocks when the pipe fills; redirect it to a file or pass `--quiet`. `--help` is the only non-JSON output on standard output.
+Standard output carries JSON lines only (see `docs/hyperward-contract.md`): `config` (from `--print-config`), `ready`, `stopped`, `error`. `config` lists the configured ports (with `dhcp6`), `broadcast_listen` and `relays`; `ready` lists the sockets actually bound (with `dhcp6` and `dhcp_broadcast`). Standard error carries the human text: the plan, notes (for example a bind address that got no DHCP responder), the full-DHCP warning and one decision line per packet, unless `--quiet`. A caller that pipes standard error must drain it, or the process blocks when the pipe fills; redirect it to a file or pass `--quiet`. `--help` is the only non-JSON output on standard output.
 
 Exit codes: 0 clean stop (or `--print-config`, or `--help`); 1 forced exit by a second stop request; 2 usage or configuration error, an unopenable log, or a stale stop file; 3 a socket could not be bound.
 
