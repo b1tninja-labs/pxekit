@@ -24,7 +24,7 @@
 //! | `rate_burst` | 20 | per-peer token bucket size |
 //! | `rate_per_sec` | 10 | per-peer refill, tokens per second (0 = never refills) |
 //! | `rate_table_entries` | 1024 | peers tracked by the rate limiter |
-//! | `unaddressed_burst` | 16 | DHCP requests from clients that have no address yet, all of them together: token bucket size |
+//! | `unaddressed_burst` | 16 | full DHCP only: requests from clients that have no address yet, all of them together: token bucket size |
 //! | `unaddressed_per_sec` | 1 | refill of that bucket, tokens per second (0 = never refills) |
 //! | `max_tftp_transfers_per_ip` | 4 | concurrent TFTP transfers for one source address |
 //! | `max_http_connections_per_ip` | 4 | concurrent HTTP connections for one source address |

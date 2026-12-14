@@ -234,7 +234,10 @@ impl Responder {
             );
             return;
         }
-        if unaddressed_key(*src.ip(), &msg).is_some_and(|k| !self.unaddressed.allow(k)) {
+        // The shared bucket protects the address pool, so it applies only to a server that has one.
+        if unaddressed_key(*src.ip(), &msg)
+            .is_some_and(|k| self.core().assigns_addresses() && !self.unaddressed.allow(k))
+        {
             self.drop_in(src, "rate limited: all clients without an address", data);
             return;
         }

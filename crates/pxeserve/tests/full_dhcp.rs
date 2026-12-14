@@ -847,6 +847,31 @@ fn rotating_the_hardware_address_cannot_empty_the_pool() {
     assert!(rig.lines_with("all clients without an address") >= 1);
 }
 
+#[test]
+fn proxydhcp_has_no_pool_so_clients_without_an_address_share_no_cap() {
+    let tree = Tree::new();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut config = tree.config();
+    config.mode = Mode::ProxyDhcp;
+    config.ports.dhcp_client = client.local_addr().unwrap().port();
+    let limits = roomy()
+        .with_unaddressed_burst(4)
+        .with_unaddressed_per_sec(0);
+    let server = Server::start(&config, memory_log(), limits).unwrap();
+    let mut buf = [0u8; 2000];
+    for n in 1..=12 {
+        client
+            .send_to(
+                &msg(MessageType::Discover, n, Some(0)).encode(1500).unwrap(),
+                server.addrs().dhcp[0],
+            )
+            .unwrap();
+        let (len, _) = recv_within(&client, &mut buf, WAIT).expect("an offer for every client");
+        let offer = Message::decode(&buf[..len]).unwrap();
+        assert_eq!(offer.message_type(), Some(MessageType::Offer));
+    }
+}
+
 // ============================================================ the guard
 
 fn raw(tree: &Tree, extra: &str) -> RawConfig {
