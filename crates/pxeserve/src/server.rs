@@ -36,8 +36,13 @@
 //!   group on the interface and link-local binds carry it as their scope id. Reception on a real
 //!   Hyper-V switch is unverified, and a socket bound to a unicast address hears the group only
 //!   where the operating system delivers it (Windows does; this was not tried on Linux).
-//! * On Linux a broadcast reply leaves by the interface the routing table picks, not
-//!   necessarily the one bound; Windows uses the bound address. Untested on both.
+//! * Linux does not give a socket bound to a unicast address the datagrams sent to
+//!   255.255.255.255, where a DISCOVER goes (Windows does). [`Config::broadcast_listen`] adds a
+//!   receive socket on that address. `std` cannot tie it to an interface, so it hears every
+//!   interface; it takes only messages with `ciaddr` and `giaddr` zero, whose replies are all
+//!   limited broadcasts. Linux sends those, from a socket bound to an address, by that address's
+//!   interface. A broadcast REQUEST from a rebinding client (`ciaddr` set) is therefore not heard.
+//!   On Windows the interface a broadcast reply takes has not been tested.
 
 mod common;
 mod dhcp;
@@ -49,7 +54,7 @@ mod tftp;
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{io, thread};
@@ -100,6 +105,8 @@ impl Default for ServerOptions {
 pub struct BoundAddrs {
     /// DHCP sockets (port 67 by default).
     pub dhcp: Vec<SocketAddr>,
+    /// Receive-only DHCP broadcast sockets: Linux with [`Config::broadcast_listen`] only.
+    pub dhcp_broadcast: Vec<SocketAddr>,
     /// `ProxyDHCP` boot-server sockets (port 4011 by default); empty in full DHCP mode.
     pub proxy: Vec<SocketAddr>,
     /// `DHCPv6` sockets (port 547 by default), one per specific IPv6 bind address.
@@ -128,7 +135,8 @@ pub struct Server;
 impl Server {
     /// Bind the configured addresses and start serving.
     ///
-    /// Nothing is bound before this call and nothing outside `config.binds` is ever bound. Every
+    /// Nothing is bound before this call and nothing outside `config.binds` is ever bound, except
+    /// 255.255.255.255 on the DHCP port under [`Config::broadcast_listen`]. Every
     /// socket is bound before any thread starts, so a failure leaves nothing running.
     ///
     /// # Errors
@@ -174,7 +182,8 @@ impl Server {
 struct Plan {
     addrs: BoundAddrs,
     notes: Vec<String>,
-    dhcp: Vec<(Ipv4Addr, UdpSocket)>,
+    /// The DHCP socket of an address and, on Linux when asked for, its broadcast receive socket.
+    dhcp: Vec<(Ipv4Addr, UdpSocket, Option<UdpSocket>)>,
     proxy: Vec<(Ipv4Addr, UdpSocket)>,
     dhcp6: Vec<(Ipv6Addr, UdpSocket)>,
     tftp: Vec<UdpSocket>,
@@ -237,8 +246,23 @@ impl Plan {
             match ip {
                 IpAddr::V4(v4) if !v4.is_unspecified() => {
                     let d = bind_udp("DHCP", ip, ports.dhcp, true, None)?;
-                    plan.addrs.dhcp.push(d.local_addr()?);
-                    plan.dhcp.push((v4, d));
+                    let local = d.local_addr()?;
+                    plan.addrs.dhcp.push(local);
+                    let mut broadcast = None;
+                    if cfg!(target_os = "linux") {
+                        if config.broadcast_listen {
+                            let all = IpAddr::V4(Ipv4Addr::BROADCAST);
+                            let b = bind_udp("DHCP broadcast", all, local.port(), false, None)?;
+                            plan.addrs.dhcp_broadcast.push(b.local_addr()?);
+                            broadcast = Some(b);
+                        } else {
+                            plan.notes.push(format!(
+                                "DHCP on {ip} will not hear broadcasts (DHCPDISCOVER) on Linux \
+                                 without --broadcast-listen"
+                            ));
+                        }
+                    }
+                    plan.dhcp.push((v4, d, broadcast));
                     if proxy_mode {
                         let p = bind_udp("ProxyDHCP boot server", ip, ports.proxy, true, None)?;
                         plan.addrs.proxy.push(p.local_addr()?);
@@ -316,6 +340,67 @@ fn derive_pool(server: Ipv4Addr, max_leases: usize) -> PoolConfig {
     }
 }
 
+/// The `DHCPv4` responders: one per bound socket, and one more per broadcast socket.
+fn dhcp_responders(
+    shared: &Arc<Shared>,
+    dhcp: Vec<(Ipv4Addr, UdpSocket, Option<UdpSocket>)>,
+    proxy: Vec<(Ipv4Addr, UdpSocket)>,
+    config: &Config,
+    options: &ServerOptions,
+    limiter: &Arc<RateLimiter>,
+) -> io::Result<Vec<dhcp::Responder>> {
+    let table = dhcp::boot_table(config);
+    let answer_http = !config.http_boot_urls.is_empty();
+    let new_core = |ip: Ipv4Addr| -> io::Result<dhcp_core::Server> {
+        let mode = match &config.mode {
+            Mode::ProxyDhcp => dhcp_core::Mode::Proxy(ProxyConfig {
+                answer_http,
+                menu: None,
+            }),
+            Mode::Dhcp { .. } => dhcp_core::Mode::Full(
+                options
+                    .pool
+                    .clone()
+                    .unwrap_or_else(|| derive_pool(ip, shared.limits.max_leases)),
+            ),
+        };
+        dhcp_core::Server::new(dhcp_core::ServerConfig {
+            server_ip: ip,
+            next_server: ip,
+            mode,
+            boot: table.clone(),
+            max_reply_len: 1472,
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+    };
+    let mut responders = Vec::new();
+    let proxy = proxy
+        .into_iter()
+        .map(|(ip, socket)| (dhcp_core::PROXY_PORT, ip, socket, None));
+    let main = dhcp
+        .into_iter()
+        .map(|(ip, socket, b)| (dhcp::DHCP_SERVER_PORT, ip, socket, b));
+    for (logical_port, ip, socket, broadcast) in main.chain(proxy) {
+        let core = Arc::new(Mutex::new(new_core(ip)?));
+        let responder = |socket, broadcast_rx| dhcp::Responder {
+            shared: Arc::clone(shared),
+            socket,
+            broadcast_rx,
+            core: Arc::clone(&core),
+            logical_port,
+            client_port: config.ports.dhcp_client,
+            limiter: Arc::clone(limiter),
+        };
+        // The broadcast socket only receives: its replies leave by the bound socket, and it
+        // shares that socket's lease table.
+        if let Some(rx) = broadcast {
+            responders.push(responder(socket.try_clone()?, Some(rx)));
+        }
+        responders.push(responder(socket, None));
+    }
+    Ok(responders)
+}
+
 /// A server that is serving. Dropping it shuts it down.
 pub struct RunningServer {
     shared: Arc<Shared>,
@@ -340,46 +425,14 @@ impl RunningServer {
         let dhcp_limiter = Arc::new(RateLimiter::from_limits(Arc::clone(&options.clock), limits));
         let tftp_limiter = Arc::new(RateLimiter::from_limits(Arc::clone(&options.clock), limits));
         let http_limiter = Arc::new(RateLimiter::from_limits(Arc::clone(&options.clock), limits));
-        let table = dhcp::boot_table(config);
-        let answer_http = !config.http_boot_urls.is_empty();
-        let new_core = |ip: Ipv4Addr| -> io::Result<dhcp_core::Server> {
-            let mode = match &config.mode {
-                Mode::ProxyDhcp => dhcp_core::Mode::Proxy(ProxyConfig {
-                    answer_http,
-                    menu: None,
-                }),
-                Mode::Dhcp { .. } => dhcp_core::Mode::Full(
-                    options
-                        .pool
-                        .clone()
-                        .unwrap_or_else(|| derive_pool(ip, limits.max_leases)),
-                ),
-            };
-            dhcp_core::Server::new(dhcp_core::ServerConfig {
-                server_ip: ip,
-                next_server: ip,
-                mode,
-                boot: table.clone(),
-                max_reply_len: 1472,
-            })
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
-        };
-        let mut responders = Vec::new();
-        for (logical, sockets) in [
-            (dhcp::DHCP_SERVER_PORT, plan.dhcp),
-            (dhcp_core::PROXY_PORT, plan.proxy),
-        ] {
-            for (ip, socket) in sockets {
-                responders.push(dhcp::Responder {
-                    shared: Arc::clone(&shared),
-                    socket,
-                    core: new_core(ip)?,
-                    logical_port: logical,
-                    client_port: config.ports.dhcp_client,
-                    limiter: Arc::clone(&dhcp_limiter),
-                });
-            }
-        }
+        let responders = dhcp_responders(
+            &shared,
+            plan.dhcp,
+            plan.proxy,
+            config,
+            options,
+            &dhcp_limiter,
+        )?;
         let dhcp6_limiter = Arc::new(RateLimiter::from_limits(Arc::clone(&options.clock), limits));
         for (ip, socket) in plan.dhcp6 {
             let r = dhcp6::Responder::new(

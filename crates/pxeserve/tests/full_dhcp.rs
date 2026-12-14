@@ -68,6 +68,7 @@ impl Tree {
         Config {
             binds: vec![LOCAL],
             allow_wildcard: false,
+            broadcast_listen: false,
             mode: Mode::Dhcp {
                 switch: "labswitch".to_owned(),
             },
@@ -917,4 +918,174 @@ fn proxydhcp_responders_never_answer_a_discover_with_a_yiaddr() {
         .unwrap();
     client.set_read_timeout(Some(SILENCE)).unwrap();
     assert!(client.recv_from(&mut buf).is_err());
+}
+
+// ============================================================ limited broadcast
+
+/// What `srv.bind` leaves deaf on Linux: a DISCOVER sent to 255.255.255.255. The client's two
+/// sockets stay on this host: the sender is bound to 127.0.0.1, so Linux sends by loopback.
+#[cfg(target_os = "linux")]
+mod linux_broadcast {
+    use pxeserve::server::BoundAddrs;
+
+    use super::*;
+
+    /// A rig, the socket that broadcasts to it, and what the server said it bound and noted.
+    struct Broadcast {
+        rig: Rig,
+        sender: UdpSocket,
+        addrs: BoundAddrs,
+        notes: Vec<String>,
+    }
+
+    fn start(listen: bool, mode: Option<Mode>) -> Broadcast {
+        let tree = Tree::new();
+        let client = UdpSocket::bind("0.0.0.0:0").unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        let mut config = tree.config();
+        config.ports.dhcp_client = client.local_addr().unwrap().port();
+        config.broadcast_listen = listen;
+        if let Some(mode) = mode {
+            config.mode = mode;
+        }
+        let log = memory_log();
+        let options = ServerOptions {
+            pool: Some(pool(50, 52)),
+            ..ServerOptions::default()
+        };
+        let server = Server::start_with(&config, Arc::clone(&log), roomy(), &options).unwrap();
+        let target = server.addrs().dhcp[0];
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.set_broadcast(true).unwrap();
+        let (addrs, notes) = (server.addrs().clone(), server.notes().to_vec());
+        let rig = Rig {
+            _server: server,
+            log,
+            client,
+            target,
+            _tree: tree,
+        };
+        Broadcast {
+            rig,
+            sender,
+            addrs,
+            notes,
+        }
+    }
+
+    fn broadcast(rig: &Rig, sender: &UdpSocket, n: u8) {
+        let mut d = msg(MessageType::Discover, n, Some(0));
+        d.ciaddr = Ipv4Addr::UNSPECIFIED;
+        sender
+            .send_to(
+                &d.encode(1500).unwrap(),
+                (Ipv4Addr::BROADCAST, rig.target.port()),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_broadcast_discover_is_offered_and_shares_the_lease_table() {
+        let Broadcast {
+            rig, sender, addrs, ..
+        } = start(true, None);
+        assert_eq!(
+            addrs.dhcp_broadcast,
+            [SocketAddr::from((Ipv4Addr::BROADCAST, rig.target.port()))]
+        );
+        broadcast(&rig, &sender, 1);
+        let offer = rig.recv();
+        assert_eq!(offer.message_type(), Some(MessageType::Offer));
+        assert!(in_pool(offer.yiaddr, 50, 52));
+        // The REQUEST goes to the bound address, and finds the offer made on the other socket.
+        let ack = rig.select(1, Some(0), &offer);
+        assert_eq!(ack.message_type(), Some(MessageType::Ack));
+        assert_eq!(ack.yiaddr, offer.yiaddr);
+        // One datagram, one answer: the bound socket did not hear the broadcast too.
+        assert_eq!(rig.lines_with("OFFER to"), 1);
+    }
+
+    #[test]
+    fn a_broadcast_discover_is_offered_boot_information_in_proxydhcp_mode() {
+        let Broadcast {
+            rig, sender, addrs, ..
+        } = start(true, Some(Mode::ProxyDhcp));
+        broadcast(&rig, &sender, 1);
+        let offer = rig.recv();
+        assert_eq!(offer.message_type(), Some(MessageType::Offer));
+        assert_eq!(offer.yiaddr, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(text(&offer, code::BOOTFILE_NAME), "pxelinux.0");
+        assert_eq!(addrs.dhcp_broadcast.len(), 1);
+    }
+
+    #[test]
+    fn without_broadcast_listen_nothing_listens_on_the_broadcast_address() {
+        let Broadcast {
+            rig,
+            sender,
+            addrs,
+            notes,
+        } = start(false, None);
+        assert_eq!(addrs.dhcp_broadcast, []);
+        assert!(
+            notes.iter().any(|n| n.contains("--broadcast-listen")),
+            "{notes:?}"
+        );
+        broadcast(&rig, &sender, 1);
+        // A unicast DISCOVER sent afterwards is answered; the broadcast one never arrived.
+        rig.discover(2, None);
+        assert_eq!(rig.lines_with("0x00001001"), 0);
+    }
+
+    #[test]
+    fn a_taken_broadcast_port_stops_the_start() {
+        let tree = Tree::new();
+        let holder = UdpSocket::bind("255.255.255.255:0").unwrap();
+        let mut config = tree.config();
+        config.broadcast_listen = true;
+        config.ports.dhcp = holder.local_addr().unwrap().port();
+        let e = Server::start(&config, memory_log(), roomy())
+            .err()
+            .expect("the start fails")
+            .to_string();
+        assert!(e.contains("DHCP broadcast"), "{e}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn broadcast_listen_opens_no_socket_off_linux() {
+    let tree = Tree::new();
+    let mut config = tree.config();
+    config.broadcast_listen = true;
+    let server = Server::start(&config, memory_log(), roomy()).unwrap();
+    assert_eq!(server.addrs().dhcp.len(), 1);
+    assert_eq!(server.addrs().dhcp_broadcast, Vec::<SocketAddr>::new());
+    assert!(
+        !server.notes().iter().any(|n| n.contains("broadcast")),
+        "{:?}",
+        server.notes()
+    );
+    assert!(config.broadcast_warning().unwrap().contains("no effect"));
+}
+
+#[test]
+fn broadcast_listen_needs_exactly_one_specific_ipv4_bind() {
+    let tree = Tree::new();
+    let check = |binds: &[&str]| {
+        let mut r = raw(&tree, "allow_wildcard = true\nbroadcast_listen = true\n");
+        r.bind = binds.iter().map(|b| (*b).to_owned()).collect();
+        r.validate()
+    };
+    for bad in [&["127.0.0.1", "127.0.0.2"][..], &["0.0.0.0"], &["::1"]] {
+        let e = check(bad).unwrap_err().to_string();
+        assert!(e.contains("broadcast_listen"), "{bad:?}: {e}");
+    }
+    let config = check(&["127.0.0.1", "::1"]).unwrap();
+    assert!(config.broadcast_listen);
+    assert!(config.broadcast_warning().is_some());
+    assert!(config.startup_message().contains("broadcast listen: on"));
+    let off = raw(&tree, "").validate().unwrap();
+    assert!(!off.broadcast_listen);
+    assert_eq!(off.broadcast_warning(), None);
 }

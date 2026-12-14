@@ -104,6 +104,8 @@ usage: pxeserve [--config FILE] --bind IP [--bind IP ...] --root DIR [options]
 addresses (nothing is bound unless named):
   --bind IP                     bind this interface address (repeatable)
   --allow-wildcard              permit 0.0.0.0 or :: as a bind address
+  --broadcast-listen            Linux: also hear DHCP broadcasts (from every interface; replies
+                                still leave only by the bound one). Needs one IPv4 --bind
   --interface N                 IPv6 interface index (ifIndex): DHCPv6 joins ff02::1:2 on it and
                                 fe80:: binds take it as scope id (see docs/running.md)
 
@@ -186,7 +188,10 @@ where
             None => (body, None),
         };
         let option = format!("--{name}");
-        if matches!(name, "allow-wildcard" | "print-config" | "quiet") {
+        if matches!(
+            name,
+            "allow-wildcard" | "broadcast-listen" | "print-config" | "quiet"
+        ) {
             if inline.is_some() {
                 return Err(CliError::UnexpectedValue(option));
             }
@@ -194,6 +199,11 @@ where
                 "allow-wildcard" => inv
                     .overrides
                     .allow_wildcard
+                    .replace("true".to_owned())
+                    .is_some(),
+                "broadcast-listen" => inv
+                    .overrides
+                    .broadcast_listen
                     .replace("true".to_owned())
                     .is_some(),
                 "print-config" => std::mem::replace(&mut inv.print_config, true),

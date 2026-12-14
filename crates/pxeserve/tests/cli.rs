@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pxeserve::cli::{CliError, Command, Invocation, parse, usage};
-use pxeserve::config::{ConfigError, DHCP_ACK_TEXT, Mode};
+use pxeserve::config::{
+    RawConfig, {ConfigError, DHCP_ACK_TEXT, Mode},
+};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -257,4 +259,14 @@ fn interface_flag_is_validated_with_the_file_and_overrides_it() {
         .into_config()
         .unwrap_err();
     assert!(e.to_string().contains("`interface`"), "{e}");
+}
+
+#[test]
+fn broadcast_listen_is_a_flag_and_a_file_key() {
+    let a = run(&["--broadcast-listen"]);
+    assert_eq!(a.overrides.broadcast_listen.as_deref(), Some("true"));
+    assert!(usage().contains("--broadcast-listen"));
+    let mut file = RawConfig::parse("broadcast_listen = false\n", "test").unwrap();
+    file.merge(a.overrides);
+    assert_eq!(file.broadcast_listen.as_deref(), Some("true"));
 }

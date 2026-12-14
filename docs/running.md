@@ -18,6 +18,7 @@ At least `--bind` and `--root` are needed. Nothing is bound unless named: with n
 | `--bind IP` | Interface address to bind; repeatable. A name is not accepted, only an IP. |
 | `--interface N` | IPv6 interface index (`ifIndex`, a non-zero number, not a name). With it the DHCPv6 responder joins `ff02::1:2` on that interface and a link-local (`fe80::/10`) `--bind` is bound with it as scope id. Needs a specific IPv6 `--bind`; a link-local bind without it is an error naming `interface`. See the IPv6 section below. |
 | `--allow-wildcard` | Permit `0.0.0.0` or `::` as a bind address. A wildcard bind gets TFTP and HTTP but no DHCP responder (the responder must know which address to advertise). Not allowed with full DHCP. |
+| `--broadcast-listen` | Linux only: also receive DHCP sent to 255.255.255.255 (see "DHCP broadcasts on Linux"). Off by default. Needs exactly one IPv4 `--bind`. No effect on Windows. |
 | `--mode proxydhcp\|dhcp` | `proxydhcp` (default) never hands out addresses. `dhcp` answers as the DHCP server. |
 | `--switch NAME` | Free text naming the switch or interface the lab runs on. Required for `--mode dhcp`; shown in the startup text and the JSON lines. |
 | `--i-am-the-only-dhcp-server TEXT` | Required for `--mode dhcp`; `TEXT` must be exactly `no-other-dhcp-server-on-this-switch`. Refused on the command line only, never accepted from a config file. |
@@ -57,7 +58,7 @@ A hand-written `key = value` format with `[section]` headers (owner decision D8:
     [limits]
     max_tftp_transfers = 8
 
-Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `mode`, `switch`, `interface`. Sections: `ports` (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`), `arch`, `http_boot`, `limits`. An unknown key or section is an error that names it. Full DHCP cannot be switched on from a file.
+Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `broadcast_listen`, `mode`, `switch`, `interface`. Sections: `ports` (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`), `arch`, `http_boot`, `limits`. An unknown key or section is an error that names it. Full DHCP cannot be switched on from a file.
 
 Limits (all at least 1 except `rate_per_sec`, at most 1 000 000): `max_tftp_transfers` (16), `max_http_connections` (32), `max_http_head_bytes` (8192), `idle_timeout_secs` (30), `total_transfer_secs` (300), `max_leases` (1024), `rate_burst` (20), `rate_per_sec` (10; 0 never refills), `rate_table_entries` (1024).
 
@@ -68,6 +69,18 @@ What each time limit ends, and what the log says (`crates/pxeserve/tests/server_
 For each `--bind` address the server binds: UDP DHCP (67) on a specific IPv4 address, UDP 4011 (ProxyDHCP mode only), UDP TFTP (69) and TCP HTTP (80). The client port 68 is a destination for replies, not a listener. A bind failure on any one stops the start: every socket is bound before any thread starts, so a failed start leaves nothing running.
 
 A specific IPv6 bind address gets TFTP, HTTP and a stateless DHCPv6 boot-options responder on UDP 547 (`docs/dhcp6-wire.md`); a wildcard `::` gets TFTP and HTTP only. DHCP replies that the core would address to the offered address are sent as broadcasts, because `std` cannot install the ARP entry a unicast needs.
+
+## DHCP broadcasts on Linux
+
+A DISCOVER is sent to 255.255.255.255. Windows delivers it to the socket bound to your `--bind` address; Linux does not, so on Linux neither full DHCP nor the ProxyDHCP responder on port 67 hears it unless you give `--broadcast-listen` (file: `broadcast_listen = true`). Without it a startup note says so.
+
+With it, a second, receive-only socket is bound to 255.255.255.255 on the DHCP port. This is wider than `--bind`:
+
+- It receives from **every** interface of the host. `std` cannot tie a socket to an interface. A warning is printed at start, also with `--quiet`.
+- Replies leave only by the interface that has the `--bind` address. The socket takes only messages with `ciaddr` and `giaddr` zero, so every reply to them is a broadcast, which Linux sends by the interface of the address it is sent from, whatever the default route is.
+- A client on another network is still read and logged. It gets no reply on its own network, but the reply is broadcast on yours, and in full DHCP mode each new hardware address holds a pool address for 60 seconds. On a host with other networks, firewall UDP 67 on them.
+- A broadcast REQUEST from a rebinding client (`ciaddr` set, RFC 2131 4.3.2) is dropped. Renewal by unicast is answered as before.
+- It needs exactly one IPv4 `bind`, and a second program already on 255.255.255.255 or 0.0.0.0 port 67 stops the start.
 
 ## IPv6: interface index, multicast and link-local binds
 
