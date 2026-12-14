@@ -21,7 +21,8 @@
 //!   answers to a bad request are small errors; TFTP DATA only follows a request that the
 //!   session accepted and is paced by the client's ACKs.
 //! * TFTP transfers, HTTP connections, request head size, idle time and total transfer time are
-//!   capped by [`Limits`].
+//!   capped by [`Limits`]; transfers and connections also per source address, an HTTP
+//!   connection also by its age, and an unacknowledged TFTP transfer is sent at most twice.
 //! * File names go through the sandbox of `tftpkit` for both file protocols.
 //!
 //! # Known limits
@@ -548,7 +549,7 @@ impl RunningServer {
         let (j, d) = join_all(self.shared.take_workers(), limit);
         joined += j;
         detached += d;
-        self.shared.log.flush();
+        self.shared.log.flush_all();
         ShutdownReport {
             joined,
             detached,

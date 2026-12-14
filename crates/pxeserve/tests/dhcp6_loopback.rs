@@ -278,6 +278,14 @@ fn solicit_is_advertised_without_addresses() {
     assert_eq!(reply.ia_nas().len(), 0);
 }
 
+/// Datagrams one dropped line stands for.
+fn drops_in(line: &str) -> u64 {
+    line.split_once(" more dropped: ").map_or(1, |(head, _)| {
+        let n = head.rsplit('"').next().unwrap_or("");
+        n.parse().expect("a count")
+    })
+}
+
 #[test]
 fn hostile_datagrams_are_dropped_and_logged_and_the_server_keeps_answering() {
     let Some(r) = rig(roomy()) else { return };
@@ -318,12 +326,15 @@ fn hostile_datagrams_are_dropped_and_logged_and_the_server_keeps_answering() {
         l.contains("oversize datagram (1501 bytes)")
     });
     r.wait_line("malformed drop", |l| l.contains("malformed"));
-    let dropped = r
+    // Repeats are summed into one line; report what is still being counted.
+    r.log.flush_all();
+    let dropped: u64 = r
         .log
         .lines()
         .iter()
-        .filter(|l| l.contains("proto=dhcp6") && l.contains("dropped"))
-        .count();
+        .filter(|l| l.contains("proto=dhcp6") && l.contains("decision=dropped"))
+        .map(|l| drops_in(l))
+        .sum();
     assert!(
         dropped >= 8,
         "{dropped} drops logged:\n{}",

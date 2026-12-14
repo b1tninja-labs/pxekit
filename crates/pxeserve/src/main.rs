@@ -242,7 +242,7 @@ fn run(config: &Config, quiet: bool) -> ExitCode {
             "PXESERVE_STOP_FILE already exists; remove it first",
         );
     }
-    let log = match open_log(config) {
+    let log = match open_log(config, limits.max_log_bytes) {
         Ok(l) => Arc::new(l),
         Err(e) => return fail(EXIT_USAGE, "log", &format!("cannot open the log: {e}")),
     };
@@ -308,8 +308,10 @@ fn run(config: &Config, quiet: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn open_log(config: &Config) -> std::io::Result<PacketLog> {
-    let log = PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory();
+fn open_log(config: &Config, max_bytes: u64) -> std::io::Result<PacketLog> {
+    let log = PacketLog::new(Arc::new(SystemClock), HexCapture::Off)
+        .with_max_file_bytes(max_bytes)
+        .with_memory();
     match &config.log_file {
         Some(path) => log
             .with_file_outside(path, &config.root)

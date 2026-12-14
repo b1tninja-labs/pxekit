@@ -887,3 +887,40 @@ fn full_dhcp_mode_is_reported_and_warns_on_standard_error() {
     assert_eq!(events[0].get("switch").str(), "pxelab");
     assert!(err.contains("FULL DHCP MODE"), "{err}");
 }
+
+#[test]
+fn the_log_size_limit_reaches_the_log_file() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let log = dir.0.join("pxe.log");
+    // Already past one MiB: the first line written must rotate it.
+    fs::write(&log, vec![b'\n'; (1 << 20) + 1]).unwrap();
+    let log_text = log.display().to_string();
+    let mut p = Proc::spawn(
+        &with(
+            base(&dir, &ports),
+            &[
+                "--log-file",
+                &log_text,
+                "--limit",
+                "max_log_mib=1",
+                "--quiet",
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(p.next_event().get("event").str(), "ready");
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let old = dir.0.join("pxe.log.1");
+    let end = Instant::now() + WAIT;
+    while !old.exists() {
+        assert!(Instant::now() < end, "the log was never rotated");
+        sock.send_to(&[0, 4, 0, 0], ("127.0.0.1", ports.tftp))
+            .unwrap();
+        thread::sleep(Duration::from_millis(20));
+    }
+    p.quit();
+    let (code, _, _) = p.finish();
+    assert_eq!(code, 0);
+    assert!(fs::metadata(&log).unwrap().len() < 1 << 20);
+}

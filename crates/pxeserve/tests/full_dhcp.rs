@@ -645,6 +645,8 @@ fn junk_and_truncated_datagrams_are_dropped_and_the_server_keeps_answering() {
     bootp.options.remove(code::MESSAGE_TYPE);
     rig.send(&bootp);
     rig.expect_silence();
+    // Repeats of one reason are summed into one line; report what is still being counted.
+    rig.log.flush_all();
     assert!(rig.lines_with("malformed") >= 3);
     assert!(in_pool(rig.discover(1, None).yiaddr, 50, 52));
 }

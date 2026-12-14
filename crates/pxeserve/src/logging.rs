@@ -24,16 +24,31 @@
 //! in packets, so the log file must live outside the served root; use
 //! [`reject_log_inside_root`] or [`PacketLog::with_file_outside`].
 //!
+//! # Floods
+//!
+//! `decision=dropped` lines are aggregated: the first of a kind (protocol, source address
+//! without the port, hardware address, reason) is written, and the rest of the next
+//! [`DROP_WINDOW_MS`] are only counted, then reported in one line whose reason starts
+//! `N more dropped:`. At most [`DROP_KINDS`] kinds are tracked at once; beyond that the drops
+//! are counted per protocol (`N more dropped: from other sources`). No drop goes uncounted.
+//! With hex capture on, a packet whose decision line is held back is not captured either.
+//!
+//! The log file is bounded: when a line would take it past
+//! [`PacketLog::with_max_file_bytes`] it is renamed to `<name>.1`, replacing the previous one,
+//! and started again. If that fails, one final `log full` line is written and the file is left
+//! alone; later lines are counted in [`PacketLog::write_errors`].
+//!
 //! # Buffering
 //!
 //! File output is buffered; lines reach the disk on [`PacketLog::flush`] and when the log is
 //! dropped. Write failures never panic or block the server; they are counted in
 //! [`PacketLog::write_errors`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -49,6 +64,14 @@ pub const MIN_MAX_LINE: usize = 256;
 pub const MAX_CAPTURE_BYTES: usize = 2048;
 /// Lines kept by the in-memory sink before the oldest are dropped.
 pub const MEMORY_LINES: usize = 10_000;
+/// Default size of the log file before it is rotated, in bytes.
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 32 << 20;
+/// Smallest accepted file cap, above the longest line the log can write.
+pub const MIN_MAX_FILE_BYTES: u64 = 8192;
+/// How long repeats of one kind of drop are counted before they are reported.
+pub const DROP_WINDOW_MS: u64 = 1000;
+/// Kinds of drop tracked at once.
+pub const DROP_KINDS: usize = 256;
 
 /// A source of wall-clock time, injected so tests never depend on the real clock.
 ///
@@ -249,6 +272,11 @@ impl Record {
     }
 }
 
+/// At most [`FIELD_MAX`] characters of `value`, unescaped: the line writer sanitises it.
+fn bounded(value: &str) -> String {
+    value.chars().take(FIELD_MAX).collect()
+}
+
 /// Format hardware-address bytes as `aa:bb:cc:dd:ee:ff`.
 #[must_use]
 pub fn format_mac(bytes: &[u8]) -> String {
@@ -395,8 +423,139 @@ pub fn reject_log_inside_root(log: &Path, root: &Path) -> Result<(), LogPathErro
 
 #[derive(Default)]
 struct Sinks {
-    file: Option<BufWriter<File>>,
+    file: Option<FileSink>,
     memory: Option<VecDeque<String>>,
+    drops: Drops,
+}
+
+struct FileSink {
+    path: PathBuf,
+    /// `None` once the file is full and could not be rotated, or could not be reopened.
+    out: Option<BufWriter<File>>,
+    /// Bytes in the file, counting what is still buffered.
+    written: u64,
+}
+
+fn open_append(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// Move the full file aside and start a new one.
+fn rotate(path: &Path) -> std::io::Result<File> {
+    let mut old = path.as_os_str().to_owned();
+    old.push(".1");
+    std::fs::rename(path, old)?;
+    open_append(path)
+}
+
+impl FileSink {
+    /// Append `line`, rotating first when it would pass `max`. `false` if the line was lost.
+    fn write(&mut self, line: &str, max: u64, now: u64) -> bool {
+        let Some(out) = self.out.as_mut() else {
+            return false;
+        };
+        let len = line.len() as u64 + 1;
+        if self.written > 0 && self.written.saturating_add(len) > max {
+            let flushed = out.flush().is_ok();
+            // Windows will not always rename a file that is still open.
+            self.out = None;
+            let Ok(file) = rotate(&self.path) else {
+                if let Ok(mut file) = open_append(&self.path) {
+                    let _ = writeln!(
+                        file,
+                        "ts={} kind=notice reason=\"log full and not rotatable; nothing more is written\"",
+                        format_timestamp(now)
+                    );
+                }
+                return false;
+            };
+            self.out = Some(BufWriter::new(file));
+            self.written = 0;
+            if !flushed {
+                return false;
+            }
+        }
+        let Some(out) = self.out.as_mut() else {
+            return false;
+        };
+        self.written = self.written.saturating_add(len);
+        writeln!(out, "{line}").is_ok()
+    }
+}
+
+/// What makes two drops the same kind. Every string is [`bounded`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DropKey {
+    protocol: Protocol,
+    source: String,
+    mac: Option<String>,
+    reason: String,
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    since: u64,
+    more: u64,
+}
+
+impl Window {
+    fn over(self, now: u64) -> bool {
+        // A clock that went backwards ends the window rather than stretching it.
+        now < self.since || now - self.since >= DROP_WINDOW_MS
+    }
+}
+
+#[derive(Default)]
+struct Drops {
+    kinds: HashMap<DropKey, Window>,
+    /// Drops that found the table full.
+    others: HashMap<Protocol, Window>,
+}
+
+impl Drops {
+    /// Whether this drop gets its own line; if not it is counted.
+    fn admit(&mut self, key: DropKey, now: u64) -> bool {
+        if let Some(w) = self.kinds.get_mut(&key) {
+            w.more += 1;
+            return false;
+        }
+        let fresh = Window {
+            since: now,
+            more: 0,
+        };
+        if self.kinds.len() < DROP_KINDS {
+            self.kinds.insert(key, fresh);
+            return true;
+        }
+        self.others.entry(key.protocol).or_insert(fresh).more += 1;
+        false
+    }
+
+    /// Forget the windows that have ended (all of them with `all`) and return what they counted.
+    fn expire(&mut self, now: u64, all: bool) -> Vec<(DropKey, u64)> {
+        let mut out = Vec::new();
+        self.kinds.retain(|key, w| {
+            let done = all || w.over(now);
+            if done && w.more > 0 {
+                out.push((key.clone(), w.more));
+            }
+            !done
+        });
+        self.others.retain(|&protocol, w| {
+            let done = all || w.over(now);
+            if done {
+                let key = DropKey {
+                    protocol,
+                    source: "-".to_owned(),
+                    mac: None,
+                    reason: "from other sources".to_owned(),
+                };
+                out.push((key, w.more));
+            }
+            !done
+        });
+        out
+    }
 }
 
 /// Thread-safe packet log. Share it by reference or inside an `Arc`.
@@ -404,6 +563,7 @@ pub struct PacketLog {
     clock: Arc<dyn Clock>,
     hex: HexCapture,
     max_line: usize,
+    max_file: u64,
     sinks: Mutex<Sinks>,
     errors: AtomicU64,
 }
@@ -426,6 +586,7 @@ impl PacketLog {
             clock,
             hex,
             max_line: DEFAULT_MAX_LINE,
+            max_file: DEFAULT_MAX_FILE_BYTES,
             sinks: Mutex::new(Sinks::default()),
             errors: AtomicU64::new(0),
         }
@@ -435,6 +596,14 @@ impl PacketLog {
     #[must_use]
     pub fn with_max_line(mut self, max: usize) -> Self {
         self.max_line = max.max(MIN_MAX_LINE);
+        self
+    }
+
+    /// Set the size at which the log file is rotated (clamped to at least
+    /// [`MIN_MAX_FILE_BYTES`]). At most this much is kept in the file and as much in `<name>.1`.
+    #[must_use]
+    pub fn with_max_file_bytes(mut self, max: u64) -> Self {
+        self.max_file = max.max(MIN_MAX_FILE_BYTES);
         self
     }
 
@@ -451,8 +620,13 @@ impl PacketLog {
     ///
     /// Any I/O error from opening the file.
     pub fn with_file(self, path: &Path) -> std::io::Result<Self> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        self.lock().file = Some(BufWriter::new(file));
+        let file = open_append(path)?;
+        let written = file.metadata()?.len();
+        self.lock().file = Some(FileSink {
+            path: path.to_path_buf(),
+            out: Some(BufWriter::new(file)),
+            written,
+        });
         Ok(self)
     }
 
@@ -482,11 +656,10 @@ impl PacketLog {
         self.sinks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn emit(&self, line: &str) {
+    fn emit(&self, sinks: &mut Sinks, line: &str, now: u64) {
         debug_assert!(!line.contains(['\n', '\r']));
-        let mut sinks = self.lock();
         if let Some(file) = sinks.file.as_mut() {
-            if writeln!(file, "{line}").is_err() {
+            if !file.write(line, self.max_file, now) {
                 self.errors.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -512,13 +685,12 @@ impl PacketLog {
         line
     }
 
-    /// Write one decision line.
-    pub fn log(&self, rec: &Record) {
+    fn line(&self, rec: &Record, now: u64) -> String {
         let mut line = String::new();
         let _ = write!(
             line,
             "ts={} proto={} peer=\"{}\" mac={} xid={} class={} arch={} decision={} reason=\"{}\"",
-            format_timestamp(self.clock.unix_millis()),
+            format_timestamp(now),
             rec.protocol.as_str(),
             sanitize(&rec.peer, FIELD_MAX),
             quoted_opt(rec.mac.as_deref()),
@@ -529,8 +701,52 @@ impl PacketLog {
             rec.decision.as_str(),
             sanitize(&rec.reason, FIELD_MAX),
         );
-        let line = self.cap(line);
-        self.emit(&line);
+        self.cap(line)
+    }
+
+    /// Report the drops counted in windows that have ended (in every window with `all`).
+    fn summarise(&self, sinks: &mut Sinks, now: u64, all: bool) {
+        for (key, more) in sinks.drops.expire(now, all) {
+            let mut rec = Record::new(
+                key.protocol,
+                key.source,
+                Decision::Dropped,
+                format!("{more} more dropped: {}", key.reason),
+            );
+            rec.mac = key.mac;
+            let line = self.line(&rec, now);
+            self.emit(sinks, &line, now);
+        }
+    }
+
+    /// Write one decision line, unless it repeats a recent drop (see the module notes).
+    pub fn log(&self, rec: &Record) {
+        self.record(rec);
+    }
+
+    /// [`log`](Self::log), saying whether the line was written rather than only counted.
+    fn record(&self, rec: &Record) -> bool {
+        let mut sinks = self.lock();
+        let now = self.clock.unix_millis();
+        self.summarise(&mut sinks, now, false);
+        if rec.decision == Decision::Dropped {
+            let source = rec
+                .peer
+                .parse::<SocketAddr>()
+                .map_or_else(|_| rec.peer.clone(), |a| a.ip().to_string());
+            let key = DropKey {
+                protocol: rec.protocol,
+                source: bounded(&source),
+                mac: rec.mac.as_deref().map(bounded),
+                reason: bounded(&rec.reason),
+            };
+            if !sinks.drops.admit(key, now) {
+                return false;
+            }
+        }
+        let line = self.line(rec, now);
+        self.emit(&mut sinks, &line, now);
+        true
     }
 
     /// Capture a raw packet as hex plus a decoded one-line `summary`. Does nothing unless the
@@ -568,19 +784,34 @@ impl PacketLog {
         for b in shown {
             let _ = write!(line, "{b:02x}");
         }
-        self.emit(&line);
+        let now = self.clock.unix_millis();
+        self.emit(&mut self.lock(), &line, now);
     }
 
     /// Decision line plus, when hex capture is on, the packet line.
     pub fn log_packet(&self, rec: &Record, direction: Direction, raw: &[u8], summary: &str) {
-        self.log(rec);
-        self.capture(rec.protocol, &rec.peer, direction, raw, summary);
+        if self.record(rec) {
+            self.capture(rec.protocol, &rec.peer, direction, raw, summary);
+        }
     }
 
-    /// Push buffered file output to the operating system.
+    /// Report the drops whose window has ended and push buffered file output to the operating
+    /// system.
     pub fn flush(&self) {
-        if let Some(file) = self.lock().file.as_mut() {
-            if file.flush().is_err() {
+        self.flush_drops(false);
+    }
+
+    /// [`flush`](Self::flush), reporting every counted drop now; for shutdown.
+    pub fn flush_all(&self) {
+        self.flush_drops(true);
+    }
+
+    fn flush_drops(&self, all: bool) {
+        let mut sinks = self.lock();
+        let now = self.clock.unix_millis();
+        self.summarise(&mut sinks, now, all);
+        if let Some(out) = sinks.file.as_mut().and_then(|f| f.out.as_mut()) {
+            if out.flush().is_err() {
                 self.errors.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -605,7 +836,7 @@ impl PacketLog {
 
 impl Drop for PacketLog {
     fn drop(&mut self) {
-        self.flush();
+        self.flush_all();
     }
 }
 

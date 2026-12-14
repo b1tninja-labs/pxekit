@@ -460,6 +460,8 @@ mod tests {
             m.giaddr = giaddr;
             r.datagram(&m.encode(1500).unwrap(), src, 0);
         }
+        // A repeated drop is summed; report it now.
+        log.flush_all();
         let lines = log.lines();
         let refused = |l: &&String| l.contains("broadcast with ciaddr or giaddr set");
         assert_eq!(lines.iter().filter(refused).count(), 2, "{lines:?}");
