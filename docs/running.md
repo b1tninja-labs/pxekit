@@ -18,6 +18,7 @@ At least `--bind` and `--root` are needed. Nothing is bound unless named: with n
 | Flag | Meaning |
 |---|---|
 | `--bind IP` | Interface address to bind; repeatable. A name is not accepted, only an IP. |
+| `--relay IP` | Source address of a DHCP relay agent to answer; repeatable (file: `relay = IP`). None by default. See "Relays, and clients that have no address yet". |
 | `--interface N` | IPv6 interface index (`ifIndex`, a non-zero number, not a name). With it the DHCPv6 responder joins `ff02::1:2` on that interface and a link-local (`fe80::/10`) `--bind` is bound with it as scope id. Needs a specific IPv6 `--bind`; a link-local bind without it is an error naming `interface`. See the IPv6 section below. |
 | `--allow-wildcard` | Permit `0.0.0.0` or `::` as a bind address. A wildcard bind gets TFTP and HTTP but no DHCP responder (the responder must know which address to advertise). Not allowed with full DHCP. |
 | `--broadcast-listen` | Linux only: also receive DHCP sent to 255.255.255.255 (see "DHCP broadcasts on Linux"). Off by default. Needs exactly one IPv4 `--bind`. No effect on Windows. |
@@ -60,9 +61,9 @@ A hand-written `key = value` format with `[section]` headers (owner decision D8:
     [limits]
     max_tftp_transfers = 8
 
-Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `broadcast_listen`, `mode`, `switch`, `interface`, `ipxe_script`, `ipxe_script_url` (the last two have no flag, see "Chainloading iPXE"). Sections: `ports` (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`, `dhcp6`), `arch`, `http_boot`, `limits`. An unknown key or section is an error that names it. Full DHCP cannot be switched on from a file.
+Top-level keys: `root`, `log_file`, `bind`, `relay`, `allow_wildcard`, `broadcast_listen`, `mode`, `switch`, `interface`, `ipxe_script`, `ipxe_script_url` (the last two have no flag, see "Chainloading iPXE"). Sections: `ports` (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`, `dhcp6`), `arch`, `http_boot`, `limits`. An unknown key or section is an error that names it. Full DHCP cannot be switched on from a file.
 
-Limits (all at least 1 except `rate_per_sec`, at most 1 000 000): `max_tftp_transfers` (16), `max_http_connections` (32), `max_http_head_bytes` (8192), `idle_timeout_secs` (30), `total_transfer_secs` (300), `max_leases` (1024), `rate_burst` (20), `rate_per_sec` (10; 0 never refills), `rate_table_entries` (1024), `max_tftp_transfers_per_ip` (4), `max_http_connections_per_ip` (4), `http_connection_secs` (600), `tftp_first_ack_secs` (5), `max_log_mib` (32).
+Limits (all at least 1 except `rate_per_sec` and `unaddressed_per_sec`, at most 1 000 000): `max_tftp_transfers` (16), `max_http_connections` (32), `max_http_head_bytes` (8192), `idle_timeout_secs` (30), `total_transfer_secs` (300), `max_leases` (1024), `rate_burst` (20), `rate_per_sec` (10; 0 never refills), `rate_table_entries` (1024), `unaddressed_burst` (16), `unaddressed_per_sec` (1; 0 never refills), `max_tftp_transfers_per_ip` (4), `max_http_connections_per_ip` (4), `http_connection_secs` (600), `tftp_first_ack_secs` (5), `max_log_mib` (32).
 
 What each time limit ends, and what the log says (`crates/pxeserve/tests/server_loopback.rs` makes each one fire with limits of tens of milliseconds): an HTTP connection with no bytes in either direction for `idle_timeout_secs` is closed (`idle timeout`); an HTTP request head still incomplete `idle_timeout_secs` after its first byte is closed (`request head too slow`), which is what stops a client that sends one byte per interval, since every byte is progress for the idle rule; a TFTP transfer that hears nothing from its client for `idle_timeout_secs` is cancelled and the client gets an ERROR (`cancelled: idle timeout`); a TFTP transfer older than `total_transfer_secs` is cancelled even while the client keeps acknowledging (`cancelled: total transfer time exceeded`). A cancelled transfer or a closed connection returns its slot to the cap at once. `total_transfer_secs` also bounds the time spent writing one HTTP response batch.
 
@@ -73,6 +74,8 @@ One peer cannot take the whole server. `max_tftp_transfers_per_ip` and `max_http
 For each `--bind` address the server binds: UDP DHCP (67) on a specific IPv4 address, UDP 4011 (ProxyDHCP mode only), UDP TFTP (69) and TCP HTTP (80). The client port 68 is a destination for replies, not a listener. A bind failure on any one stops the start: every socket is bound before any thread starts, so a failed start leaves nothing running.
 
 A specific IPv6 bind address gets TFTP, HTTP and a stateless DHCPv6 boot-options responder on UDP 547 (`docs/dhcp6-wire.md`); a wildcard `::` gets TFTP and HTTP only. DHCP replies that the core would address to the offered address are sent as broadcasts, because `std` cannot install the ARP entry a unicast needs.
+
+On Windows the UDP sockets are polled without blocking, not read with a timeout: a socket whose timed receive has expired can lose a later datagram there, which the server would never see (`crates/pxeserve/src/udp.rs`). An idle server therefore wakes a few hundred times a second for each UDP socket.
 
 ## DHCP broadcasts on Linux
 
@@ -100,6 +103,12 @@ Find it, as text to run yourself (not run by this repository):
 Rules, all checked before a socket opens: the value is a non-zero 32-bit number; it needs at least one specific IPv6 `bind` address (not `::`, not IPv4), since the index is used for IPv6 only; a link-local `bind` (`fe80::/10`) needs it, and without it the error names the key `interface`. With it, each specific IPv6 bind address's DHCPv6 socket joins `ff02::1:2` on that index, and a link-local address is bound with the index as its scope id (TFTP and HTTP too). A join the host refuses stops the start (exit 3) with a message naming `interface`. Without `interface` nothing is joined, only unicast DHCPv6 is heard, and a startup note says so.
 
 A link-local bind makes the generated `tftp://[fe80::...]/file` boot URL unusable for a client (no zone), so the startup note suggests `[http_boot]` URLs or a ULA or global address as well. The multicast join is tested on loopback only; reception on a real Hyper-V switch is **unverified**. On Windows a socket bound to a unicast address hears the group it joined; that was not tried on Linux, where it may not.
+
+## Relays, and clients that have no address yet
+
+**Relays.** A DHCPv4 request with a non-zero `giaddr` asks for the reply to be sent to port 67 of the address in `giaddr` (RFC 2131 section 4.1), and any host can put any address there. Such a request is therefore dropped (`giaddr set and the source is not a configured relay`) unless its UDP source address is listed with `--relay IP` or `relay = IP`; the list is empty by default, and it applies to the ProxyDHCP responder too. List the address the relay **sends from**, which need not be the one it writes in `giaddr`. A listed relay is trusted to name any `giaddr`, and a UDP source address can be forged by a host that is able to spoof, so list only relays you run. All requests from one relay share one per-peer rate bucket. The server identifier is still the bind address, and in full DHCP mode the pool is still the one beside it, whatever subnet the relay is on.
+
+**Clients without an address.** Their per-peer rate bucket is keyed by hardware address, which the sender chooses, so a new one each time would get a new bucket. On top of it, one bucket of `unaddressed_burst` tokens, refilled at `unaddressed_per_sec`, is shared by all DISCOVERs (whatever their source), and a second one of the same size by all other requests from 0.0.0.0; a request over it is dropped (`rate limited: all clients without an address`). With the defaults (16, 1 per second) and the 60 second offer hold, unclaimed offers never number more than 76, fewer than the 80 to 100 addresses of the derived pool. Two limits remain. During a flood, real clients compete for the same tokens, so they boot slowly or not at all until it stops. And an attacker that completes the exchange turns offers into one-hour leases, one per token, so a patient one can still fill the pool; this bounds the rate, it does not authenticate anybody. To boot many machines at once, raise both values, for example `--limit unaddressed_burst=200`.
 
 ## ProxyDHCP versus full DHCP, and the guard
 

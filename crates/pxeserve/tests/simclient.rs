@@ -95,6 +95,7 @@ impl Tree {
         http_boot_urls.insert(16, "http://127.0.0.1/boot/httpboot.efi".to_owned());
         Config {
             binds: vec![LOCAL],
+            relays: Vec::new(),
             allow_wildcard: false,
             broadcast_listen: false,
             mode: Mode::ProxyDhcp,
@@ -135,7 +136,9 @@ fn start(config: &Config) -> Rig {
     let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
     let limits = Limits::default()
         .with_rate_burst(10_000)
-        .with_rate_per_sec(10_000);
+        .with_rate_per_sec(10_000)
+        .with_unaddressed_burst(10_000)
+        .with_unaddressed_per_sec(10_000);
     let server = Server::start(config, Arc::clone(&log), limits).expect("server starts");
     let targets = Targets::from_addrs(server.addrs()).expect("every socket kind is bound");
     Rig {

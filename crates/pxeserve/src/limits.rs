@@ -24,13 +24,15 @@
 //! | `rate_burst` | 20 | per-peer token bucket size |
 //! | `rate_per_sec` | 10 | per-peer refill, tokens per second (0 = never refills) |
 //! | `rate_table_entries` | 1024 | peers tracked by the rate limiter |
+//! | `unaddressed_burst` | 16 | DHCP requests from clients that have no address yet, all of them together: token bucket size |
+//! | `unaddressed_per_sec` | 1 | refill of that bucket, tokens per second (0 = never refills) |
 //! | `max_tftp_transfers_per_ip` | 4 | concurrent TFTP transfers for one source address |
 //! | `max_http_connections_per_ip` | 4 | concurrent HTTP connections for one source address |
 //! | `http_connection_secs` | 600 | wall-clock ceiling for one HTTP connection, however busy |
 //! | `tftp_first_ack_secs` | 5 | a TFTP transfer the peer has not acknowledged is dropped within this long, whatever `timeout` it asked for; its first packet is sent at most twice |
 //! | `max_log_mib` | 32 | size of the log file in MiB before it is rotated to `<log>.1` (one previous file is kept) |
 //!
-//! Every numeric value must be at least 1 (except `rate_per_sec`) and at most
+//! Every numeric value must be at least 1 (except `rate_per_sec` and `unaddressed_per_sec`) and at most
 //! [`Limits::MAX_VALUE`]; a limit of zero would silently disable the service.
 
 use std::collections::HashMap;
@@ -64,6 +66,13 @@ pub struct Limits {
     pub rate_per_sec: u32,
     /// Peers tracked by the rate limiter.
     pub rate_table_entries: usize,
+    /// Token bucket size for DHCP requests from clients that have no address yet, shared by all
+    /// of them: their per-peer bucket is keyed by a hardware address the sender chooses. It is
+    /// applied twice, to DISCOVERs and to the other requests from 0.0.0.0, so that a flood of
+    /// the first does not stop a client that was offered an address from taking it.
+    pub unaddressed_burst: u32,
+    /// Refill of that bucket in tokens per second; 0 never refills.
+    pub unaddressed_per_sec: u32,
     /// Concurrent TFTP transfers for one source address.
     pub max_tftp_transfers_per_ip: usize,
     /// Concurrent HTTP connections for one source address.
@@ -89,6 +98,10 @@ impl Default for Limits {
             rate_burst: 20,
             rate_per_sec: 10,
             rate_table_entries: 1024,
+            // With the 60 second offer hold, burst + 60 * rate is the most unclaimed offers a
+            // DISCOVER flood can hold: 76, below the 80 addresses of the smallest derived pool.
+            unaddressed_burst: 16,
+            unaddressed_per_sec: 1,
             max_tftp_transfers_per_ip: 4,
             max_http_connections_per_ip: 4,
             http_connection_time: Duration::from_secs(600),
@@ -168,6 +181,18 @@ impl Limits {
         usize
     );
     builder!(
+        /// Set [`Limits::unaddressed_burst`].
+        with_unaddressed_burst,
+        unaddressed_burst,
+        u32
+    );
+    builder!(
+        /// Set [`Limits::unaddressed_per_sec`].
+        with_unaddressed_per_sec,
+        unaddressed_per_sec,
+        u32
+    );
+    builder!(
         /// Set [`Limits::max_tftp_transfers_per_ip`].
         with_max_tftp_transfers_per_ip,
         max_tftp_transfers_per_ip,
@@ -213,7 +238,7 @@ impl Limits {
                 return Err(LimitsError::Duplicate(key.to_owned()));
             }
             seen.push(key);
-            let min = u64::from(key != "rate_per_sec");
+            let min = u64::from(!matches!(key, "rate_per_sec" | "unaddressed_per_sec"));
             let n = parse_number(key, value, min)?;
             // Bounded by MAX_VALUE, so every conversion below fits.
             let size = usize::try_from(n).unwrap_or(usize::MAX);
@@ -228,6 +253,8 @@ impl Limits {
                 "rate_burst" => out.rate_burst = small,
                 "rate_per_sec" => out.rate_per_sec = small,
                 "rate_table_entries" => out.rate_table_entries = size,
+                "unaddressed_burst" => out.unaddressed_burst = small,
+                "unaddressed_per_sec" => out.unaddressed_per_sec = small,
                 "max_tftp_transfers_per_ip" => out.max_tftp_transfers_per_ip = size,
                 "max_http_connections_per_ip" => out.max_http_connections_per_ip = size,
                 "http_connection_secs" => out.http_connection_time = Duration::from_secs(n),
@@ -240,7 +267,7 @@ impl Limits {
     }
 }
 
-const KNOWN_KEYS: [&str; 14] = [
+const KNOWN_KEYS: [&str; 16] = [
     "max_tftp_transfers",
     "max_http_connections",
     "max_http_head_bytes",
@@ -250,6 +277,8 @@ const KNOWN_KEYS: [&str; 14] = [
     "rate_burst",
     "rate_per_sec",
     "rate_table_entries",
+    "unaddressed_burst",
+    "unaddressed_per_sec",
     "max_tftp_transfers_per_ip",
     "max_http_connections_per_ip",
     "http_connection_secs",

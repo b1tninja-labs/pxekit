@@ -20,6 +20,7 @@ use tftpkit::{
 use super::common::{MAX_DATAGRAM, POLL, Shared, bad_source, decide, transient};
 use crate::limits::{Gate, PeerPermit, Permit, RateLimiter};
 use crate::logging::{Decision, Direction, Protocol, Record};
+use crate::udp::recv_within;
 
 /// Everything the listener and its workers share.
 pub(super) struct Listener {
@@ -63,9 +64,8 @@ impl Listener {
 
     pub(super) fn run(&self, socket: &UdpSocket) {
         let mut buf = vec![0u8; MAX_DATAGRAM];
-        let _ = socket.set_read_timeout(Some(POLL));
         while !self.shared.stopping() {
-            match socket.recv_from(&mut buf) {
+            match recv_within(socket, &mut buf, POLL) {
                 Ok((n, src)) => self.request(socket, &buf[..n], src),
                 Err(e) if transient(&e) => {}
                 Err(_) => std::thread::sleep(POLL),
@@ -377,8 +377,7 @@ impl Transfer {
                 .deadline
                 .map_or(POLL, |d| d.saturating_duration_since(now))
                 .clamp(Duration::from_millis(1), POLL);
-            let _ = self.socket.set_read_timeout(Some(pause));
-            match self.socket.recv_from(buf) {
+            match recv_within(&self.socket, buf, pause) {
                 Ok((n, from)) => {
                     if bad_source(from.ip()) || from.port() == 0 {
                         continue;

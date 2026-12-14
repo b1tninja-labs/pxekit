@@ -262,6 +262,13 @@ fn interface_flag_is_validated_with_the_file_and_overrides_it() {
 }
 
 #[test]
+fn relay_is_a_repeatable_option() {
+    let a = run(&["--relay", "10.0.0.1", "--relay=10.0.1.1"]);
+    assert_eq!(a.overrides.relay, ["10.0.0.1", "10.0.1.1"]);
+    assert!(usage().contains("--relay"));
+}
+
+#[test]
 fn broadcast_listen_is_a_flag_and_a_file_key() {
     let a = run(&["--broadcast-listen"]);
     assert_eq!(a.overrides.broadcast_listen.as_deref(), Some("true"));

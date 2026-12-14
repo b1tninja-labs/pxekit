@@ -10,7 +10,7 @@
 //!   Windows paths may contain `#` and `;`.
 //! - Keys before the first section header are top-level keys. `[ports]`, `[arch]`, `[http_boot]` and
 //!   `[limits]` are the only sections.
-//! - A key may appear once, except `bind`, which may repeat (one address per line).
+//! - A key may appear once, except `bind` and `relay`, which may repeat (one address per line).
 //! - Values are taken verbatim after trimming; there is no quoting.
 //!
 //! ```text
@@ -33,7 +33,7 @@
 //! max_tftp_transfers = 8
 //! ```
 //!
-//! Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `broadcast_listen` (Linux, see
+//! Top-level keys: `root`, `log_file`, `bind`, `relay` (see [`Config::relays`]), `allow_wildcard`, `broadcast_listen` (Linux, see
 //! [`Config::broadcast_listen`]), `mode`, `switch`, `interface` (the
 //! IPv6 interface index, see [`Config::interface`]). Full DHCP is
 //! acknowledged only on the command line (`--i-am-the-only-dhcp-server`), never in a file, so a copied
@@ -46,7 +46,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 
 /// The exact acknowledgement text `--i-am-the-only-dhcp-server` must carry for full DHCP mode.
@@ -261,6 +261,10 @@ pub struct BootFile {
 pub struct Config {
     /// The addresses to bind, non-empty.
     pub binds: Vec<IpAddr>,
+    /// The source addresses of the DHCP relay agents this server answers, empty by default. A
+    /// `DHCPv4` request with a non-zero `giaddr` makes the reply go to the address in `giaddr`
+    /// (RFC 2131 section 4.1), so it is dropped unless its source address is listed here.
+    pub relays: Vec<Ipv4Addr>,
     /// Whether wildcard addresses were explicitly allowed.
     pub allow_wildcard: bool,
     /// On Linux, also receive DHCP sent to the limited broadcast 255.255.255.255, which a socket
@@ -301,6 +305,8 @@ pub struct Config {
 pub struct RawConfig {
     /// `bind` values, in order.
     pub bind: Vec<String>,
+    /// `relay` values, in order.
+    pub relay: Vec<String>,
     /// `allow_wildcard`.
     pub allow_wildcard: Option<String>,
     /// `broadcast_listen`.
@@ -409,6 +415,7 @@ impl RawConfig {
     fn set(&mut self, section: &str, key: &str, value: &str) -> Result<(), ConfigError> {
         match (section, key) {
             ("", "bind") => self.bind.push(value.to_owned()),
+            ("", "relay") => self.relay.push(value.to_owned()),
             ("", "allow_wildcard") => once(&mut self.allow_wildcard, key, value)?,
             ("", "broadcast_listen") => once(&mut self.broadcast_listen, key, value)?,
             ("", "mode") => once(&mut self.mode, key, value)?,
@@ -454,10 +461,13 @@ impl RawConfig {
     }
 
     /// Overlay `other` (the command line) on `self` (the file): scalars in `other` win, a
-    /// non-empty `bind` list replaces the file's, and table entries replace entries with the same key.
+    /// non-empty `bind` or `relay` list replaces the file's, and table entries replace entries with the same key.
     pub fn merge(&mut self, other: Self) {
         if !other.bind.is_empty() {
             self.bind = other.bind;
+        }
+        if !other.relay.is_empty() {
+            self.relay = other.relay;
         }
         let scalars = [
             (&mut self.allow_wildcard, other.allow_wildcard),
@@ -501,6 +511,7 @@ impl RawConfig {
     pub fn validate(&self) -> Result<Config, ConfigError> {
         let allow_wildcard = parse_bool("allow_wildcard", self.allow_wildcard.as_deref())?;
         let binds = self.validate_binds(allow_wildcard)?;
+        let relays = self.validate_relays()?;
         let broadcast_listen = self.validate_broadcast_listen(&binds)?;
         let interface = self.validate_interface(&binds)?;
         let ports = self.validate_ports()?;
@@ -522,6 +533,7 @@ impl RawConfig {
         }
         Ok(Config {
             binds,
+            relays,
             allow_wildcard,
             broadcast_listen,
             mode,
@@ -567,6 +579,29 @@ impl RawConfig {
             if out.contains(&addr) {
                 return Err(ConfigError::DuplicateKey {
                     key: format!("bind ({addr})"),
+                });
+            }
+            out.push(addr);
+        }
+        Ok(out)
+    }
+
+    /// Each relay is one unicast IPv4 address: the source its requests come from.
+    fn validate_relays(&self) -> Result<Vec<Ipv4Addr>, ConfigError> {
+        let mut out: Vec<Ipv4Addr> = Vec::new();
+        for text in &self.relay {
+            let addr = text
+                .parse::<Ipv4Addr>()
+                .ok()
+                .filter(|a| !(a.is_unspecified() || a.is_broadcast() || a.is_multicast()))
+                .ok_or_else(|| ConfigError::InvalidValue {
+                    key: "relay".to_owned(),
+                    value: text.clone(),
+                    reason: "expected the unicast IPv4 address of a DHCP relay agent".to_owned(),
+                })?;
+            if out.contains(&addr) {
+                return Err(ConfigError::DuplicateKey {
+                    key: format!("relay ({addr})"),
                 });
             }
             out.push(addr);
@@ -963,6 +998,9 @@ impl Config {
                 "mode: FULL DHCP (answers as the DHCP server) on switch {switch}, interface {binds}"
             ),
         };
+        for relay in &self.relays {
+            let _ = writeln!(s, "relay: DHCP requests relayed by {relay} are answered");
+        }
         if let Some(index) = self.interface {
             let _ = writeln!(s, "interface: IPv6 interface index {index}");
         }

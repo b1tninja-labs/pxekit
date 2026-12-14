@@ -112,6 +112,50 @@ fn bind_must_be_an_ip_not_a_name_or_duplicate() {
 }
 
 #[test]
+fn relays_are_unicast_ipv4_source_addresses_and_none_by_default() {
+    let t = Tree::new();
+    assert_eq!(
+        t.raw("").validate().unwrap().relays,
+        [] as [std::net::Ipv4Addr; 0]
+    );
+    let c = t
+        .raw("relay = 10.0.0.1\nrelay = 10.0.1.1\n")
+        .validate()
+        .unwrap();
+    assert_eq!(
+        c.relays,
+        [
+            std::net::Ipv4Addr::new(10, 0, 0, 1),
+            std::net::Ipv4Addr::new(10, 0, 1, 1)
+        ]
+    );
+    assert!(c.startup_message().contains("relayed by 10.0.1.1"));
+    for bad in [
+        "router",
+        "0.0.0.0",
+        "255.255.255.255",
+        "224.0.0.1",
+        "fd00::1",
+        "10.0.0.0/24",
+    ] {
+        let e = err_of(&t.raw(&format!("relay = {bad}\n")));
+        assert!(msg(&e).contains("`relay`"), "{bad}: {e}");
+    }
+    let twice = t.raw("relay = 10.0.0.1\nrelay = 10.0.0.1\n");
+    assert!(matches!(err_of(&twice), ConfigError::DuplicateKey { .. }));
+    // The command line replaces the file's list.
+    let mut file = t.raw("relay = 10.0.0.1\n");
+    file.merge(RawConfig {
+        relay: vec!["10.0.0.2".to_owned()],
+        ..RawConfig::default()
+    });
+    assert_eq!(
+        file.validate().unwrap().relays,
+        [std::net::Ipv4Addr::new(10, 0, 0, 2)]
+    );
+}
+
+#[test]
 fn full_dhcp_needs_mode_ack_and_switch() {
     let t = Tree::new();
     // mode alone

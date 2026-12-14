@@ -14,6 +14,7 @@ use pxekit_dhcp::v4::{
 use super::common::{MAX_DATAGRAM, POLL, Shared, decide, transient};
 use crate::limits::RateLimiter;
 use crate::logging::{Decision, Direction, Protocol, Record, format_mac};
+use crate::udp::recv_within;
 
 /// The server port of DHCP (RFC 2131). The core is told this logical port for the main socket
 /// and [`PROXY_PORT`] for the boot-server socket whatever port was actually bound.
@@ -74,6 +75,19 @@ pub(super) fn peer_key(src: Ipv4Addr, data: &[u8]) -> IpAddr {
     IpAddr::V4(src)
 }
 
+/// Which shared bucket a request spends from, if any. A DISCOVER is by definition from a client
+/// with no address, whatever its source (a relay's, or one the sender made up), and is the only
+/// message that takes an address from the pool; the other messages of such a client come from
+/// 0.0.0.0.
+fn unaddressed_key(src: Ipv4Addr, msg: &Message) -> Option<IpAddr> {
+    if msg.message_type() == Some(MessageType::Discover) {
+        Some(IpAddr::V4(Ipv4Addr::BROADCAST))
+    } else {
+        src.is_unspecified()
+            .then_some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    }
+}
+
 /// One socket and everything its loop needs.
 pub(super) struct Responder {
     pub(super) shared: Arc<Shared>,
@@ -86,6 +100,10 @@ pub(super) struct Responder {
     pub(super) logical_port: u16,
     pub(super) client_port: u16,
     pub(super) limiter: Arc<RateLimiter>,
+    /// The only source addresses whose relayed requests are answered.
+    pub(super) relays: Vec<Ipv4Addr>,
+    /// The bucket all clients without an address share, keyed by [`unaddressed_key`].
+    pub(super) unaddressed: Arc<RateLimiter>,
 }
 
 /// Turn the configured boot files and URLs into the core's table. TFTP names go on the wire with
@@ -134,9 +152,8 @@ impl Responder {
     pub(super) fn run(mut self) {
         let started = Instant::now();
         let mut buf = vec![0u8; MAX_DATAGRAM];
-        let _ = self.receiver().set_read_timeout(Some(POLL));
         while !self.shared.stopping() {
-            match self.receiver().recv_from(&mut buf) {
+            match recv_within(self.receiver(), &mut buf, POLL) {
                 Ok((n, SocketAddr::V4(src))) => {
                     self.datagram(&buf[..n], src, started.elapsed().as_secs());
                 }
@@ -207,6 +224,18 @@ impl Responder {
             && !(msg.ciaddr.is_unspecified() && msg.giaddr.is_unspecified())
         {
             self.drop_in(src, "broadcast with ciaddr or giaddr set", data);
+            return;
+        }
+        if !msg.giaddr.is_unspecified() && !self.relays.contains(src.ip()) {
+            self.drop_in(
+                src,
+                "giaddr set and the source is not a configured relay",
+                data,
+            );
+            return;
+        }
+        if unaddressed_key(*src.ip(), &msg).is_some_and(|k| !self.unaddressed.allow(k)) {
+            self.drop_in(src, "rate limited: all clients without an address", data);
             return;
         }
         let identify = |rec: Record| describe(rec, &msg);
@@ -380,13 +409,18 @@ mod tests {
     use crate::limits::{Limits, SystemClock};
     use crate::logging::{HexCapture, PacketLog};
 
-    fn responder(log: &Arc<PacketLog>, client_port: u16) -> Responder {
-        let core = DhcpCore::new(ServerConfig {
+    /// A core whose pool is far larger than any bucket in these tests.
+    fn roomy_core() -> DhcpCore {
+        core(Ipv4Addr::new(127, 0, 0, 249))
+    }
+
+    fn core(last: Ipv4Addr) -> DhcpCore {
+        DhcpCore::new(ServerConfig {
             server_ip: Ipv4Addr::LOCALHOST,
             next_server: Ipv4Addr::LOCALHOST,
             mode: Mode::Full(PoolConfig {
                 first: Ipv4Addr::new(127, 0, 0, 50),
-                last: Ipv4Addr::new(127, 0, 0, 52),
+                last,
                 subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
                 routers: Vec::new(),
                 dns: Vec::new(),
@@ -396,9 +430,19 @@ mod tests {
             boot: BootTable::default(),
             max_reply_len: 1472,
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    fn responder(log: &Arc<PacketLog>, client_port: u16) -> Responder {
+        let core = core(Ipv4Addr::new(127, 0, 0, 52));
         let limits = Limits::default();
         let clock: Arc<dyn crate::limits::Clock> = Arc::new(SystemClock);
+        let unaddressed = Arc::new(RateLimiter::new(
+            Arc::clone(&clock),
+            limits.unaddressed_burst,
+            limits.unaddressed_per_sec,
+            2,
+        ));
         Responder {
             shared: Shared::new(Arc::clone(log), limits.clone()),
             socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
@@ -407,6 +451,8 @@ mod tests {
             logical_port: DHCP_SERVER_PORT,
             client_port,
             limiter: Arc::new(RateLimiter::from_limits(clock, &limits)),
+            relays: Vec::new(),
+            unaddressed,
         }
     }
 
@@ -495,6 +541,45 @@ mod tests {
             "{lines:?}"
         );
         assert!(!lines.iter().any(|l| l.contains("OFFER")));
+    }
+
+    #[test]
+    fn rotating_the_hardware_address_is_bounded_by_the_shared_bucket() {
+        let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
+        let mut r = responder(&log, 6800);
+        r.core = Arc::new(Mutex::new(roomy_core()));
+        r.socket.set_broadcast(true).unwrap();
+        // A clock that stands still: nothing is refilled, so the count is exact.
+        let burst = Limits::default().unaddressed_burst;
+        r.unaddressed = Arc::new(RateLimiter::new(Arc::new(|| 0u64), burst, 1, 2));
+        let src = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68);
+        for n in 1..=60 {
+            r.datagram(&discover(n), src, 0);
+        }
+        // The same from a source address of the sender's choosing.
+        for n in 61..=90 {
+            r.datagram(&discover(n), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 68), 0);
+        }
+        let offers = |log: &PacketLog| {
+            log.lines()
+                .iter()
+                .filter(|l| l.contains("decision=offered"))
+                .count()
+        };
+        assert_eq!(offers(&log), burst as usize);
+        // A client that was offered an address can still take it during the flood.
+        let mut m = Message::decode(&discover(1)).unwrap();
+        m.options
+            .set(code::MESSAGE_TYPE, [MessageType::Request.to_u8()]);
+        m.options.set_ipv4(code::SERVER_ID, Ipv4Addr::LOCALHOST);
+        m.options
+            .set_ipv4(code::REQUESTED_IP, Ipv4Addr::new(127, 0, 0, 50));
+        r.datagram(&m.encode(1500).unwrap(), src, 0);
+        assert!(
+            log.lines().iter().any(|l| l.contains("reason=\"ACK to")),
+            "{:?}",
+            log.lines()
+        );
     }
 
     #[test]

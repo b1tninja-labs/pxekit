@@ -23,6 +23,7 @@ use pxeserve::config::{BootFile, Config, Mode, Ports};
 use pxeserve::limits::{Limits, SystemClock};
 use pxeserve::logging::{HexCapture, PacketLog};
 use pxeserve::server::{RunningServer, Server, ServerOptions};
+use pxeserve::udp::recv_within;
 
 const LOCAL6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 const WAIT: Duration = Duration::from_secs(20);
@@ -56,6 +57,7 @@ impl Tree {
         http_boot_urls.insert(16, "http://[::1]/boot/bootx64.efi".to_owned());
         Config {
             binds,
+            relays: Vec::new(),
             allow_wildcard: false,
             broadcast_listen: false,
             mode: Mode::ProxyDhcp,
@@ -98,6 +100,8 @@ fn roomy() -> Limits {
     Limits::default()
         .with_rate_burst(10_000)
         .with_rate_per_sec(10_000)
+        .with_unaddressed_burst(10_000)
+        .with_unaddressed_per_sec(10_000)
 }
 
 struct Rig {
@@ -114,7 +118,6 @@ fn rig(limits: Limits) -> Option<Rig> {
     }
     let tree = Tree::new();
     let client = UdpSocket::bind("[::1]:0").unwrap();
-    client.set_read_timeout(Some(QUIET)).unwrap();
     let options = ServerOptions {
         dhcp6_client_port: client.local_addr().unwrap().port(),
         ..ServerOptions::default()
@@ -159,7 +162,7 @@ impl Rig {
         let mut buf = vec![0u8; 70_000];
         let end = Instant::now() + WAIT;
         loop {
-            match self.client.recv_from(&mut buf) {
+            match recv_within(&self.client, &mut buf, QUIET) {
                 Ok((n, from)) => {
                     assert_eq!(from, self.target, "reply comes from the bound address");
                     return Some(Message::decode(&buf[..n]).expect("reply decodes"));
@@ -433,13 +436,12 @@ fn group_loops_back(addr: SocketAddrV6, index: u32) -> bool {
     if rx.join_multicast_v6(&GROUP, index).is_err() {
         return false;
     }
-    rx.set_read_timeout(Some(QUIET)).unwrap();
     let port = rx.local_addr().unwrap().port();
     let Ok(tx) = UdpSocket::bind(SocketAddrV6::new(*addr.ip(), 0, 0, addr.scope_id())) else {
         return false;
     };
     let dst = SocketAddrV6::new(GROUP, port, 0, index);
-    tx.send_to(b"probe", dst).is_ok() && rx.recv_from(&mut [0u8; 16]).is_ok()
+    tx.send_to(b"probe", dst).is_ok() && recv_within(&rx, &mut [0u8; 16], QUIET).is_ok()
 }
 
 /// A server on `bind` (scope id `scope`) with `interface`, and a client socket on the same address.
@@ -450,7 +452,6 @@ fn mc_server(
 ) -> (RunningServer, UdpSocket, Tree) {
     let tree = Tree::new();
     let client = UdpSocket::bind(SocketAddrV6::new(bind, 0, 0, scope)).unwrap();
-    client.set_read_timeout(Some(QUIET)).unwrap();
     let options = ServerOptions {
         dhcp6_client_port: client.local_addr().unwrap().port(),
         ..ServerOptions::default()
@@ -473,7 +474,7 @@ fn ask_group(server: &RunningServer, client: &UdpSocket, index: u32) -> Option<M
         .unwrap();
     let mut buf = vec![0u8; 2000];
     for _ in 0..3 {
-        match client.recv_from(&mut buf) {
+        match recv_within(client, &mut buf, QUIET) {
             Ok((n, from)) => {
                 assert_eq!(
                     from,
@@ -578,7 +579,7 @@ fn link_local_bind_takes_its_scope_id_from_the_interface() {
         )
         .unwrap();
     let mut buf = vec![0u8; 2000];
-    let (n, _) = client.recv_from(&mut buf).expect("a unicast reply");
+    let (n, _) = recv_within(&client, &mut buf, QUIET).expect("a unicast reply");
     assert_eq!(
         Message::decode(&buf[..n]).unwrap().msg_type,
         MessageType::Reply

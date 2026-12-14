@@ -25,6 +25,7 @@ use pxeserve::config::{BootFile, Config, DHCP_ACK_TEXT, Mode, Ports, RawConfig};
 use pxeserve::limits::{Limits, SystemClock};
 use pxeserve::logging::{HexCapture, PacketLog};
 use pxeserve::server::{RunningServer, Server, ServerOptions};
+use pxeserve::udp::recv_within;
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const WAIT: Duration = Duration::from_secs(20);
@@ -67,6 +68,7 @@ impl Tree {
         );
         Config {
             binds: vec![LOCAL],
+            relays: Vec::new(),
             allow_wildcard: false,
             broadcast_listen: false,
             mode: Mode::Dhcp {
@@ -103,6 +105,8 @@ fn roomy() -> Limits {
     Limits::default()
         .with_rate_burst(10_000)
         .with_rate_per_sec(10_000)
+        .with_unaddressed_burst(10_000)
+        .with_unaddressed_per_sec(10_000)
 }
 
 fn memory_log() -> Arc<PacketLog> {
@@ -140,10 +144,14 @@ const CLIENT_BIND: &str = if cfg!(windows) {
 };
 
 fn rig_with(pool: PoolConfig, limits: Limits) -> Rig {
+    rig_relayed(pool, limits, &[])
+}
+
+fn rig_relayed(pool: PoolConfig, limits: Limits, relays: &[Ipv4Addr]) -> Rig {
     let tree = Tree::new();
     let client = UdpSocket::bind(CLIENT_BIND).unwrap();
-    client.set_read_timeout(Some(WAIT)).unwrap();
     let mut config = tree.config();
+    config.relays = relays.to_vec();
     config.ports.dhcp_client = client.local_addr().unwrap().port();
     let log = memory_log();
     let options = ServerOptions {
@@ -201,16 +209,14 @@ impl Rig {
 
     fn recv(&self) -> Message {
         let mut buf = vec![0u8; 2000];
-        let (n, _) = self.client.recv_from(&mut buf).expect("a DHCP reply");
+        let (n, _) = recv_within(&self.client, &mut buf, WAIT).expect("a DHCP reply");
         Message::decode(&buf[..n]).expect("decodable reply")
     }
 
     /// Nothing arrives within `SILENCE`.
     fn expect_silence(&self) {
-        self.client.set_read_timeout(Some(SILENCE)).unwrap();
         let mut buf = vec![0u8; 2000];
-        let got = self.client.recv_from(&mut buf);
-        self.client.set_read_timeout(Some(WAIT)).unwrap();
+        let got = recv_within(&self.client, &mut buf, SILENCE);
         if let Ok((n, from)) = got {
             panic!("unexpected reply of {n} bytes from {from}");
         }
@@ -356,7 +362,6 @@ fn the_derived_pool_is_used_when_none_is_given() {
     // Server::start without ServerOptions: a pool beside 127.0.0.1 (100..), sized by max_leases.
     let tree = Tree::new();
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    client.set_read_timeout(Some(WAIT)).unwrap();
     let mut config = tree.config();
     config.ports.dhcp_client = client.local_addr().unwrap().port();
     let server = Server::start(&config, memory_log(), roomy().with_max_leases(3)).unwrap();
@@ -370,7 +375,7 @@ fn the_derived_pool_is_used_when_none_is_given() {
             )
             .unwrap();
         let mut buf = [0u8; 2000];
-        let (len, _) = client.recv_from(&mut buf).unwrap();
+        let (len, _) = recv_within(&client, &mut buf, WAIT).unwrap();
         seen.push(Message::decode(&buf[..len]).unwrap().yiaddr);
     }
     seen.sort();
@@ -644,6 +649,8 @@ fn junk_and_truncated_datagrams_are_dropped_and_the_server_keeps_answering() {
     let mut bootp = msg(MessageType::Discover, 1, None);
     bootp.options.remove(code::MESSAGE_TYPE);
     rig.send(&bootp);
+    // It is the last one sent, so once it is logged all the others have been decided.
+    rig.wait_line("last of the junk", |l| l.contains("not answered"));
     rig.expect_silence();
     // Repeats of one reason are summed into one line; report what is still being counted.
     rig.log.flush_all();
@@ -682,7 +689,7 @@ fn a_client_identifier_over_the_cap_is_not_stored() {
 
 #[test]
 fn a_broadcast_or_multicast_giaddr_is_never_answered() {
-    let rig = rig(50, 52);
+    let rig = rig_relayed(pool(50, 52), roomy(), &[Ipv4Addr::LOCALHOST]);
     for g in [Ipv4Addr::BROADCAST, Ipv4Addr::new(224, 0, 0, 251)] {
         let mut d = msg(MessageType::Discover, 1, None);
         d.giaddr = g;
@@ -698,7 +705,7 @@ fn a_broadcast_or_multicast_giaddr_is_never_answered() {
 
 #[test]
 fn a_giaddr_reply_goes_to_the_relay_on_port_67_not_to_the_client() {
-    let rig = rig(50, 52);
+    let rig = rig_relayed(pool(50, 52), roomy(), &[Ipv4Addr::LOCALHOST]);
     let mut d = msg(MessageType::Discover, 1, None);
     d.giaddr = Ipv4Addr::LOCALHOST;
     d.ciaddr = Ipv4Addr::UNSPECIFIED;
@@ -708,6 +715,25 @@ fn a_giaddr_reply_goes_to_the_relay_on_port_67_not_to_the_client() {
     });
     assert!(line.contains("127.0.0.1:67"), "{line}");
     rig.expect_silence();
+}
+
+#[test]
+fn a_giaddr_from_a_source_that_is_not_a_configured_relay_is_ignored() {
+    // No relay, and a relay that is not the sender.
+    for relays in [&[][..], &[Ipv4Addr::new(127, 0, 0, 2)]] {
+        let rig = rig_relayed(pool(50, 50), roomy(), relays);
+        let mut d = msg(MessageType::Discover, 1, None);
+        d.giaddr = Ipv4Addr::new(127, 0, 0, 9);
+        d.ciaddr = Ipv4Addr::UNSPECIFIED;
+        rig.send(&d);
+        rig.wait_line("drop", |l| {
+            l.contains("decision=dropped") && l.contains("not a configured relay")
+        });
+        // Nothing was sent to the address the request named, and nothing was allocated: the
+        // single pool address goes to the next client.
+        assert!(in_pool(rig.discover(2, None).yiaddr, 50, 50));
+        assert_eq!(rig.lines_with("127.0.0.9"), 0);
+    }
 }
 
 #[test]
@@ -765,7 +791,6 @@ fn the_broadcast_flag_is_honoured_and_a_unicast_ciaddr_is_replied_to_directly() 
 fn max_leases_caps_the_pool_that_is_derived_from_it() {
     let tree = Tree::new();
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    client.set_read_timeout(Some(SILENCE)).unwrap();
     let mut config = tree.config();
     config.ports.dhcp_client = client.local_addr().unwrap().port();
     let log = memory_log();
@@ -780,7 +805,7 @@ fn max_leases_caps_the_pool_that_is_derived_from_it() {
             )
             .unwrap();
         let mut buf = [0u8; 2000];
-        if client.recv_from(&mut buf).is_ok() {
+        if recv_within(&client, &mut buf, SILENCE).is_ok() {
             answered += 1;
         }
     }
@@ -799,6 +824,27 @@ fn the_rate_limiter_drops_a_flood_of_discovers() {
     }
     rig.wait_line("rate limited", |l| l.contains("rate limited"));
     assert!(rig.lines_with("rate limited") >= 1);
+}
+
+#[test]
+fn rotating_the_hardware_address_cannot_empty_the_pool() {
+    let rig = rig_with(
+        pool(50, 79),
+        roomy()
+            .with_unaddressed_burst(4)
+            .with_unaddressed_per_sec(0),
+    );
+    for n in 1..=4 {
+        rig.discover(n, None);
+    }
+    for n in 5..=20 {
+        rig.send(&msg(MessageType::Discover, n, None));
+    }
+    // An INFORM from an addressed client is not capped. Its ACK comes after whatever the flood
+    // drew, so the next datagram being that ACK shows the flood drew nothing.
+    rig.send(&msg(MessageType::Inform, 21, None));
+    assert_eq!(rig.recv().message_type(), Some(MessageType::Ack));
+    assert!(rig.lines_with("all clients without an address") >= 1);
 }
 
 // ============================================================ the guard
@@ -879,7 +925,6 @@ fn a_validated_full_config_starts_and_answers_and_a_wildcard_one_binds_no_dhcp_s
 fn proxydhcp_responders_never_answer_a_discover_with_a_yiaddr() {
     let tree = Tree::new();
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    client.set_read_timeout(Some(WAIT)).unwrap();
     let mut config = tree.config();
     config.mode = Mode::ProxyDhcp;
     config.ports.dhcp_client = client.local_addr().unwrap().port();
@@ -891,21 +936,19 @@ fn proxydhcp_responders_never_answer_a_discover_with_a_yiaddr() {
             server.addrs().dhcp[0],
         )
         .unwrap();
-    client.set_read_timeout(Some(SILENCE)).unwrap();
     let mut buf = [0u8; 2000];
     assert!(
-        client.recv_from(&mut buf).is_err(),
+        recv_within(&client, &mut buf, SILENCE).is_err(),
         "a plain client got an answer"
     );
     // A PXE client gets boot information and no address, on the DHCP port.
-    client.set_read_timeout(Some(WAIT)).unwrap();
     client
         .send_to(
             &msg(MessageType::Discover, 2, Some(0)).encode(1500).unwrap(),
             server.addrs().dhcp[0],
         )
         .unwrap();
-    let (n, _) = client.recv_from(&mut buf).unwrap();
+    let (n, _) = recv_within(&client, &mut buf, WAIT).unwrap();
     let offer = Message::decode(&buf[..n]).unwrap();
     assert_eq!(offer.message_type(), Some(MessageType::Offer));
     assert_eq!(offer.yiaddr, Ipv4Addr::UNSPECIFIED);
@@ -918,8 +961,7 @@ fn proxydhcp_responders_never_answer_a_discover_with_a_yiaddr() {
     client
         .send_to(&req.encode(1500).unwrap(), server.addrs().dhcp[0])
         .unwrap();
-    client.set_read_timeout(Some(SILENCE)).unwrap();
-    assert!(client.recv_from(&mut buf).is_err());
+    assert!(recv_within(&client, &mut buf, SILENCE).is_err());
 }
 
 // ============================================================ limited broadcast
@@ -943,7 +985,6 @@ mod linux_broadcast {
     fn start(listen: bool, mode: Option<Mode>) -> Broadcast {
         let tree = Tree::new();
         let client = UdpSocket::bind("0.0.0.0:0").unwrap();
-        client.set_read_timeout(Some(WAIT)).unwrap();
         let mut config = tree.config();
         config.ports.dhcp_client = client.local_addr().unwrap().port();
         config.broadcast_listen = listen;

@@ -3,6 +3,7 @@
 //!
 //! Only loopback addresses and ports chosen at run time are used; nothing here touches 67 or 68.
 
+use pxeserve::udp::recv_within;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, UdpSocket};
@@ -617,9 +618,6 @@ fn a_stop_aborts_a_transfer_in_flight_tells_its_client_and_leaves_the_log_comple
     assert_eq!(p.next_event().get("event").str(), "ready");
     // A client that asks for the file and never acknowledges, so the transfer stays open.
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_millis(200)))
-        .unwrap();
     let mut request = vec![0u8, 1];
     request.extend_from_slice(b"big.bin");
     request.push(0);
@@ -630,7 +628,7 @@ fn a_stop_aborts_a_transfer_in_flight_tells_its_client_and_leaves_the_log_comple
     let end = Instant::now() + WAIT;
     loop {
         assert!(Instant::now() < end, "no DATA from the server");
-        if let Ok((n, _)) = client.recv_from(&mut buf) {
+        if let Ok((n, _)) = recv_within(&client, &mut buf, Duration::from_millis(200)) {
             assert_eq!(
                 &buf[..2],
                 &[0, 3],
@@ -654,7 +652,7 @@ fn a_stop_aborts_a_transfer_in_flight_tells_its_client_and_leaves_the_log_comple
     );
     // The client was told: an ERROR datagram (opcode 5) is waiting for it.
     let mut told = false;
-    while let Ok((n, _)) = client.recv_from(&mut buf) {
+    while let Ok((n, _)) = recv_within(&client, &mut buf, Duration::from_millis(200)) {
         if n >= 2 && buf[..2] == [0, 5] {
             told = true;
             break;

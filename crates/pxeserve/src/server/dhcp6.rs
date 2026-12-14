@@ -25,6 +25,7 @@ use super::common::{MAX_DATAGRAM, POLL, Shared, bad_source, decide, transient};
 use crate::config::Config;
 use crate::limits::RateLimiter;
 use crate::logging::{Decision, Direction, Protocol, Record};
+use crate::udp::recv_within;
 
 /// The port clients listen on (RFC 9915 section 7.2); replies go here unless told otherwise.
 pub(super) const CLIENT_PORT: u16 = 546;
@@ -168,9 +169,8 @@ impl Responder {
 
     pub(super) fn run(self) {
         let mut buf = vec![0u8; MAX_DATAGRAM];
-        let _ = self.socket.set_read_timeout(Some(POLL));
         while !self.shared.stopping() {
-            match self.socket.recv_from(&mut buf) {
+            match recv_within(&self.socket, &mut buf, POLL) {
                 Ok((n, SocketAddr::V6(src))) => self.datagram(&buf[..n], src),
                 Ok((n, src)) => self.log(
                     src,
