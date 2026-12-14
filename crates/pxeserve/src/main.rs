@@ -95,7 +95,10 @@ fn print_config_line(config: &Config) -> ExitCode {
     if let Err(e) = Limits::from_pairs(&config.limits) {
         return fail(EXIT_USAGE, "config", &format!("configuration error: {e}"));
     }
-    if let Some(warning) = config.dhcp_warning() {
+    for warning in [config.dhcp_warning(), config.broadcast_warning()]
+        .into_iter()
+        .flatten()
+    {
         eprintln!("{warning}");
     }
     let mut s = String::from("{\"event\":\"config\",");
@@ -243,7 +246,10 @@ fn run(config: &Config, quiet: bool) -> ExitCode {
         Ok(l) => Arc::new(l),
         Err(e) => return fail(EXIT_USAGE, "log", &format!("cannot open the log: {e}")),
     };
-    if let Some(warning) = config.dhcp_warning() {
+    for warning in [config.dhcp_warning(), config.broadcast_warning()]
+        .into_iter()
+        .flatten()
+    {
         eprintln!("{warning}");
     }
     if !quiet {

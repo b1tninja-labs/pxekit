@@ -56,6 +56,9 @@ that rewrites broadcast DHCP to `192.168.77.1` and its source from `0.0.0.0` to 
 unicast destination), plus a `/32` route for `255.255.255.255` out of the bridge so replies do not leave by the default route. The capture is taken on
 the tap, before the rewrite. A proper fix would be a Linux-only second DHCP socket bound to `255.255.255.255:67` sharing the lease table of the
 first; it was not made (the target is Windows and the change needs a decision about a shared pool).
+
+Later: `--broadcast-listen` adds that socket (`docs/running.md`, "DHCP broadcasts on Linux"). `capture.sh` still uses the `nft` rule and was not
+run again with the flag; the captures here were made as described above.
 Capturing on the bridge device instead of the tap lost the guest's frames in one run (the bridge lists only what is passed up to the host,
 and with `br_netfilter` loaded by Docker the rewrite is visible there), which is why the script captures on the tap.
 

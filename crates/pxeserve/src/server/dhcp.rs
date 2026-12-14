@@ -2,7 +2,7 @@
 //! driven by its own `pxekit_dhcp::v4::Server`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use pxekit_dhcp::pxe::{VendorClass, parse_arch_list};
@@ -77,8 +77,11 @@ pub(super) fn peer_key(src: Ipv4Addr, data: &[u8]) -> IpAddr {
 /// One socket and everything its loop needs.
 pub(super) struct Responder {
     pub(super) shared: Arc<Shared>,
+    /// The bound socket: replies always leave by it.
     pub(super) socket: UdpSocket,
-    pub(super) core: DhcpCore,
+    /// When set, requests are read from this limited-broadcast socket instead of [`Self::socket`].
+    pub(super) broadcast_rx: Option<UdpSocket>,
+    pub(super) core: Arc<Mutex<DhcpCore>>,
     /// The logical port handed to the core: 67 or 4011.
     pub(super) logical_port: u16,
     pub(super) client_port: u16,
@@ -131,9 +134,9 @@ impl Responder {
     pub(super) fn run(mut self) {
         let started = Instant::now();
         let mut buf = vec![0u8; MAX_DATAGRAM];
-        let _ = self.socket.set_read_timeout(Some(POLL));
+        let _ = self.receiver().set_read_timeout(Some(POLL));
         while !self.shared.stopping() {
-            match self.socket.recv_from(&mut buf) {
+            match self.receiver().recv_from(&mut buf) {
                 Ok((n, SocketAddr::V4(src))) => {
                     self.datagram(&buf[..n], src, started.elapsed().as_secs());
                 }
@@ -150,6 +153,14 @@ impl Responder {
                 Err(_) => std::thread::sleep(POLL),
             }
         }
+    }
+
+    fn receiver(&self) -> &UdpSocket {
+        self.broadcast_rx.as_ref().unwrap_or(&self.socket)
+    }
+
+    fn core(&self) -> MutexGuard<'_, DhcpCore> {
+        self.core.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn drop_in(&self, src: SocketAddrV4, reason: &str, raw: &[u8]) {
@@ -189,15 +200,24 @@ impl Responder {
                 return;
             }
         };
+        // The broadcast socket hears every interface. With both of these zero the core addresses
+        // every reply to the limited broadcast, which leaves by the bound address's interface; a
+        // `ciaddr` or `giaddr` would be a unicast that the routing table could send anywhere.
+        if self.broadcast_rx.is_some()
+            && !(msg.ciaddr.is_unspecified() && msg.giaddr.is_unspecified())
+        {
+            self.drop_in(src, "broadcast with ciaddr or giaddr set", data);
+            return;
+        }
         let identify = |rec: Record| describe(rec, &msg);
-        let replies = self.core.handle(&Received {
+        let replies = self.core().handle(&Received {
             data,
             src,
             local_port: self.logical_port,
             now,
         });
         if replies.is_empty() {
-            let (decision, reason) = no_answer(&msg, self.core.assigns_addresses());
+            let (decision, reason) = no_answer(&msg, self.core().assigns_addresses());
             let rec = identify(Record::new(
                 self.protocol(),
                 peer.to_string(),
@@ -382,7 +402,8 @@ mod tests {
         Responder {
             shared: Shared::new(Arc::clone(log), limits.clone()),
             socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
-            core,
+            broadcast_rx: None,
+            core: Arc::new(Mutex::new(core)),
             logical_port: DHCP_SERVER_PORT,
             client_port,
             limiter: Arc::new(RateLimiter::from_limits(clock, &limits)),
@@ -421,6 +442,34 @@ mod tests {
             "the DISCOVER from 0.0.0.0 got no answer: {lines:?}"
         );
         assert!(!lines.iter().any(|l| l.contains("cannot be answered")));
+    }
+
+    #[test]
+    fn a_broadcast_socket_takes_only_requests_whose_replies_are_broadcasts() {
+        let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
+        let mut r = responder(&log, 6800);
+        r.broadcast_rx = Some(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let src = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68);
+        let elsewhere = Ipv4Addr::new(10, 9, 9, 9);
+        for (n, ciaddr, giaddr) in [
+            (1, elsewhere, Ipv4Addr::UNSPECIFIED),
+            (2, Ipv4Addr::UNSPECIFIED, elsewhere),
+        ] {
+            let mut m = Message::decode(&discover(n)).unwrap();
+            m.ciaddr = ciaddr;
+            m.giaddr = giaddr;
+            r.datagram(&m.encode(1500).unwrap(), src, 0);
+        }
+        let lines = log.lines();
+        let refused = |l: &&String| l.contains("broadcast with ciaddr or giaddr set");
+        assert_eq!(lines.iter().filter(refused).count(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 2, "nothing else was done: {lines:?}");
+        r.datagram(&discover(3), src, 0);
+        let lines = log.lines();
+        assert!(
+            lines.iter().any(|l| l.contains("255.255.255.255:6800")),
+            "{lines:?}"
+        );
     }
 
     #[test]

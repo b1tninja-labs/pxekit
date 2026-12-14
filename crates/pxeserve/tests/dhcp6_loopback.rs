@@ -57,6 +57,7 @@ impl Tree {
         Config {
             binds,
             allow_wildcard: false,
+            broadcast_listen: false,
             mode: Mode::ProxyDhcp,
             switch: None,
             interface: None,

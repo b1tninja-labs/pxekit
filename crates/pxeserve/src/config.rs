@@ -33,7 +33,8 @@
 //! max_tftp_transfers = 8
 //! ```
 //!
-//! Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `mode`, `switch`, `interface` (the
+//! Top-level keys: `root`, `log_file`, `bind`, `allow_wildcard`, `broadcast_listen` (Linux, see
+//! [`Config::broadcast_listen`]), `mode`, `switch`, `interface` (the
 //! IPv6 interface index, see [`Config::interface`]). Full DHCP is
 //! acknowledged only on the command line (`--i-am-the-only-dhcp-server`), never in a file, so a copied
 //! config cannot switch a lab server into answering as the DHCP server.
@@ -262,6 +263,12 @@ pub struct Config {
     pub binds: Vec<IpAddr>,
     /// Whether wildcard addresses were explicitly allowed.
     pub allow_wildcard: bool,
+    /// On Linux, also receive DHCP sent to the limited broadcast 255.255.255.255, which a socket
+    /// bound to a unicast address never hears there. The extra socket receives such datagrams from
+    /// **every** interface (std cannot bind it to one), so it is off unless asked for, and it needs
+    /// exactly one IPv4 `bind`. Replies still leave only by the interface of that address. No effect
+    /// on other systems.
+    pub broadcast_listen: bool,
     /// `ProxyDHCP` (default) or full DHCP.
     pub mode: Mode,
     /// The named switch or interface, when given (required for full DHCP).
@@ -296,6 +303,8 @@ pub struct RawConfig {
     pub bind: Vec<String>,
     /// `allow_wildcard`.
     pub allow_wildcard: Option<String>,
+    /// `broadcast_listen`.
+    pub broadcast_listen: Option<String>,
     /// `mode`.
     pub mode: Option<String>,
     /// `switch`.
@@ -401,6 +410,7 @@ impl RawConfig {
         match (section, key) {
             ("", "bind") => self.bind.push(value.to_owned()),
             ("", "allow_wildcard") => once(&mut self.allow_wildcard, key, value)?,
+            ("", "broadcast_listen") => once(&mut self.broadcast_listen, key, value)?,
             ("", "mode") => once(&mut self.mode, key, value)?,
             ("", "switch") => once(&mut self.switch, key, value)?,
             ("", "interface") => once(&mut self.interface, key, value)?,
@@ -451,6 +461,7 @@ impl RawConfig {
         }
         let scalars = [
             (&mut self.allow_wildcard, other.allow_wildcard),
+            (&mut self.broadcast_listen, other.broadcast_listen),
             (&mut self.mode, other.mode),
             (&mut self.switch, other.switch),
             (&mut self.interface, other.interface),
@@ -490,6 +501,7 @@ impl RawConfig {
     pub fn validate(&self) -> Result<Config, ConfigError> {
         let allow_wildcard = parse_bool("allow_wildcard", self.allow_wildcard.as_deref())?;
         let binds = self.validate_binds(allow_wildcard)?;
+        let broadcast_listen = self.validate_broadcast_listen(&binds)?;
         let interface = self.validate_interface(&binds)?;
         let ports = self.validate_ports()?;
         let (mode, switch) = self.validate_mode(&binds)?;
@@ -511,6 +523,7 @@ impl RawConfig {
         Ok(Config {
             binds,
             allow_wildcard,
+            broadcast_listen,
             mode,
             switch,
             interface,
@@ -559,6 +572,20 @@ impl RawConfig {
             out.push(addr);
         }
         Ok(out)
+    }
+
+    /// A broadcast does not say which `bind` it was meant for, so there may be only one IPv4 one.
+    fn validate_broadcast_listen(&self, binds: &[IpAddr]) -> Result<bool, ConfigError> {
+        let on = parse_bool("broadcast_listen", self.broadcast_listen.as_deref())?;
+        let v4: Vec<&IpAddr> = binds.iter().filter(|b| b.is_ipv4()).collect();
+        if on && !matches!(v4[..], [one] if !one.is_unspecified()) {
+            return Err(ConfigError::InvalidValue {
+                key: "broadcast_listen".to_owned(),
+                value: "true".to_owned(),
+                reason: "needs exactly one IPv4 `bind` address, not 0.0.0.0".to_owned(),
+            });
+        }
+        Ok(on)
     }
 
     fn validate_interface(&self, binds: &[IpAddr]) -> Result<Option<u32>, ConfigError> {
@@ -939,6 +966,9 @@ impl Config {
         if let Some(index) = self.interface {
             let _ = writeln!(s, "interface: IPv6 interface index {index}");
         }
+        if self.broadcast_listen {
+            let _ = writeln!(s, "broadcast listen: on (Linux only)");
+        }
         let p = &self.ports;
         let _ = writeln!(
             s,
@@ -966,6 +996,23 @@ impl Config {
             let _ = writeln!(s, "limit: {k} = {v}");
         }
         s
+    }
+
+    /// The warning printed when `broadcast_listen` is on; `None` when it is off.
+    #[must_use]
+    pub fn broadcast_warning(&self) -> Option<String> {
+        self.broadcast_listen.then(|| {
+            if cfg!(target_os = "linux") {
+                "*** WARNING: broadcast_listen ***\n\
+                 pxeserve also listens on 255.255.255.255, which receives DHCP broadcasts from \
+                 EVERY interface of this host, not only the one you bound. Replies leave only by \
+                 the bound address's interface, but a client on another network is still read and \
+                 logged, and in full DHCP mode can use up pool addresses."
+                    .to_owned()
+            } else {
+                "warning: broadcast_listen has no effect on this system; it is for Linux".to_owned()
+            }
+        })
     }
 
     /// The loud warning printed when full DHCP is active; `None` in `ProxyDHCP` mode.

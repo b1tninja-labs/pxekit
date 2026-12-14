@@ -50,6 +50,7 @@ fn rig(client: &UdpSocket) -> (RunningServer, Tree) {
     let config = Config {
         binds: vec![LOCAL],
         allow_wildcard: false,
+        broadcast_listen: false,
         mode: Mode::ProxyDhcp,
         switch: None,
         ipxe_script: Some(BootFile {
