@@ -104,6 +104,8 @@ usage: pxeserve [--config FILE] --bind IP [--bind IP ...] --root DIR [options]
 addresses (nothing is bound unless named):
   --bind IP                     bind this interface address (repeatable)
   --allow-wildcard              permit 0.0.0.0 or :: as a bind address
+  --relay IP                    answer DHCP requests relayed by this source address
+                                (repeatable; default none: a request with giaddr is dropped)
   --broadcast-listen            Linux: also hear DHCP broadcasts (from every interface; replies
                                 still leave only by the bound one). Needs one IPv4 --bind
   --interface N                 IPv6 interface index (ifIndex): DHCPv6 joins ff02::1:2 on it and
@@ -142,9 +144,10 @@ docs/hyperward-contract.md. exit codes: 0 clean stop, 1 forced exit (second stop
     )
 }
 
-const VALUE_OPTIONS: [&str; 16] = [
+const VALUE_OPTIONS: [&str; 17] = [
     "config",
     "bind",
+    "relay",
     "interface",
     "mode",
     "switch",
@@ -274,6 +277,10 @@ fn apply(inv: &mut Invocation, name: &str, option: &str, value: String) -> Resul
         }
         "bind" => {
             o.bind.push(value);
+            Ok(())
+        }
+        "relay" => {
+            o.relay.push(value);
             Ok(())
         }
         "mode" => single(&mut o.mode, option, value),

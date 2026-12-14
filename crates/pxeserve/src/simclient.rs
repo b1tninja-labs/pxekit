@@ -50,6 +50,7 @@ use pxekit_fixtures::{Fixture, Meta, Packet as FixturePacket, Provenance, WriteE
 use tftpkit::{ClientAction, ClientConfig, ClientEvent, ClientSession, Outcome, Packet};
 
 use crate::server::BoundAddrs;
+use crate::udp::recv_within;
 
 pub use pxekit_fixtures::{Direction, Proto};
 
@@ -650,8 +651,7 @@ impl SimClient {
             if left.is_zero() {
                 return Err(SimError::NoReply(step));
             }
-            self.socket.set_read_timeout(Some(left))?;
-            let (n, from) = match self.socket.recv_from(&mut buf) {
+            let (n, from) = match recv_within(&self.socket, &mut buf, left) {
                 Ok(x) => x,
                 Err(e) if is_timeout(&e) => return Err(SimError::NoReply(step)),
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
@@ -676,7 +676,6 @@ impl SimClient {
 
     fn tftp_get(&mut self, server: SocketAddr, name: &str) -> Result<Vec<u8>, SimError> {
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-        sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let local = sock.local_addr()?;
         let mut cfg = ClientConfig::new(name);
         cfg.blksize = self.tftp_blksize;
@@ -722,7 +721,7 @@ impl SimClient {
             if Instant::now() >= overall {
                 return Err(SimError::NoReply("the TFTP transfer"));
             }
-            let event = match sock.recv_from(&mut buf) {
+            let event = match recv_within(&sock, &mut buf, Duration::from_millis(100)) {
                 Ok((n, from)) => {
                     self.exchange.record(
                         Proto::Tftp,

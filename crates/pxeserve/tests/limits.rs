@@ -26,6 +26,7 @@ fn defaults_and_builders() {
     assert_eq!(d.idle_timeout, Duration::from_secs(30));
     assert_eq!(d.total_transfer_time, Duration::from_secs(300));
     assert_eq!(d.max_leases, 1024);
+    assert_eq!((d.unaddressed_burst, d.unaddressed_per_sec), (16, 1));
     let l = Limits::default()
         .with_max_tftp_transfers(1)
         .with_max_http_connections(2)
@@ -35,7 +36,10 @@ fn defaults_and_builders() {
         .with_max_leases(6)
         .with_rate_burst(7)
         .with_rate_per_sec(8)
-        .with_rate_table_entries(9);
+        .with_rate_table_entries(9)
+        .with_unaddressed_burst(10)
+        .with_unaddressed_per_sec(11);
+    assert_eq!((l.unaddressed_burst, l.unaddressed_per_sec), (10, 11));
     assert_eq!(
         (
             l.max_tftp_transfers,
@@ -67,6 +71,8 @@ fn parse_every_key() {
         ("rate_burst", "5"),
         ("rate_per_sec", "0"),
         ("rate_table_entries", "100"),
+        ("unaddressed_burst", "6"),
+        ("unaddressed_per_sec", "0"),
     ]))
     .unwrap();
     let want = Limits::default()
@@ -78,7 +84,9 @@ fn parse_every_key() {
         .with_max_leases(50)
         .with_rate_burst(5)
         .with_rate_per_sec(0)
-        .with_rate_table_entries(100);
+        .with_rate_table_entries(100)
+        .with_unaddressed_burst(6)
+        .with_unaddressed_per_sec(0);
     assert_eq!(l, want);
     assert_eq!(Limits::from_pairs(&[]).unwrap(), Limits::default());
     assert_eq!(

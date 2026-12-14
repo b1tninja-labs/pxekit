@@ -49,6 +49,7 @@ fn rig(client: &UdpSocket) -> (RunningServer, Tree) {
     );
     let config = Config {
         binds: vec![LOCAL],
+        relays: Vec::new(),
         allow_wildcard: false,
         broadcast_listen: false,
         mode: Mode::ProxyDhcp,
@@ -75,7 +76,9 @@ fn rig(client: &UdpSocket) -> (RunningServer, Tree) {
     };
     let limits = Limits::default()
         .with_rate_burst(10_000)
-        .with_rate_per_sec(10_000);
+        .with_rate_per_sec(10_000)
+        .with_unaddressed_burst(10_000)
+        .with_unaddressed_per_sec(10_000);
     let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
     let server = Server::start(&config, log, limits).expect("server starts");
     (server, Tree(base))

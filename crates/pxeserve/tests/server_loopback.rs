@@ -18,6 +18,7 @@ use pxeserve::config::{BootFile, Config, Mode, Ports};
 use pxeserve::limits::{Limits, SystemClock};
 use pxeserve::logging::{HexCapture, PacketLog};
 use pxeserve::server::{RunningServer, Server};
+use pxeserve::udp::recv_within;
 use tftpkit::{
     ClientAction, ClientConfig, ClientEvent, ClientSession, ErrorCode, Mode as TftpMode, Outcome,
     Packet, Request,
@@ -87,6 +88,7 @@ impl Tree {
         http_boot_urls.insert(16, "http://127.0.0.1/boot/bootx64.efi".to_owned());
         Config {
             binds: vec![LOCAL],
+            relays: Vec::new(),
             allow_wildcard: false,
             broadcast_listen: false,
             mode: Mode::ProxyDhcp,
@@ -121,6 +123,8 @@ fn roomy_limits() -> Limits {
     Limits::default()
         .with_rate_burst(10_000)
         .with_rate_per_sec(10_000)
+        .with_unaddressed_burst(10_000)
+        .with_unaddressed_per_sec(10_000)
 }
 
 fn memory_log() -> Arc<PacketLog> {
@@ -176,8 +180,6 @@ fn is_timeout(e: &std::io::Error) -> bool {
 
 fn tftp_fetch(server: SocketAddr, cfg: ClientConfig) -> Fetch {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(100)))
-        .unwrap();
     let (mut session, mut pending) = ClientSession::start(cfg, server);
     let mut data = Vec::new();
     let mut deadline: Option<Instant> = None;
@@ -209,7 +211,7 @@ fn tftp_fetch(server: SocketAddr, cfg: ClientConfig) -> Fetch {
             };
         }
         assert!(Instant::now() < overall, "TFTP client made no progress");
-        let event = match sock.recv_from(&mut buf) {
+        let event = match recv_within(&sock, &mut buf, Duration::from_millis(100)) {
             Ok((n, from)) => {
                 if server_port == 0 {
                     server_port = from.port();
@@ -338,7 +340,7 @@ fn dhcp_request(kind: MessageType, xid: u32, class: &str, arch: Option<u16>) -> 
 
 fn recv_dhcp(sock: &UdpSocket) -> (Message, usize) {
     let mut buf = vec![0u8; 2000];
-    let (n, _) = sock.recv_from(&mut buf).expect("a DHCP reply");
+    let (n, _) = recv_within(sock, &mut buf, WAIT).expect("a DHCP reply");
     (Message::decode(&buf[..n]).expect("decodable reply"), n)
 }
 
@@ -346,7 +348,6 @@ fn recv_dhcp(sock: &UdpSocket) -> (Message, usize) {
 /// core addresses to `ciaddr:68` lands on it.
 fn dhcp_rig(tree: &Tree) -> (Config, UdpSocket) {
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    client.set_read_timeout(Some(WAIT)).unwrap();
     let mut config = tree.config();
     config.ports.dhcp_client = client.local_addr().unwrap().port();
     (config, client)
@@ -465,7 +466,6 @@ fn tftp_write_request_is_refused() {
     let tree = Tree::new();
     let (server, _log) = start(&tree, roomy_limits());
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.set_read_timeout(Some(WAIT)).unwrap();
     let wrq = Packet::Wrq(Request {
         filename: "boot/new.bin".to_owned(),
         mode: TftpMode::Octet,
@@ -474,7 +474,7 @@ fn tftp_write_request_is_refused() {
     sock.send_to(&wrq.encode().unwrap(), server.addrs().tftp[0])
         .unwrap();
     let mut buf = [0u8; 600];
-    let (n, _) = sock.recv_from(&mut buf).unwrap();
+    let (n, _) = recv_within(&sock, &mut buf, WAIT).unwrap();
     match Packet::decode(&buf[..n]).unwrap() {
         Packet::Error { code, .. } => assert_eq!(code, ErrorCode::AccessViolation),
         other => panic!("expected an error, got {other:?}"),
@@ -489,23 +489,21 @@ fn tftp_concurrent_transfer_cap_refuses_the_next_request() {
     let listen = server.addrs().tftp[0];
     // The first client asks and never acknowledges, so its transfer stays open.
     let first = UdpSocket::bind("127.0.0.1:0").unwrap();
-    first.set_read_timeout(Some(WAIT)).unwrap();
     first
         .send_to(&rrq("boot/payload.bin").encode().unwrap(), listen)
         .unwrap();
     let mut buf = [0u8; 2048];
-    let (n, _) = first.recv_from(&mut buf).unwrap();
+    let (n, _) = recv_within(&first, &mut buf, WAIT).unwrap();
     assert!(matches!(
         Packet::decode(&buf[..n]).unwrap(),
         Packet::Data { .. }
     ));
     // The second is told to go away.
     let second = UdpSocket::bind("127.0.0.1:0").unwrap();
-    second.set_read_timeout(Some(WAIT)).unwrap();
     second
         .send_to(&rrq("pxelinux.0").encode().unwrap(), listen)
         .unwrap();
-    let (n, _) = second.recv_from(&mut buf).unwrap();
+    let (n, _) = recv_within(&second, &mut buf, WAIT).unwrap();
     assert!(matches!(
         Packet::decode(&buf[..n]).unwrap(),
         Packet::Error { .. }
@@ -753,11 +751,10 @@ fn shutdown_joins_promptly_with_open_connections_and_transfers() {
     // An idle HTTP connection and a TFTP transfer that waits for an ACK that never comes.
     let idle = connect(addrs.http[0]);
     let tftp = UdpSocket::bind("127.0.0.1:0").unwrap();
-    tftp.set_read_timeout(Some(WAIT)).unwrap();
     tftp.send_to(&rrq("boot/payload.bin").encode().unwrap(), addrs.tftp[0])
         .unwrap();
     let mut buf = [0u8; 2048];
-    let (n, _) = tftp.recv_from(&mut buf).unwrap();
+    let (n, _) = recv_within(&tftp, &mut buf, WAIT).unwrap();
     assert!(matches!(
         Packet::decode(&buf[..n]).unwrap(),
         Packet::Data { .. }
@@ -778,7 +775,7 @@ fn shutdown_joins_promptly_with_open_connections_and_transfers() {
     // The aborted transfer told its client.
     let mut got_error = false;
     for _ in 0..16 {
-        match tftp.recv_from(&mut buf) {
+        match recv_within(&tftp, &mut buf, WAIT) {
             Ok((n, _)) => {
                 if matches!(Packet::decode(&buf[..n]), Ok(Packet::Error { .. })) {
                     got_error = true;
@@ -1161,21 +1158,18 @@ fn http_head_over_the_size_limit_is_answered_431_and_closed() {
 /// Ask for `name`, return the socket and the first DATA datagram's sender.
 fn tftp_start(listen: SocketAddr, name: &str) -> (UdpSocket, SocketAddr, Packet) {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.set_read_timeout(Some(WAIT)).unwrap();
     sock.send_to(&rrq(name).encode().unwrap(), listen).unwrap();
     let mut buf = [0u8; 2048];
-    let (n, from) = sock.recv_from(&mut buf).unwrap();
+    let (n, from) = recv_within(&sock, &mut buf, WAIT).unwrap();
     (sock, from, Packet::decode(&buf[..n]).unwrap())
 }
 
 /// Read datagrams until an ERROR arrives or `within` passes.
 fn error_within(sock: &UdpSocket, within: Duration) -> bool {
-    sock.set_read_timeout(Some(Duration::from_millis(20)))
-        .unwrap();
     let end = Instant::now() + within;
     let mut buf = [0u8; 2048];
     while Instant::now() < end {
-        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+        if let Ok((n, _)) = recv_within(sock, &mut buf, Duration::from_millis(20)) {
             if matches!(Packet::decode(&buf[..n]), Ok(Packet::Error { .. })) {
                 return true;
             }
@@ -1236,7 +1230,7 @@ fn tftp_transfer_that_outlasts_the_total_time_is_aborted_even_while_the_client_a
             Packet::Error { .. } => break true,
             ref other => panic!("unexpected {other:?}"),
         }
-        let (n, _) = sock.recv_from(&mut buf).unwrap();
+        let (n, _) = recv_within(&sock, &mut buf, WAIT).unwrap();
         packet = Packet::decode(&buf[..n]).unwrap();
     };
     assert!(aborted);
@@ -1391,14 +1385,11 @@ fn datagrams_for(sock: &UdpSocket, window: Duration) -> Vec<Packet> {
     let mut buf = [0u8; 2048];
     let mut got = Vec::new();
     loop {
-        // One read for the rest of the window: on Windows a read that times out as a datagram
-        // arrives can lose it, so polling in short slices would make the count unreliable.
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
-        sock.set_read_timeout(Some(left)).unwrap();
-        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+        if let Ok((n, _)) = recv_within(sock, &mut buf, left) {
             got.push(Packet::decode(&buf[..n]).unwrap());
         }
     }

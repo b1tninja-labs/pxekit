@@ -16,7 +16,10 @@
 //!
 //! * A datagram whose source is unspecified, broadcast, multicast or port 0 is dropped.
 //! * Each peer address has a token bucket per protocol family ([`RateLimiter`]); DHCP clients
-//!   that have no address yet are keyed by hardware address.
+//!   that have no address yet are keyed by hardware address. That key is the sender's choice, so
+//!   all DISCOVERs, and all other requests from 0.0.0.0, also share one bucket each.
+//! * A DHCP request with a non-zero `giaddr` is answered only when its source address is a
+//!   configured relay ([`Config::relays`]); otherwise any host could aim the reply.
 //! * A DHCP reply larger than [`AMPLIFY_FACTOR`] times its request is not sent. TFTP and HTTP
 //!   answers to a bad request are small errors; TFTP DATA only follows a request that the
 //!   session accepted and is paced by the client's ACKs.
@@ -374,6 +377,13 @@ fn dhcp_responders(
         })
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
     };
+    // Two keys: DISCOVERs, and the other requests from 0.0.0.0.
+    let unaddressed = Arc::new(RateLimiter::new(
+        Arc::clone(&options.clock),
+        shared.limits.unaddressed_burst,
+        shared.limits.unaddressed_per_sec,
+        2,
+    ));
     let mut responders = Vec::new();
     let proxy = proxy
         .into_iter()
@@ -391,6 +401,8 @@ fn dhcp_responders(
             logical_port,
             client_port: config.ports.dhcp_client,
             limiter: Arc::clone(limiter),
+            relays: config.relays.clone(),
+            unaddressed: Arc::clone(&unaddressed),
         };
         // The broadcast socket only receives: its replies leave by the bound socket, and it
         // shares that socket's lease table.
