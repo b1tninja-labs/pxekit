@@ -12,14 +12,15 @@ Generation 2 guests (UEFI PXE and UEFI HTTP Boot). `ROADMAP.md` holds the rows, 
   exchange, relay addressing as data, and the PXE layer: option 43 vendor encapsulation with its sub-options, option 60
   class identifier (`PXEClient:Arch:...`, `HTTPClient:...`), options 93, 94 and 97, the request for 128 to 135, and
   ProxyDHCP including the boot-server exchange on port 4011.
-- **DHCPv6** (`pxekit-dhcp`, later): the message and option framing, relay nesting, DUIDs, and the network-boot options
+- **DHCPv6** (`pxekit-dhcp`): the message and option framing, relay nesting, DUIDs, and the network-boot options
   (boot file URL, parameters, client architecture, network interface identifier), against the current RFC.
 - **TFTP** (`tftpkit`, a sibling repository since the `switch` branch; formerly `pxekit-tftp`): read transfers per RFC 1350 with the option extensions (negotiation, block size, timeout,
   transfer size, window size). Read-only server side.
 - **HTTP** (`httpkit`, a sibling repository since the `switch2` branch, with `pxekit-http` as the UEFI layer over it): the HTTP/1.1 subset a UEFI HTTP Boot client uses: GET and HEAD, Content-Length, single byte
   range, persistent connections, URI target mapping. HTTP only. `pxekit-http` keeps the boot-URL composer and the opt-in UEFI `Content-Type` labels.
-- **Lab server** (`pxeserve`): a thin binary that drives the cores with sockets and a clock, and a simulated transport
-  that drives the same cores without a network, so end-to-end tests run in CI without Hyper-V.
+- **Lab server** (`pxeserve`): a thin binary that drives the cores with sockets and a clock. Its simulated boot clients
+  run the whole exchange over loopback sockets, so end-to-end tests run in CI without Hyper-V. A simulated transport that
+  drives the same cores without a network, with a fake clock, is not built (`srv.transport`).
 - **Hyper-V facts**: what a Generation 1 and a Generation 2 guest send, recorded as fixtures, and a documented way to
   put the network adapter first in the boot order. The WMI calls themselves live in `hyperward`.
 
@@ -60,7 +61,7 @@ Generation 2 guests (UEFI PXE and UEFI HTTP Boot). `ROADMAP.md` holds the rows, 
 | external: `httpkit` | HTTP/1.1 request head, responses, range, target mapping, path sandbox, `Session` (sibling repository `../httpkit`; was most of `pxekit-http`) | nothing |
 | `pxekit-http` | UEFI HTTP Boot layer: boot-URL composer (option 67, option 59), UEFI `Content-Type` labels; re-exports the `httpkit` names | external: `httpkit` |
 | `pxekit` | facade and the workspace lint test | none (the lint scans `crates/`) |
-| `pxeserve` | sockets, clock, config, logging, simulated transport; enables `tftpkit`'s `dirfs` file provider | `pxekit-dhcp`, `tftpkit`, `pxekit-http` (and through it `httpkit`), `pxekit-fixtures` |
+| `pxeserve` | sockets, clock, config, logging, simulated boot clients; enables `tftpkit`'s `dirfs` file provider | `pxekit-dhcp`, `tftpkit`, `pxekit-http` (and through it `httpkit`), `pxekit-fixtures` |
 
 The crate names are owner decision D1 in `ROADMAP.md`. `pxekit-tftp` and the codec half of `pxekit-dhcp` were extracted to the sibling repositories `tftpkit` and `dhcpkit` (path dependencies, `docs/layout.md`); `httpkit` was extracted the same way on the `switch2` branch, leaving `pxekit-http` as the UEFI layer.
 
@@ -73,8 +74,8 @@ reply with more than a bounded multiple of the request. File names from TFTP and
 
 ## Name
 
-`pxekit` is not yet checked for crates.io or PyPI (the scaffold says so); `publish = false` stays. It is not registered in
-`D:\code\PORTFOLIO.md`; see `docs/plan.md`.
+`pxekit` is not yet checked for crates.io or PyPI (the scaffold says so); `publish = false` stays. It is not registered in the
+workspace's `PORTFOLIO.md`, which is not part of this repository; see `docs/plan.md`.
 
 ## Ladder
 

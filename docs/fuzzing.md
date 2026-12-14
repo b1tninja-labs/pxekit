@@ -41,7 +41,33 @@ These are the entry points the `hostile_*.rs` and `fuzz.rs` tests of each crate 
 that the call returns; the invariants the hostile tests add (re-encode round trips, bounded allocation) are not
 repeated.
 
-Status: **unverified**. `cargo check --offline --manifest-path fuzz/Cargo.toml` type-checks all six targets
-against the real signatures using the already-cached `libfuzzer-sys`. Nothing was linked or run, `cargo-fuzz` is
-not installed, and no seed corpus exists. To run one: `cargo install cargo-fuzz`, then `cargo +nightly fuzz run
-tftp_packet` from the repository root.
+Status: **built and run once**, 2026-12-13, on Windows (`x86_64-pc-windows-msvc`), about 45 seconds a target from an
+empty corpus, no crash, hang or AddressSanitizer report:
+
+| Target | Executions |
+|---|---|
+| `dhcp4_message` | 1 656 052 |
+| `dhcp6_message` | 1 031 819 |
+| `pxe_option43` | 388 905 |
+| `tftp_packet` | 365 275 |
+| `http_request_head` | 899 978 |
+| `fixture_parse` | 988 863 |
+
+That is a smoke run, not a fuzzing campaign. `cargo-fuzz` was not installed; the targets were built with plain cargo
+on a nightly toolchain, in `fuzz/`, with
+
+    RUSTFLAGS="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 \
+      -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table \
+      -Clink-arg=/include:main -Zsanitizer=address"
+    cargo +nightly build --release --bins --target x86_64-pc-windows-msvc
+
+and run with the directory of the MSVC `clang_rt.asan_dynamic-x86_64.dll` on `PATH`. The usual way is
+`cargo install cargo-fuzz`, then `cargo +nightly fuzz run tftp_packet` from the repository root. The targets are not
+part of CI.
+
+## The mutation corpus in the normal test run
+
+`crates/pxeserve/tests/fixture_mutation.rs` takes every packet and file of `fixtures/`, adds a seed for each protocol
+with no fixture yet, flips each bit and edits each length, and feeds every mutant to every parser; it lives in
+`pxeserve` because that is the one crate that sees all of them. The older seeded loops are in
+`crates/pxekit-dhcp/tests/fuzz.rs`, and the capture reader is mutated in `crates/pxekit-fixtures/tests/capture.rs`.

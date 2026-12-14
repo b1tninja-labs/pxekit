@@ -5,6 +5,15 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-13: `openrows`: the open rows that needed only code and tests
+
+63 of the 83 rows are `[ok]`. Flipped: `dhcp4.options.core`, `dhcp4.bootp`, `dhcp4.relay`, `tftp.modes`,
+`pxe.arch-table`, `boot.hostile.fuzz`, `dhcp6.relay`, `dhcp6.duid`, `dhcp6.oro`. Each behaviour was broken once in a
+scratch copy of the repository and its siblings, and a test named in the row failed. The row text says what each flip
+does not include: `pxeserve` has no configuration key for BOOTP or for a per-architecture boot server, and it still
+drops DHCPv6 relay messages. `tftp.modes` now states what is built (netascii refused). `tftp.rollover` waits only for
+D4. `simnet`, named above and below as what `srv.transport` waits for, is the sibling project `netlab`.
+
 ## 2026-12-13: public repository, documentation pass
 
 The repository is public at `https://github.com/b1tninja-labs/pxekit`, beside `dhcpkit`, `tftpkit` and `httpkit`, so decision D9 in the older table below (no GitHub repository) no longer describes the tree. The READMEs and `docs/` were checked against the code and corrected. A fresh clone of the four repositories side by side built and passed `cargo test` (461 passed, 29 ignored), `cargo test` on 1.85, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo doc --no-deps` on Windows. `ROADMAP.md` has 54 `[ok]` and 29 `[open]` rows.

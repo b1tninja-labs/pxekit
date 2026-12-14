@@ -6,8 +6,9 @@
 //!
 //! The sibling crates `dhcpkit`, `tftpkit` and `httpkit` (path dependencies outside this repository) are not scanned
 //! here: each owns its own scan (`tftpkit/crates/tftpkit/tests/noio.rs`; `dhcpkit` is codec-only and takes no
-//! I/O dependency; `httpkit` is std-only with no dependencies, but its scan is its row `hostile.noio`, still open
-//! there, so the HTTP core has had no scan since `switch2`). Their sans-I/O claim is theirs; only the glue crates in `crates/` are checked from this repository.
+//! I/O dependency; `httpkit/crates/httpkit/tests/lint.rs`, its row `hostile.noio`, which was not yet in the
+//! `httpkit` published on GitHub on 2026-12-13). Their sans-I/O claim is theirs; only the glue crates in `crates/`
+//! are checked from this repository.
 //!
 //! The scan is token aware: comments, string literals (plain, byte, C and raw) and character literals are
 //! blanked first, then `use` trees are expanded into full paths, so a name in a comment or a string is not a

@@ -41,21 +41,25 @@ pub fn boot_table() -> BootTable {
                 archs: vec![Arch::INTEL_X86PC],
                 tftp_file: Some("undionly.kpxe".into()),
                 http_url: None,
+                boot_server: None,
             },
             ArchRule {
                 archs: vec![Arch::EFI_X86_64, Arch::EFI_BC],
                 tftp_file: Some("snp.efi".into()),
                 http_url: Some("http://192.168.1.1/boot/x64.efi".into()),
+                boot_server: None,
             },
             ArchRule {
                 archs: vec![Arch::EFI_IA32],
                 tftp_file: Some("snp32.efi".into()),
                 http_url: None,
+                boot_server: None,
             },
             ArchRule {
                 archs: vec![Arch(16)],
                 tftp_file: None,
                 http_url: Some("http://192.168.1.1/boot/x64http.efi".into()),
+                boot_server: None,
             },
         ],
     }

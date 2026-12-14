@@ -265,7 +265,7 @@ fn zero_length_and_maximum_length_options() {
 }
 
 #[test]
-fn relay_messages_and_a_relay_depth_bomb_are_refused_in_constant_time() {
+fn broken_relay_messages_and_a_relay_depth_bomb_are_refused_in_constant_time() {
     // RELAY-FORW (12): type, hop-count, link-address, peer-address, then a
     // Relay Message option (9) that wraps the next one.
     let mut inner = {

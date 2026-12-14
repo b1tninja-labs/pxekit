@@ -23,23 +23,17 @@ fn dhcp4_options_codec() {}
 
 // dhcp4.msgtype: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "dhcp4.options.core: not built; see ROADMAP.md"]
-fn dhcp4_options_core() {}
+// dhcp4.options.core: built; the real tests are named in ROADMAP.md.
 
 // dhcp4.clientid: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "dhcp4.bootp: not built; see ROADMAP.md"]
-fn dhcp4_bootp() {}
+// dhcp4.bootp: built; the real tests are named in ROADMAP.md.
 
 // dhcp4.server.fsm: built; the real tests are named in ROADMAP.md.
 
 // dhcp4.reply.addressing: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "dhcp4.relay: not built; see ROADMAP.md"]
-fn dhcp4_relay() {}
+// dhcp4.relay: built; the real tests are named in ROADMAP.md.
 
 // dhcp4.boot-fields: built; the real tests are named in ROADMAP.md.
 
@@ -63,9 +57,7 @@ fn dhcp4_relay() {}
 
 // pxe.proxy.port4011: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "pxe.arch-table: not built; see ROADMAP.md"]
-fn pxe_arch_table() {}
+// pxe.arch-table: built; the real tests are named in ROADMAP.md.
 
 // pxe.offer.compose: built; the real tests are named in ROADMAP.md.
 
@@ -103,21 +95,15 @@ fn http_target_map() {}
 
 // dhcp6.message: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "dhcp6.relay: not built; see ROADMAP.md"]
-fn dhcp6_relay() {}
+// dhcp6.relay: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "dhcp6.duid: not built; see ROADMAP.md"]
-fn dhcp6_duid() {}
+// dhcp6.duid: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "dhcp6.exchange: not built; see ROADMAP.md"]
 fn dhcp6_exchange() {}
 
-#[test]
-#[ignore = "dhcp6.oro: not built; see ROADMAP.md"]
-fn dhcp6_oro() {}
+// dhcp6.oro: built; the real tests are named in ROADMAP.md.
 
 // dhcp6.vendor-class: built; the real tests are named in ROADMAP.md.
 
@@ -139,9 +125,7 @@ fn dhcp6_proxy() {}
 
 // tftp.wrq.refused: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "tftp.modes: not built; see ROADMAP.md"]
-fn tftp_modes() {}
+// tftp.modes: built; the real tests are named in ROADMAP.md.
 
 // tftp.options: built; the real tests are named in ROADMAP.md.
 
@@ -165,9 +149,7 @@ fn tftp_firmware_quirks() {}
 
 // boot.hostile.noio: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "boot.hostile.fuzz: not built; see ROADMAP.md"]
-fn boot_hostile_fuzz() {}
+// boot.hostile.fuzz: built; the real tests are named in ROADMAP.md.
 
 // boot.hostile.amplify: built; the real tests are named in ROADMAP.md.
 
