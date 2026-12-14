@@ -1387,12 +1387,17 @@ fn http_response_past_the_connection_lifetime_is_cut_even_while_the_client_reads
 
 /// Every datagram that arrives at `sock` within `window`.
 fn datagrams_for(sock: &UdpSocket, window: Duration) -> Vec<Packet> {
-    sock.set_read_timeout(Some(Duration::from_millis(20)))
-        .unwrap();
     let end = Instant::now() + window;
     let mut buf = [0u8; 2048];
     let mut got = Vec::new();
-    while Instant::now() < end {
+    loop {
+        // One read for the rest of the window: on Windows a read that times out as a datagram
+        // arrives can lose it, so polling in short slices would make the count unreliable.
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        sock.set_read_timeout(Some(left)).unwrap();
         if let Ok((n, _)) = sock.recv_from(&mut buf) {
             got.push(Packet::decode(&buf[..n]).unwrap());
         }
