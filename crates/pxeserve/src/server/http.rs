@@ -17,6 +17,29 @@ use crate::logging::{Decision, Protocol, Record};
 
 const REFUSAL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n";
 
+/// How long, and for how many bytes, a connection the server is closing is still read. A client
+/// that reads `Connection: close` closes at once; these bound the one that does not.
+const LINGER_TIME: Duration = Duration::from_secs(1);
+const LINGER_BYTES: usize = 64 * 1024;
+
+/// Read and discard what the peer still sends, until it closes, the connection fails, `stop` says
+/// so, [`LINGER_TIME`] has passed or [`LINGER_BYTES`] have been read. `input` must have a read
+/// timeout, or neither the time limit nor `stop` is looked at while the peer is quiet.
+fn linger(mut input: impl Read, stop: impl Fn() -> bool) {
+    let end = Instant::now() + LINGER_TIME;
+    let mut left = LINGER_BYTES;
+    let mut sink = [0u8; 4096];
+    while left > 0 && !stop() && Instant::now() < end {
+        let want = left.min(sink.len());
+        match input.read(&mut sink[..want]) {
+            Ok(0) => break,
+            Ok(n) => left -= n,
+            Err(e) if stream_retry(&e) => {}
+            Err(_) => break,
+        }
+    }
+}
+
 /// Everything the accept loop shares with its connections.
 pub(super) struct Listener {
     pub(super) shared: Arc<Shared>,
@@ -215,6 +238,11 @@ impl Connection {
         };
         if let Some(end) = end {
             self.log(Decision::Dropped, &end.text());
+        } else {
+            // Closed in stages (RFC 9112 section 9.6): a full close with input unread, or with
+            // more still arriving, resets the connection and can destroy the reply in flight.
+            let _ = self.stream.shutdown(std::net::Shutdown::Write);
+            linger(&self.stream, || self.shared.stopping());
         }
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
@@ -413,5 +441,30 @@ impl Tracker {
                 request.as_deref().unwrap_or("(no request line)")
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer that never stops sending; counts what was taken from it.
+    struct Endless(usize);
+
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn linger_is_bounded_in_bytes_and_ends_on_stop() {
+        let mut peer = Endless(0);
+        linger(&mut peer, || false);
+        assert_eq!(peer.0, LINGER_BYTES);
+        let mut peer = Endless(0);
+        linger(&mut peer, || true);
+        assert_eq!(peer.0, 0);
     }
 }
