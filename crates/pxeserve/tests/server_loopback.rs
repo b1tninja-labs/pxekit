@@ -1396,6 +1396,31 @@ fn datagrams_for(sock: &UdpSocket, window: Duration) -> Vec<Packet> {
     got
 }
 
+/// The first datagram that arrives at `sock`. How soon a server answers depends on the machine (a
+/// file open or a thread start can take most of a second under load), so this waits as long as
+/// every other wait here: only what is answered is under test.
+fn first_datagram(sock: &UdpSocket) -> Option<Packet> {
+    let mut buf = [0u8; 2048];
+    let (n, _) = recv_within(sock, &mut buf, WAIT).ok()?;
+    Some(Packet::decode(&buf[..n]).unwrap())
+}
+
+/// A reply that is more than half a second late is still the reply.
+#[test]
+fn a_late_first_reply_is_not_taken_for_silence() {
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = client.local_addr().unwrap();
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(900));
+        let reply = Packet::Ack { block: 7 }.encode().unwrap();
+        server.send_to(&reply, to).unwrap();
+    });
+    let got = first_datagram(&client);
+    assert!(matches!(got, Some(Packet::Ack { block: 7 })), "{got:?}");
+    late.join().unwrap();
+}
+
 /// Send one request from a socket that will never acknowledge anything.
 fn unacked(listen: SocketAddr, from: &str, request: &Packet) -> std::io::Result<UdpSocket> {
     let sock = UdpSocket::bind(from)?;
@@ -1419,8 +1444,12 @@ fn tftp_one_address_cannot_hold_more_than_its_share_of_transfers() {
     });
     // Another address is still served (where the system gives loopback more than one).
     if let Ok(other) = unacked(listen, "127.0.0.2:0", &request) {
-        let got = datagrams_for(&other, Duration::from_millis(500));
-        assert!(matches!(got.first(), Some(Packet::Data { .. })), "{got:?}");
+        let got = first_datagram(&other);
+        assert!(
+            matches!(got, Some(Packet::Data { .. })),
+            "another address got {got:?}; server log:\n{}",
+            log.lines().join("\n")
+        );
     }
     drop(held);
 }
