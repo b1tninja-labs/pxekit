@@ -261,6 +261,12 @@ impl Dir {
     fn root(&self, name: &str) -> String {
         self.0.join(name).display().to_string()
     }
+    /// Write a config file beside the root and return its path.
+    fn config(&self, text: &str) -> String {
+        let path = self.0.join("pxeserve.conf");
+        fs::write(&path, text).unwrap();
+        path.display().to_string()
+    }
 }
 
 impl Drop for Dir {
@@ -447,6 +453,41 @@ fn print_config_prints_one_json_line_and_opens_no_socket() {
 }
 
 #[test]
+fn print_config_lists_the_dhcpv6_port_broadcast_listen_and_relays() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+
+    let args = with(base(&dir, &ports), &["--print-config"]);
+    let (code, events, err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 0, "{err}");
+    let e = &events[0];
+    assert_eq!(e.get("ports").get("dhcp6").num(), 547);
+    assert_eq!(e.get("broadcast_listen"), &Json::Bool(false));
+    assert_eq!(e.get("relays"), &Json::Arr(Vec::new()));
+
+    // The relays of the file are listed; a --relay flag replaces that list.
+    let file = dir.config("relay = 10.0.0.1\nrelay = 10.0.0.2\n[ports]\ndhcp6 = 1547\n");
+    let args = with(
+        base(&dir, &ports),
+        &["--config", &file, "--broadcast-listen", "--print-config"],
+    );
+    let (code, events, err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 0, "{err}");
+    let e = &events[0];
+    assert_eq!(e.get("ports").get("dhcp6").num(), 1547);
+    assert_eq!(e.get("broadcast_listen"), &Json::Bool(true));
+    assert_eq!(e.get("relays").strings(), ["10.0.0.1", "10.0.0.2"]);
+
+    let args = with(
+        base(&dir, &ports),
+        &["--config", &file, "--relay", "10.0.1.1", "--print-config"],
+    );
+    let (code, events, err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(events[0].get("relays").strings(), ["10.0.1.1"]);
+}
+
+#[test]
 fn print_config_rejects_what_a_run_would_reject() {
     let dir = Dir::new("root");
     let ports = Ports::free();
@@ -557,6 +598,13 @@ fn ready_then_quit_gives_ready_and_stopped_and_exit_zero() {
         ready.get("bound").get("tftp").strings(),
         [format!("127.0.0.1:{}", ports.tftp)]
     );
+    // Nothing of these two kinds is bound: an IPv4 bind, and no --broadcast-listen.
+    assert_eq!(rp.get("dhcp6"), &Json::Null);
+    assert_eq!(ready.get("bound").get("dhcp6"), &Json::Arr(Vec::new()));
+    assert_eq!(
+        ready.get("bound").get("dhcp_broadcast"),
+        &Json::Arr(Vec::new())
+    );
     // Ready means ready: the TCP port accepts a connection now.
     drop(std::net::TcpStream::connect(("127.0.0.1", ports.http)).expect("http port is listening"));
     p.quit();
@@ -573,6 +621,59 @@ fn ready_then_quit_gives_ready_and_stopped_and_exit_zero() {
         err.contains("mode: ProxyDHCP"),
         "the plan goes to standard error: {err}"
     );
+}
+
+#[test]
+fn ready_reports_the_dhcpv6_socket() {
+    if UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("SKIP: cannot bind [::1] on this host; DHCPv6 ready line not checked");
+        return;
+    }
+    let dir = Dir::new("root");
+    let mut ports = Ports::free();
+    let dhcp6 = {
+        let udp: Vec<UdpSocket> = (0..2)
+            .map(|_| UdpSocket::bind("[::1]:0").unwrap())
+            .collect();
+        let tcp = TcpListener::bind("[::1]:0").unwrap();
+        ports.tftp = udp[0].local_addr().unwrap().port();
+        ports.http = tcp.local_addr().unwrap().port();
+        udp[1].local_addr().unwrap().port()
+    };
+    let file = dir.config(&format!("[ports]\ndhcp6 = {dhcp6}\n"));
+    let mut args: Vec<String> = ["--bind", "::1", "--quiet", "--config", &file, "--root"]
+        .map(str::to_owned)
+        .to_vec();
+    args.push(dir.root("root"));
+    args.extend(ports.args());
+    let mut p = Proc::spawn(&args, &[]);
+    let ready = p.next_event();
+    assert_eq!(ready.get("event").str(), "ready");
+    assert_eq!(ready.get("ports").get("dhcp6").num(), u64::from(dhcp6));
+    assert_eq!(
+        ready.get("bound").get("dhcp6").strings(),
+        [format!("[::1]:{dhcp6}")]
+    );
+    p.quit();
+    let _ = p.finish();
+}
+
+#[test]
+fn ready_reports_the_broadcast_socket_where_there_is_one() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let args = with(base(&dir, &ports), &["--broadcast-listen", "--quiet"]);
+    let mut p = Proc::spawn(&args, &[]);
+    let ready = p.next_event();
+    assert_eq!(ready.get("event").str(), "ready");
+    let expected = if cfg!(target_os = "linux") {
+        vec![format!("255.255.255.255:{}", ports.dhcp)]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(ready.get("bound").get("dhcp_broadcast").strings(), expected);
+    p.quit();
+    let _ = p.finish();
 }
 
 #[test]

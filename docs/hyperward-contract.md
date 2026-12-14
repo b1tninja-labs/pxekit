@@ -20,15 +20,15 @@ Order of lines for a run: optionally nothing; then exactly one of `ready` or `er
 
 ### `config` (from `--print-config`)
 
-    {"event":"config","mode":"dhcp","binds":["192.168.77.1"],"root":"\\\\?\\D:\\lab\\root","switch":"pxelab","ports":{"dhcp":67,"dhcp_client":68,"tftp":69,"proxy":4011,"http":8080},"allow_wildcard":false,"arch":{"0":"undionly.kpxe"},"http_boot":{},"limits":{},"log_file":"D:\\temp\\pxe-runs\\r1\\pxeserve.log","stop_file":null}
+    {"event":"config","mode":"dhcp","binds":["192.168.77.1"],"root":"\\\\?\\D:\\lab\\root","switch":"pxelab","ports":{"dhcp":67,"dhcp_client":68,"tftp":69,"proxy":4011,"http":8080,"dhcp6":547},"allow_wildcard":false,"broadcast_listen":false,"relays":[],"arch":{"0":"undionly.kpxe"},"http_boot":{},"limits":{},"log_file":"D:\\temp\\pxe-runs\\r1\\pxeserve.log","stop_file":null}
 
-`ports` are the configured numbers, without the DHCPv6 port: neither `config` nor `ready` reports DHCPv6, on an IPv6 bind too. `root` is the canonicalised path (on Windows it normally carries the `\\?\` prefix). `arch` maps an architecture number (as a string key) to the boot file name as given. `limits` echoes the `--limit` pairs, values as strings. `switch`, `log_file` and `stop_file` are strings or `null`.
+`ports` are the configured numbers; `dhcp6` is the DHCPv6 port, listed whether or not there is an IPv6 bind to use it. `broadcast_listen` is the configured switch (boolean; it has an effect on Linux only). `relays` is the array of configured relay source addresses as IP strings (`--relay` and `relay =`), empty by default. `root` is the canonicalised path (on Windows it normally carries the `\\?\` prefix). `arch` maps an architecture number (as a string key) to the boot file name as given. `limits` echoes the `--limit` pairs, values as strings. `switch`, `log_file` and `stop_file` are strings or `null`.
 
 ### `ready`
 
 Printed once, after every socket is bound and every service thread is started (a connection to the TCP port succeeds, and datagrams to the UDP ports are read).
 
-    {"event":"ready","mode":"dhcp","binds":["192.168.77.1"],"root":"\\\\?\\D:\\lab\\root","switch":"pxelab","ports":{"dhcp":67,"dhcp_client":68,"tftp":69,"proxy":null,"http":8080},"bound":{"dhcp":["192.168.77.1:67"],"proxy":[],"tftp":["192.168.77.1:69"],"http":["192.168.77.1:8080"]},"log_file":"D:\\temp\\pxe-runs\\r1\\pxeserve.log","stop_file":null,"pid":4242}
+    {"event":"ready","mode":"dhcp","binds":["192.168.77.1"],"root":"\\\\?\\D:\\lab\\root","switch":"pxelab","ports":{"dhcp":67,"dhcp_client":68,"tftp":69,"proxy":null,"http":8080,"dhcp6":null},"bound":{"dhcp":["192.168.77.1:67"],"dhcp_broadcast":[],"proxy":[],"tftp":["192.168.77.1:69"],"http":["192.168.77.1:8080"],"dhcp6":[]},"log_file":"D:\\temp\\pxe-runs\\r1\\pxeserve.log","stop_file":null,"pid":4242}
 
 | Key | Type | Meaning |
 |---|---|---|
@@ -36,8 +36,8 @@ Printed once, after every socket is bound and every service thread is started (a
 | `binds` | array of IP strings | the addresses asked for |
 | `root` | string | served directory, canonicalised |
 | `switch` | string or null | the `--switch` text |
-| `ports` | object | the ports actually bound, taken from the first bound address of each service: `dhcp`, `tftp`, `http` (numbers or `null` when nothing of that kind is bound, for example `dhcp` with only a wildcard bind), `proxy` (`null` in full DHCP mode), and `dhcp_client` (the configured client port; it is a destination, not a listener) |
-| `bound` | object of arrays | every bound socket address as `"ip:port"` (`[::1]:69` form for IPv6) per service: `dhcp`, `proxy`, `tftp`, `http` |
+| `ports` | object | the ports actually bound, taken from the first bound address of each service: `dhcp`, `tftp`, `http` (numbers or `null` when nothing of that kind is bound, for example `dhcp` with only a wildcard bind), `proxy` (`null` in full DHCP mode), `dhcp6` (`null` without a specific IPv6 bind), and `dhcp_client` (the configured client port; it is a destination, not a listener) |
+| `bound` | object of arrays | every bound socket address as `"ip:port"` (`[::1]:69` form for IPv6) per service: `dhcp`, `dhcp_broadcast`, `proxy`, `tftp`, `http`, `dhcp6`. `dhcp_broadcast` is the receive-only socket on `255.255.255.255` that `--broadcast-listen` adds on Linux (one more than `--bind` asked for); it is empty without that flag and on other systems |
 | `log_file` | string or null | the decision log, if any |
 | `stop_file` | string or null | the path of `PXESERVE_STOP_FILE` if set |
 | `pid` | number | the process id |
