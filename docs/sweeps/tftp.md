@@ -1,5 +1,7 @@
 # pxekit-tftp: hostile-input and mutation sweep
 
+**Local paths.** Paths that begin `D:\` in this file are on the author's machine and are not part of this repository. They are kept as a record of what was read.
+
 Moved: `pxekit-tftp` is now the sibling crate `tftpkit`; the tests this sweep names live in `../tftpkit/crates/tftpkit/tests/` and the sweep record continues in `../tftpkit/docs/sweeps/pxekit-tftp-sweep.md`. The text below is the record as written and says `pxekit-tftp` throughout.
 
 Status: done 2026-12-05 on branch `sweep-tftp`. It adds tests, three fixes and this document. Style follows the

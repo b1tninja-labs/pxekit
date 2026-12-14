@@ -1,6 +1,6 @@
 # The pxeserve contract for hyperward
 
-Status: written 2026-12-05. This is the interface a calling program (`hyperward`, or a script in its lab tooling) can rely on when it starts `pxeserve` as a child process. It is enforced by `crates/pxeserve/tests/cli_binary.rs`, which runs the built binary, and was never exercised against a real Hyper-V guest (`docs/hyperv-runbook.md`). hyperward's own docs (`D:\code\hyperward\docs\mcp.md`, `deployment.md`) show it runs `vhdkit-cli.exe` as a child process under a job object; nothing in hyperward calls pxeserve yet, and how it would is for its owner to decide: this page says only what pxeserve guarantees.
+Status: written 2026-12-05. This is the interface a calling program (`hyperward`, or a script in its lab tooling) can rely on when it starts `pxeserve` as a child process. It is enforced by `crates/pxeserve/tests/cli_binary.rs`, which runs the built binary, and was never exercised against a real Hyper-V guest (`docs/hyperv-runbook.md`). hyperward is a separate project that is not part of this repository. Its docs, as read on the author's machine (`docs/mcp.md`, `deployment.md` there), show it runs `vhdkit-cli.exe` as a child process under a job object; nothing in hyperward calls pxeserve yet, and how it would is for its owner to decide: this page says only what pxeserve guarantees.
 
 Anything not listed here is not part of the contract. The human text on standard error, the order of keys inside a JSON object, and the wording of `message` can change; the keys, the `event` values, the exit codes and the stop methods are stable.
 
@@ -22,7 +22,7 @@ Order of lines for a run: optionally nothing; then exactly one of `ready` or `er
 
     {"event":"config","mode":"dhcp","binds":["192.168.77.1"],"root":"\\\\?\\D:\\lab\\root","switch":"pxelab","ports":{"dhcp":67,"dhcp_client":68,"tftp":69,"proxy":4011,"http":8080},"allow_wildcard":false,"arch":{"0":"undionly.kpxe"},"http_boot":{},"limits":{},"log_file":"D:\\temp\\pxe-runs\\r1\\pxeserve.log","stop_file":null}
 
-`ports` are the configured numbers. `root` is the canonicalised path (on Windows it normally carries the `\\?\` prefix). `arch` maps an architecture number (as a string key) to the boot file name as given. `limits` echoes the `--limit` pairs, values as strings. `switch`, `log_file` and `stop_file` are strings or `null`.
+`ports` are the configured numbers, without the DHCPv6 port: neither `config` nor `ready` reports DHCPv6, on an IPv6 bind too. `root` is the canonicalised path (on Windows it normally carries the `\\?\` prefix). `arch` maps an architecture number (as a string key) to the boot file name as given. `limits` echoes the `--limit` pairs, values as strings. `switch`, `log_file` and `stop_file` are strings or `null`.
 
 ### `ready`
 
@@ -42,7 +42,7 @@ Printed once, after every socket is bound and every service thread is started (a
 | `stop_file` | string or null | the path of `PXESERVE_STOP_FILE` if set |
 | `pid` | number | the process id |
 
-Defaults when no port flag is given: UDP 67 (DHCP), 68 (client), 69 (TFTP), 4011 (ProxyDHCP) and TCP 80 (HTTP). A caller that must not collide with something on those can choose others (each flag takes 1 to 65535; 0 is rejected), then reads the `ports` key to confirm.
+Defaults when no port flag is given: UDP 67 (DHCP), 68 (client), 69 (TFTP), 4011 (ProxyDHCP), TCP 80 (HTTP) and UDP 547 (DHCPv6, on specific IPv6 binds; no flag, `[ports] dhcp6` only). A caller that must not collide with something on those can choose others (each flag takes 1 to 65535; 0 is rejected), then reads the `ports` key to confirm.
 
 ### `stopped`
 
@@ -107,7 +107,7 @@ Architecture numbers (IANA Processor Architecture Types, read raw 2026-12-05; wh
 | 15 | x86 UEFI HTTP Boot | not used by the lab |
 | 16 | x64 UEFI HTTP Boot (Generation 2) | `http_boot` URL; a TFTP entry is optional |
 
-pxeserve has no iPXE user-class logic: an unmodified iPXE would be offered the same file again and loop. For automated tests the caller should serve a loader that does not chain (`docs/hyperv-runbook.md`, section 2).
+An unmodified iPXE would be offered the same file again and loop, unless the config file sets `ipxe_script` (or `ipxe_script_url`): a request whose user class (option 77) is exactly `iPXE` then gets the script (`docs/running.md`, "Chainloading iPXE"). That rule has no command-line flag and has not been tried with a real iPXE; for automated tests without it the caller should serve a loader that does not chain (`docs/hyperv-runbook.md`, section 2).
 
 ## Modes and the guard
 

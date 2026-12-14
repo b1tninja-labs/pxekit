@@ -1,6 +1,6 @@
 # Packet-exchange fixtures
 
-Status: format and tooling done 2026-12-05; **no real Hyper-V capture exists yet** (owner decision D7, `ROADMAP.md` row `hv.fixtures`). The Hyper-V host account used for this work lacks the Hyper-V Administrators group, so nothing was captured. `fixtures/hyperv/` is empty on purpose. The three files under `fixtures/synthetic/` are built from the specifications by the repository's own encoders and say nothing about what Hyper-V sends.
+Status: format and tooling done 2026-12-05; **no real Hyper-V capture exists yet** (owner decision D7, `ROADMAP.md` row `hv.fixtures`). The Hyper-V host account used for this work lacks the Hyper-V Administrators group, so nothing was captured. `fixtures/hyperv/` is empty on purpose. `fixtures/qemu/` holds captures of SeaBIOS with iPXE under QEMU (provenance `emulated`), which are not Hyper-V captures. The three files under `fixtures/synthetic/` are built from the specifications by the repository's own encoders and say nothing about what Hyper-V sends.
 
 A fixture is one exchange: a few packets between a booting client and a server, kept as text so that a diff shows what changed and a person can read it. The parser and writer are the `pxekit-fixtures` crate (std only).
 
@@ -51,7 +51,7 @@ len: 5
 | Key | Value |
 |---|---|
 | `name` | 1 to 64 characters of `a-z 0-9 . - _` |
-| `provenance` | `real` or `synthetic` |
+| `provenance` | `real`, `synthetic` or `emulated` |
 | `capture-date` | `YYYY-MM-DD`, or `none` |
 | `host-os-build` | free text as the host prints it (for example from `[Environment]::OSVersion` and the Windows build number), or `none` |
 | `guest-generation` | `1`, `2` or `none` |

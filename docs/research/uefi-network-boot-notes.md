@@ -1,5 +1,7 @@
 # UEFI 2.11 network boot: raw-read notes
 
+**Local paths.** Paths that begin `D:\` in this file are on the author's machine and are not part of this repository. They are kept as a record of what was read.
+
 Written 2026-12-05. Source: `D:\reference\uefi\pages\uefi-2.11\*.html`, read **raw** (each chapter converted to plain
 text outside the repository and read around the cited headings, not through a passage extract). Paraphrase only; page
 means the HTML file, section means the heading number inside it. This replaces the "script extract was partial" caveat in

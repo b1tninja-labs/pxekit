@@ -15,9 +15,10 @@ must be checked out beside this one:
 | `tftpkit` (feature `dirfs`) | `../../../tftpkit/crates/tftpkit` | `pxeserve`, `pxekit-fixtures` (dev) | TFTP codec, server and client sessions, `validate_name`, `DirFiles`, `resolve_under` |
 | `httpkit` | `../../../httpkit/crates/httpkit` | `pxekit-http` (and through its re-exports `pxeserve`) | HTTP/1.1 request head parser, `Status` and `encode_head`, `Range`, `SafePath` and `sanitize_path`, `FileProvider`, `Session` and `Config` |
 
-With this repository at `D:\code\pxekit` the siblings are `D:\code\dhcpkit`, `D:\code\tftpkit` and `D:\code\httpkit`. A checkout of
+With this repository at `<parent>/pxekit` the siblings are `<parent>/dhcpkit`, `<parent>/tftpkit` and `<parent>/httpkit`
+([dhcpkit](https://github.com/b1tninja-labs/dhcpkit), [tftpkit](https://github.com/b1tninja-labs/tftpkit), [httpkit](https://github.com/b1tninja-labs/httpkit), all public). A checkout of
 `pxekit` alone does not build, and CI that checks out only this repository breaks, so `.github/workflows/ci.yml` checks out `b1tninja-labs/dhcpkit`, `tftpkit` and `httpkit` beside `pxekit`, and a clone from GitHub needs the same layout (`git clone` all four into one parent directory). A git worktree somewhere else needs
-the three siblings reachable at the same relative place (`mklink /J` junctions beside the worktree). Their lints are
+the three siblings reachable at the same relative place (for example `mklink /J` junctions or symlinks beside the worktree). Their lints are
 their own: this workspace's `[workspace.lints]` do not apply to them, and `cargo clippy` here does not lint them.
 `pxekit-dhcp` keeps the PXE layer and the boot servers and re-exports the `dhcpkit` paths it used to define. `pxekit-http` keeps only what is
 about UEFI HTTP Boot (`bootfile`, `content_type`) and re-exports the `httpkit` names (`Session`, `Config`,

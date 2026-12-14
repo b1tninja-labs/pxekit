@@ -1,5 +1,7 @@
 # Standards and corpus gaps for pxekit and its siblings
 
+**Local paths.** Paths that begin `D:\` in this file are on the author's machine and are not part of this repository. They are kept as a record of what was read.
+
 Written 2026-12-05. A survey of which bodies of work the `primarysource` MCP catalogs and `D:\reference` already hold,
 which are missing, and what each sibling project should cite. Searches were run in this session (primarysource `rfc_*`,
 `openspecs_*`, a directory listing of `D:\reference`); anything not searched is marked so.

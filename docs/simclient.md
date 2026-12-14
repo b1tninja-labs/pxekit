@@ -38,7 +38,7 @@ let fixture_text = client.exchange().to_fixture_text("my-run", "what this run wa
 - **The server's log shows the decisions** (`OFFER` with the boot file and the architecture, the `ProxyDHCP` `ACK`, `tftp ... served`, `http ... served`).
 - **An architecture with no boot file gets silence**, logged as a drop with "no boot file for this architecture"; no default image is offered.
 - **A boot file missing from the root** gives TFTP error 1 (and HTTP 404), never an empty success.
-- **A boot file name that escapes the root** is rejected by `RawConfig::validate` before a `Config` (hence any socket) exists. A name forced past validation by building a `Config` by hand is refused by the TFTP sandbox and the secret file never reaches the wire. This second test is defence in depth: four separate checks in `pxekit-tftp` must all be broken before it fails.
+- **A boot file name that escapes the root** is rejected by `RawConfig::validate` before a `Config` (hence any socket) exists. A name forced past validation by building a `Config` by hand is refused by the TFTP sandbox and the secret file never reaches the wire. This second test is defence in depth: four separate checks in `tftpkit` must all be broken before it fails.
 - **A transcript round-trips** through `pxekit-fixtures`: written, parsed, equal to the in-memory fixture, packet for packet.
 
 Each of these was broken once (see the commit message) and the test failed.

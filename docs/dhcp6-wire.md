@@ -32,5 +32,5 @@ only; there is no proxy DHCPv6 (owner decision D3).
   scope id; without it the configuration is refused naming `interface`. The generated
   `tftp://[fe80::...]` boot URL has no zone, so clients cannot use it: give `[http_boot]` URLs.
   See `docs/running.md` for how to find the index.
-- No `--dhcp6-port` command-line flag (`cli.rs` was out of scope); set `[ports] dhcp6` in the config file.
+- No `--dhcp6-port` command-line flag; set `[ports] dhcp6` in the config file. The `config` and `ready` JSON lines do not report the DHCPv6 port or sockets.
 - Real Hyper-V Generation 2 IPv6 PXE behaviour is unverified (see `docs/research/hyperv-network-boot.md`).

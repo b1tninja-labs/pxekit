@@ -1,7 +1,13 @@
 # pxekit progress log
 
+**Local paths.** Paths that begin `D:\` in this file are on the author's machine and are not part of this repository. They are kept as a record of what was read.
+
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
+
+## 2026-12-13: public repository, documentation pass
+
+The repository is public at `https://github.com/b1tninja-labs/pxekit`, beside `dhcpkit`, `tftpkit` and `httpkit`, so decision D9 in the older table below (no GitHub repository) no longer describes the tree. The READMEs and `docs/` were checked against the code and corrected. A fresh clone of the four repositories side by side built and passed `cargo test` (461 passed, 29 ignored), `cargo test` on 1.85, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo doc --no-deps` on Windows. `ROADMAP.md` has 54 `[ok]` and 29 `[open]` rows.
 
 ## 2026-12-05: `recon3`: third ROADMAP truth pass
 
