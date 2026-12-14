@@ -73,7 +73,11 @@ mod tests {
         let mut buf = [0u8; 512];
         let started = Instant::now();
         let quiet = recv_within(&rx, &mut buf, Duration::from_millis(30));
-        assert_eq!(quiet.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        // Linux reports an expired read timeout as `WouldBlock`.
+        assert!(matches!(
+            quiet.unwrap_err().kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
         assert!(started.elapsed() >= Duration::from_millis(30));
         tx.send_to(&[7; 300], rx.local_addr().unwrap()).unwrap();
         let (n, from) = recv_within(&rx, &mut buf, Duration::from_secs(5)).unwrap();
