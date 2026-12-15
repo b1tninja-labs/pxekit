@@ -44,6 +44,10 @@ real WDS server; pxekit does not implement it.
 | iSCSI boot | out of scope | RFC 4173 (present), UEFI chapter 16 | Not built |
 | DNS and name-based HTTP Boot | `dnskit` | RFC 1034/1035 and updates | In the RFC corpus; `dnskit` session cites them |
 
+Update 2026-12-14: `primarysource` now serves `uefi_*`, `iana_*`, `msdocs_*`, `draft_*` and `tianocore_*`. The pktmon,
+iPXE and shim sources in the table were read raw that day (`docs/sources.md`, "Web-read sources re-read raw"); the pcap
+and pcapng drafts are stored and still unread.
+
 ## Recommended actions for the owner
 
 1. Fetch `MS-DHCPE` and `MS-DHCPF` into the openspecs corpus (they are catalogued but empty).

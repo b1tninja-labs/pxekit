@@ -45,15 +45,15 @@
       "url": "https://github.com/ipxe/shim/releases/download/ipxe-16.1/ipxe-shimx64.efi",
       "sha256": null,
       "pinned": false,
-      "serves": "Hyper-V Generation 2, Secure Boot on (UEFI CA template); download URL form is GitHub's standard pattern, not read from a page",
-      "licence": "shim upstream licence not confirmed; see docs/assets.md"
+      "serves": "Hyper-V Generation 2, Secure Boot on (UEFI CA template); download URL equals browser_download_url from the GitHub release API, read 2026-12-14",
+      "licence": "two-clause BSD-style terms in ipxe/shim COPYRIGHT; see docs/assets.md"
     },
     {
       "name": "wimboot",
       "url": "https://github.com/ipxe/wimboot/releases/download/v2.9.0/wimboot",
       "sha256": null,
       "pinned": false,
-      "serves": "Windows PE over iPXE, BIOS and 64-bit UEFI; download URL form is GitHub's standard pattern, not read from a page",
+      "serves": "Windows PE over iPXE, BIOS and 64-bit UEFI; download URL equals browser_download_url from the GitHub release API, read 2026-12-14",
       "licence": "GPL-2.0 per ipxe.org/wimboot"
     }
   ]

@@ -133,7 +133,7 @@ top-level keys break the loop:
 A request whose user class (option 77) is exactly `iPXE` (case-sensitive) gets the script instead of the
 per-architecture file; any other request, and any class without a configured target, is unchanged. The option is decoded
 as RFC 3004 length-prefixed instances, and a value that is not laid out that way is read as one plain class, because
-iPXE's own documentation says it sends the bare string (ipxe.org, web-read, summarised, unverified). The iPXE ROM in
+iPXE sends the bare string (`ipxe.org/cfg/user-class` and the iPXE v2.0.0 source, read 2026-12-14, `docs/sources.md`). The iPXE ROM in
 QEMU was seen sending option 77 `iPXE` (`docs/research/qemu-capture-notes.md`), but that run set no script, so no real
 iPXE has been handed one.
 
