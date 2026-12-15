@@ -531,6 +531,73 @@ fn print_config_lists_the_boot_server_and_bootp_settings() {
 }
 
 #[test]
+fn print_config_lists_the_diagnostic_switches() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+
+    let args = with(base(&dir, &ports), &["--print-config"]);
+    let (code, events, err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(events[0].get("log_packets"), &Json::Bool(false));
+    assert_eq!(events[0].get("pxe_vendor_option"), &Json::Bool(false));
+
+    let args = with(
+        base(&dir, &ports),
+        &[
+            "--log-packets",
+            "--pxe-vendor-option",
+            "--mode",
+            "dhcp",
+            "--switch",
+            "lab",
+            "--i-am-the-only-dhcp-server",
+            "no-other-dhcp-server-on-this-switch",
+            "--print-config",
+        ],
+    );
+    let (code, events, err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(events[0].get("log_packets"), &Json::Bool(true));
+    assert_eq!(events[0].get("pxe_vendor_option"), &Json::Bool(true));
+
+    // The vendor option needs full DHCP; a proxy has nothing to add.
+    let args = with(
+        base(&dir, &ports),
+        &["--pxe-vendor-option", "--print-config"],
+    );
+    let (code, _, _) = run_to_exit(&args, &[]);
+    assert_eq!(code, 2);
+}
+
+/// The contract names every key of the `config` line (`docs/hyperward-contract.md`), and the
+/// two diagnostic flags and their file keys appear in the user guide.
+#[test]
+fn the_documents_name_every_print_config_key_and_the_diagnostic_switches() {
+    let contract = include_str!("../../../docs/hyperward-contract.md");
+    let running = include_str!("../../../docs/running.md");
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let args = with(base(&dir, &ports), &["--print-config"]);
+    let (code, events, err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 0, "{err}");
+    for key in events[0].keys() {
+        assert!(
+            contract.contains(&format!("\"{key}\"")) || contract.contains(&format!("`{key}`")),
+            "the contract does not name the config key `{key}`"
+        );
+    }
+    for name in [
+        "log-packets",
+        "pxe-vendor-option",
+        "log_packets",
+        "pxe_vendor_option",
+    ] {
+        assert!(running.contains(name), "docs/running.md lacks {name}");
+        assert!(contract.contains(name), "the contract lacks {name}");
+    }
+}
+
+#[test]
 fn print_config_rejects_what_a_run_would_reject() {
     let dir = Dir::new("root");
     let ports = Ports::free();

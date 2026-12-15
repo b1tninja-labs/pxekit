@@ -289,6 +289,7 @@ pub struct Server {
     leases: Option<Leases>,
     names: NameInfo,
     bootp: Option<BootpConfig>,
+    pxe_vendor_option: bool,
 }
 
 impl Server {
@@ -366,6 +367,7 @@ impl Server {
             leases,
             names: NameInfo::default(),
             bootp: None,
+            pxe_vendor_option: false,
         })
     }
 
@@ -386,6 +388,16 @@ impl Server {
         }
         self.bootp = Some(bootp);
         Ok(self)
+    }
+
+    /// In [`Mode::Full`], put option 43 with `PXE_DISCOVERY_CONTROL` "use the boot file" in the OFFER
+    /// and ACK of a `PXEClient` that is given a boot file, as a `ProxyDHCP` offer always does. Off by
+    /// default, so a full-mode reply is unchanged unless asked; `HTTPClient` replies never carry it,
+    /// and a proxy offer is not affected.
+    #[must_use]
+    pub fn with_pxe_vendor_option(mut self, on: bool) -> Self {
+        self.pxe_vendor_option = on;
+        self
     }
 
     /// Set the name service information passed to `HTTPClient` clients.
@@ -760,6 +772,17 @@ impl Server {
         let Some(ci) = ci else { return };
         if let Some(t) = self.target_for(ci) {
             self.add_boot_fields(req, reply, ci, &t);
+            if self.pxe_vendor_option && ci.kind == ClientKind::Pxe {
+                // Intel PXE 2.1 Table 2-1: sub-option 6 (1 octet), bit 3 "use the boot file named in
+                // the reply"; `encode` ends the option with sub-option 255.
+                let v = PxeVendorOptions {
+                    discovery_control: Some(discovery::USE_BOOTFILE),
+                    ..Default::default()
+                };
+                if let Ok(v) = v.encode() {
+                    reply.options.set(code::VENDOR_SPECIFIC, v);
+                }
+            }
         }
     }
 

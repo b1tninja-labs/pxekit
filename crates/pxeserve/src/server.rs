@@ -379,6 +379,7 @@ fn dhcp_responders(
             boot: table.clone(),
             max_reply_len: 1472,
         })
+        .map(|core| core.with_pxe_vendor_option(config.pxe_vendor_option))
         .and_then(|core| match &config.bootp_file {
             Some(file) => core.with_bootp(dhcp_core::BootpConfig {
                 boot_file: file.name.replace('\\', "/"),

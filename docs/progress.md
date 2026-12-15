@@ -5,6 +5,31 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-15: `dhcpdiag`: `--log-packets` and `--pxe-vendor-option`
+
+Two diagnostics for the first real Hyper-V Generation 1 run (legacy adapter, ROM "Hyper-V PXE Network Boot 09.14.2011"),
+which gets the OFFER and ACK from full DHCP and then sends DECLINE, the gap between ACK and DECLINE doubling (8, 16, 32 s).
+Both are off by default and a default run is unchanged.
+
+- `--log-packets` (file key `log_packets`, `--print-config` key `log_packets`): the existing `HexCapture::On` of the log,
+  which `main` had hard-wired to Off, is now reachable. Every DHCPv4 and DHCPv6 request that reaches the responder and every
+  reply sent adds a `kind=packet` line with the whole datagram as lowercase hex and a decoded summary: for a request the
+  op, message type, whole `flags` field, the broadcast bit, `giaddr`, `ciaddr` and the option codes; for a reply the type,
+  the destination it really went to, `flags`, `yiaddr`, `siaddr`, `giaddr` and the option codes. Datagrams dropped before
+  decoding keep their old capture beside the `dropped` line. The format is in `docs/hyperward-contract.md`.
+- `--pxe-vendor-option` (file key `pxe_vendor_option`, `--print-config` key `pxe_vendor_option`): in full DHCP, the OFFER and
+  ACK of a `PXEClient` that is given a boot file carry option 43 = `06 01 08 FF` (`PXE_DISCOVERY_CONTROL`, value 8 "use the
+  boot file", `PXE_END`). The values are Intel PXE 2.1 Table 2-1 as recorded in `docs/research/intel-pxe-spec-notes.md`
+  section 4 and are the `discovery::USE_BOOTFILE` constant and `PxeVendorOptions` encoder that a ProxyDHCP offer already
+  uses. Never for `HTTPClient`; refused with `--mode proxydhcp` (a proxy offer always has it). The core gained
+  `Server::with_pxe_vendor_option`, so `ServerConfig` is unchanged.
+- Whether option 43 makes the Hyper-V ROM stop sending DECLINE is not known: nothing was run on Hyper-V. The flag exists to
+  find out, and `--log-packets` to show what the ROM sent and what the server answered.
+- Tests: `crates/pxekit-dhcp/tests/pxe_vendor_option.rs`, `crates/pxeserve/tests/diag_flags.rs` (the binary on loopback,
+  replies read from the wire and from the log's hex), the summaries in `server/dhcp.rs`, flag and key parsing in `cli.rs`
+  and `config.rs`, and `cli_binary.rs` for `--print-config` and the document check. Each feature was broken once and a
+  test failed (see the commit message).
+
 ## 2026-12-14: `targetmap`: dot segments are refused, and the row now says so
 
 Decision, no server code changed. `http.target.map` said dot segments are removed by the RFC 3986 5.2.4 algorithm; the

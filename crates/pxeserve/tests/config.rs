@@ -698,3 +698,49 @@ fn bootp_needs_a_file_and_addresses_need_full_dhcp() {
     ok.dhcp_ack = Some(DHCP_ACK_TEXT.to_owned());
     assert!(ok.validate().unwrap().bootp_addresses);
 }
+
+#[test]
+fn the_diagnostic_switches_are_off_by_default_and_parse_as_booleans() {
+    let t = Tree::new();
+    let c = t.raw("").validate().unwrap();
+    assert!(!c.log_packets);
+    assert!(!c.pxe_vendor_option);
+    // `log_packets` works in either mode.
+    assert!(
+        t.raw("log_packets = true\n")
+            .validate()
+            .unwrap()
+            .log_packets
+    );
+    assert!(
+        !t.raw("log_packets = false\n")
+            .validate()
+            .unwrap()
+            .log_packets
+    );
+    for text in ["log_packets = yes\n", "pxe_vendor_option = 1\n"] {
+        let key = text.split(' ').next().unwrap();
+        let e = err_of(&t.raw(text));
+        assert!(msg(&e).contains(&format!("`{key}`")), "{text}: {e}");
+    }
+    // Each key may appear once.
+    let twice = RawConfig::parse("log_packets = true\nlog_packets = false\n", "test");
+    assert!(matches!(twice, Err(ConfigError::DuplicateKey { .. })));
+}
+
+#[test]
+fn pxe_vendor_option_is_for_full_dhcp_only() {
+    let t = Tree::new();
+    let e = err_of(&t.raw("pxe_vendor_option = true\n"));
+    assert!(msg(&e).contains("`pxe_vendor_option`"), "{e}");
+    let mut full = t.raw("mode = dhcp\nswitch = s\npxe_vendor_option = true\n");
+    full.dhcp_ack = Some(DHCP_ACK_TEXT.to_owned());
+    assert!(full.validate().unwrap().pxe_vendor_option);
+    // Off is fine anywhere.
+    assert!(
+        !t.raw("pxe_vendor_option = false\n")
+            .validate()
+            .unwrap()
+            .pxe_vendor_option
+    );
+}

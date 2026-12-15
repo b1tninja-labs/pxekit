@@ -108,6 +108,8 @@ impl Tree {
             boot_servers: BTreeMap::new(),
             bootp_file: None,
             bootp_addresses: false,
+            log_packets: false,
+            pxe_vendor_option: false,
             http_boot_urls,
             ipxe_script: None,
             ipxe_script_url: None,

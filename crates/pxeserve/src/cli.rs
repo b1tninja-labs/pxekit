@@ -132,6 +132,12 @@ files:
                                 (--mode dhcp and --bootp-file only)
   --limit KEY=VALUE             pass a limit through to the limits module
 
+diagnostics:
+  --log-packets                 log every DHCP datagram received and sent as hex (kind=packet
+                                lines), with a decoded summary (default: no payload is logged)
+  --pxe-vendor-option           --mode dhcp only: add option 43 (PXE_DISCOVERY_CONTROL, use the
+                                boot file) to the OFFER and ACK of a PXEClient (default: off)
+
 ports:
   --dhcp-port N (67)  --dhcp-client-port N (68)  --tftp-port N (69)
   --proxy-port N (4011)  --http-port N (80, TCP)
@@ -202,7 +208,13 @@ where
         let option = format!("--{name}");
         if matches!(
             name,
-            "allow-wildcard" | "bootp-addresses" | "broadcast-listen" | "print-config" | "quiet"
+            "allow-wildcard"
+                | "bootp-addresses"
+                | "broadcast-listen"
+                | "log-packets"
+                | "print-config"
+                | "pxe-vendor-option"
+                | "quiet"
         ) {
             if inline.is_some() {
                 return Err(CliError::UnexpectedValue(option));
@@ -221,6 +233,16 @@ where
                 "broadcast-listen" => inv
                     .overrides
                     .broadcast_listen
+                    .replace("true".to_owned())
+                    .is_some(),
+                "log-packets" => inv
+                    .overrides
+                    .log_packets
+                    .replace("true".to_owned())
+                    .is_some(),
+                "pxe-vendor-option" => inv
+                    .overrides
+                    .pxe_vendor_option
                     .replace("true".to_owned())
                     .is_some(),
                 "print-config" => std::mem::replace(&mut inv.print_config, true),

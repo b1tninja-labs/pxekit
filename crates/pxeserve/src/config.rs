@@ -36,7 +36,8 @@
 //! Top-level keys: `root`, `log_file`, `bind`, `relay` (see [`Config::relays`]), `allow_wildcard`, `broadcast_listen` (Linux, see
 //! [`Config::broadcast_listen`]), `mode`, `switch`, `interface` (the
 //! IPv6 interface index, see [`Config::interface`]), `bootp_file` and `bootp_addresses` (see
-//! [`Config::bootp_file`]). Full DHCP is
+//! [`Config::bootp_file`]), `log_packets` ([`Config::log_packets`]) and `pxe_vendor_option`
+//! ([`Config::pxe_vendor_option`]). Full DHCP is
 //! acknowledged only on the command line (`--i-am-the-only-dhcp-server`), never in a file, so a copied
 //! config cannot switch a lab server into answering as the DHCP server.
 //!
@@ -259,6 +260,10 @@ pub struct BootFile {
 
 /// A fully validated configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each switch is its own flag and key with its own documentation and default"
+)]
 pub struct Config {
     /// The addresses to bind, non-empty.
     pub binds: Vec<IpAddr>,
@@ -300,6 +305,12 @@ pub struct Config {
     /// Give a BOOTP client that has no address one from the pool, with an infinite lease. Full
     /// DHCP only, and only with [`Config::bootp_file`]. Off by default.
     pub bootp_addresses: bool,
+    /// Log every `DHCPv4` and `DHCPv6` datagram received or sent as hex (`kind=packet` lines) with a
+    /// decoded summary. Off by default: the log then carries no payload.
+    pub log_packets: bool,
+    /// In full DHCP mode, add option 43 with `PXE_DISCOVERY_CONTROL` "use the boot file" to the
+    /// OFFER and ACK of a `PXEClient`. Off by default.
+    pub pxe_vendor_option: bool,
     /// Client architecture number to HTTP-boot URL.
     pub http_boot_urls: BTreeMap<u16, String>,
     /// The iPXE chainload script (a file under the root) handed to clients whose user class is
@@ -344,6 +355,10 @@ pub struct RawConfig {
     pub bootp_file: Option<String>,
     /// `bootp_addresses`.
     pub bootp_addresses: Option<String>,
+    /// `log_packets`.
+    pub log_packets: Option<String>,
+    /// `pxe_vendor_option`.
+    pub pxe_vendor_option: Option<String>,
     /// `[boot_server]` entries in order.
     pub boot_server: Vec<(String, String)>,
     /// `[arch]` entries in order.
@@ -447,6 +462,8 @@ impl RawConfig {
             ("", "ipxe_script_url") => once(&mut self.ipxe_script_url, key, value)?,
             ("", "bootp_file") => once(&mut self.bootp_file, key, value)?,
             ("", "bootp_addresses") => once(&mut self.bootp_addresses, key, value)?,
+            ("", "log_packets") => once(&mut self.log_packets, key, value)?,
+            ("", "pxe_vendor_option") => once(&mut self.pxe_vendor_option, key, value)?,
             ("boot_server", k) => push_unique(&mut self.boot_server, section, k, value)?,
             ("ports", k) if PORT_KEYS.contains(&k) => {
                 if self.ports.insert(k.to_owned(), value.to_owned()).is_some() {
@@ -505,6 +522,8 @@ impl RawConfig {
             (&mut self.ipxe_script_url, other.ipxe_script_url),
             (&mut self.bootp_file, other.bootp_file),
             (&mut self.bootp_addresses, other.bootp_addresses),
+            (&mut self.log_packets, other.log_packets),
+            (&mut self.pxe_vendor_option, other.pxe_vendor_option),
         ];
         for (slot, new) in scalars {
             if new.is_some() {
@@ -555,6 +574,18 @@ impl RawConfig {
             });
         }
         let (bootp_file, bootp_addresses) = self.validate_bootp(&root, &mode)?;
+        let log_packets = parse_bool("log_packets", self.log_packets.as_deref())?;
+        let pxe_vendor_option = parse_bool("pxe_vendor_option", self.pxe_vendor_option.as_deref())?;
+        if pxe_vendor_option && matches!(mode, Mode::ProxyDhcp) {
+            return Err(ConfigError::InvalidValue {
+                key: "pxe_vendor_option".to_owned(),
+                value: "true".to_owned(),
+                reason:
+                    "only full DHCP (`--mode dhcp`) needs it: a ProxyDHCP offer always carries \
+                         option 43"
+                        .to_owned(),
+            });
+        }
         let http_boot_urls = self.validate_http_urls()?;
         let ipxe_script = self.validate_ipxe_script(&root)?;
         let ipxe_script_url = self.validate_ipxe_script_url()?;
@@ -582,6 +613,8 @@ impl RawConfig {
             boot_servers,
             bootp_file,
             bootp_addresses,
+            log_packets,
+            pxe_vendor_option,
             http_boot_urls,
             ipxe_script,
             ipxe_script_url,

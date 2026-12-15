@@ -74,6 +74,8 @@ fn rig(client: &UdpSocket) -> (RunningServer, Tree) {
         boot_servers: BTreeMap::new(),
         bootp_file: None,
         bootp_addresses: false,
+        log_packets: false,
+        pxe_vendor_option: false,
         http_boot_urls: BTreeMap::new(),
         limits: Vec::new(),
     };

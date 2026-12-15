@@ -105,7 +105,7 @@ fn print_config_line(config: &Config) -> ExitCode {
     write_identity(&mut s, config);
     let _ = write!(
         s,
-        ",\"ports\":{},\"allow_wildcard\":{},\"broadcast_listen\":{},\"relays\":{},\"arch\":{},\"boot_server\":{},\"bootp_file\":{},\"bootp_addresses\":{},\"http_boot\":{},\"limits\":{},\"log_file\":{},\"stop_file\":{}}}",
+        ",\"ports\":{},\"allow_wildcard\":{},\"broadcast_listen\":{},\"relays\":{},\"arch\":{},\"boot_server\":{},\"bootp_file\":{},\"bootp_addresses\":{},\"log_packets\":{},\"pxe_vendor_option\":{},\"http_boot\":{},\"limits\":{},\"log_file\":{},\"stop_file\":{}}}",
         configured_ports(config),
         config.allow_wildcard,
         config.broadcast_listen,
@@ -127,6 +127,8 @@ fn print_config_line(config: &Config) -> ExitCode {
             .as_ref()
             .map_or_else(|| "null".to_owned(), |f| jstr(&f.name)),
         config.bootp_addresses,
+        config.log_packets,
+        config.pxe_vendor_option,
         object(
             config
                 .http_boot_urls
@@ -322,7 +324,12 @@ fn run(config: &Config, quiet: bool) -> ExitCode {
 }
 
 fn open_log(config: &Config, max_bytes: u64) -> std::io::Result<PacketLog> {
-    let log = PacketLog::new(Arc::new(SystemClock), HexCapture::Off)
+    let hex = if config.log_packets {
+        HexCapture::On
+    } else {
+        HexCapture::Off
+    };
+    let log = PacketLog::new(Arc::new(SystemClock), hex)
         .with_max_file_bytes(max_bytes)
         .with_memory();
     match &config.log_file {
