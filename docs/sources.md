@@ -156,8 +156,7 @@ timestamps are; what the Secure Boot templates trust; anything a Hyper-V guest a
 
 - pktmon flag spellings used by `scripts/capture-hyperv.ps1` were read on Microsoft Learn (`start`, `filter add`, `filter remove`, `stop`, `etl2pcap`; see "Web-read sources re-read raw"); the elevation requirement, MAC filter spelling and etl2pcap timestamp fidelity were not stated there. Never run on a host.
 
-- No source named in this file is web-read since 2026-12-14. A row that cites one may be built on the text recorded above, not on the earlier summaries.
-  records sha256 and date, and confirms each key name before a row is built.
+- No source named in this file is web-read since 2026-12-14. A row that cites one may be built on the text recorded above, not on the earlier summaries. "Web-read sources re-read raw" records sha256 and date, and confirms each key name before a row is built.
 - Name: `pxekit` was not checked for crates.io, PyPI or trademarks (the scaffold's README says the name is not reserved).
 
 ## Boot assets

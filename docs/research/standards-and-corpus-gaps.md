@@ -38,8 +38,8 @@ real WDS server; pxekit does not implement it.
 | Intel PXE 2.1 original | `src.intel-pxe`, option 43 sub-options | Intel (unreachable) | Extract exists from a mirror; owner decision D6 |
 | Hyper-V behaviour: Generation 1 versus 2, network boot, WMI | `hv.*` rows | Microsoft Learn pages and the `Msvm_*` WMI reference | Not in `msdocs` as far as the listing shows (no Hyper-V file in `raw/`); read through fetch only |
 | pktmon and `etl2pcap` | capture scripts | Microsoft Learn | Read via a summarising fetch on 2026-12-05; re-read raw |
-| iPXE documentation and boot-script semantics | assets, `hv.nbp` | ipxe.org | Web-read only |
-| Secure Boot and shim signing facts | `docs/assets.md` | UEFI 2.11 chapter on Secure Boot, the shim project | UEFI is on disk; shim is web-read |
+| iPXE documentation and boot-script semantics | assets, `hv.nbp` | ipxe.org | Re-read raw 2026-12-14 (`docs/sources.md`, "Web-read sources re-read raw") |
+| Secure Boot and shim signing facts | `docs/assets.md` | UEFI 2.11 chapter on Secure Boot, the shim project | UEFI is on disk; the shim pages were re-read raw 2026-12-14 (`src.recheck`) |
 | SMBIOS or ACPI identification of the guest | optional PXE client identification | DMTF SMBIOS, ACPI spec | Not searched; probably out of scope |
 | iSCSI boot | out of scope | RFC 4173 (present), UEFI chapter 16 | Not built |
 | DNS and name-based HTTP Boot | `dnskit` | RFC 1034/1035 and updates | In the RFC corpus; `dnskit` session cites them |
@@ -53,5 +53,5 @@ and pcapng drafts are stored and still unread.
 1. Fetch `MS-DHCPE` and `MS-DHCPF` into the openspecs corpus (they are catalogued but empty).
 2. Decide D6: whether the Intel PXE extract from the UMBC mirror is acceptable, or an Intel-origin copy is needed.
 3. Add pcap and pcapng sources to a corpus (or approve a one-off fetch of the IETF drafts) so `pcapkit` can cite them.
-4. Add the Microsoft Learn Hyper-V network-boot pages to `msdocs` so `hv.*` rows can leave `(web-read)` status.
+4. Add the Microsoft Learn Hyper-V network-boot pages to `msdocs` so `hv.*` rows no longer rest on a fetch tool (the pages were re-read raw 2026-12-14, `src.recheck`; the corpus step is still open).
 5. Real captures remain blocked on a Hyper-V Administrators account (D7).
