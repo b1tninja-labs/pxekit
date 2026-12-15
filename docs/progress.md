@@ -473,3 +473,12 @@ nothing ran on Hyper-V.
   anything. Hashes hold only for the recorded toolchain.
 - `ROADMAP.md` `hv.nbp` is `[ok]` on `crates/pxekit/tests/nbp_sources.rs` (sources, markers, recorded hashes, no
   committed binary) plus the manual QEMU scripts. Merged with `src.recheck` and `http.target.map`; the count is 67 of 83.
+
+## 2026-12-15: Gen 2 HTTP Boot, measured negative (run 8)
+
+Hyper-V Generation 2 guest, Secure Boot off, NIC first in the boot order, `pxeserve --log-packets --pxe-vendor-option` with
+`--http-boot-url 16=http://192.168.77.1:8080/pxekit-nbp-uefi.efi` and `--arch 7=pxekit-nbp-uefi.efi`. The firmware's DISCOVER
+and REQUEST carried only `PXEClient:Arch:00007:UNDI:003000` (options 53, 57, 55, 97, 94, 93, 60): no `HTTPClient` class, no
+architecture 16. `pxeserve` logged no HTTP request, and the guest booted `pxekit-nbp-uefi.efi` over the TFTP fallback, as in
+run 7. So `hv.gen2.http` stays `[open]` with this recorded as a measured negative; whether another firmware setting turns on
+UEFI HTTP Boot in Hyper-V is unknown. The run folder (`pxelab-run8`) is outside the repository.
