@@ -1002,10 +1002,11 @@ fn http_connection_idle_past_the_limit_is_closed_and_frees_its_slot() {
     let http = server.addrs().http[0];
     let mut idle = connect(http);
     let started = Instant::now();
-    assert!(
-        closes_within(&mut idle, WAIT),
-        "an idle connection was never closed"
-    );
+    let mut said = Vec::new();
+    idle.read_to_end(&mut said)
+        .expect("an idle connection was never closed");
+    // No request was begun, so there is nothing to answer: no 408.
+    assert_eq!(String::from_utf8_lossy(&said), "");
     assert!(
         started.elapsed() >= Duration::from_millis(100),
         "closed after {:?}, before the idle limit",
@@ -1037,26 +1038,104 @@ fn http_slow_head_is_cut_although_every_byte_is_progress() {
     let started = Instant::now();
     let mut head = b"GET /pxelinux.0 HTTP/1.1\r\nX-Slow: ".to_vec();
     head.resize(head.len() + 4000, b'a');
-    let mut cut = false;
+    // Each read doubles as the 30 ms pause between bytes.
+    slow.set_read_timeout(Some(Duration::from_millis(30)))
+        .unwrap();
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 512];
     for b in head {
-        if slow.write_all(&[b]).is_err() {
-            cut = true;
-            break;
+        // A write can fail once the server is done; the reply is still there to be read.
+        let _ = slow.write_all(&[b]);
+        match slow.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => reply.extend_from_slice(&buf[..n]),
+            Err(e) if is_timeout(&e) => {}
+            Err(e) => panic!("reset instead of the reply: {e}"),
         }
-        if started.elapsed() > Duration::from_secs(5) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a trickled head held the connection for {:?}",
+            started.elapsed()
+        );
     }
+    let text = String::from_utf8_lossy(&reply);
     assert!(
-        cut || closes_within(&mut slow, Duration::from_secs(2)),
-        "a trickled head held the connection for {:?}",
-        started.elapsed()
+        text.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+        "{text:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    wait_for_line(&log, "408 logged", |l| l.contains("-> 408"));
     wait_for_line(&log, "slow head", |l| {
         l.contains("proto=http") && l.contains("request head too slow")
     });
+}
+
+#[test]
+fn http_head_left_unfinished_is_answered_408_and_closed_in_stages() {
+    let tree = Tree::new();
+    let limits = roomy_limits().with_idle_timeout(Duration::from_millis(300));
+    let (server, _log) = start(&tree, limits);
+    let http = server.addrs().http[0];
+    // Silent after the bytes, inside the request line and after it. The helper goes on writing
+    // once it has the reply, which a full close would answer with a reset.
+    for partial in ["GET /pxe", "GET /pxelinux.0 HTTP/1.1\r\nHost: x\r\n"] {
+        assert_answered_and_closed_without_reset(http, partial.as_bytes(), "408");
+    }
+    // A HEAD gets the status without content.
+    let mut s = connect(http);
+    s.write_all(b"HEAD /pxelinux.0 HTTP/1.1\r\n").unwrap();
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 408 "), "{reply:?}");
+    assert!(reply.contains("Connection: close\r\n"), "{reply:?}");
+    assert!(reply.ends_with("\r\n\r\n"), "{reply:?}");
+}
+
+#[test]
+fn http_408_is_for_a_begun_request_not_for_a_quiet_kept_alive_connection() {
+    let tree = Tree::new();
+    let limits = roomy_limits().with_idle_timeout(Duration::from_millis(300));
+    let (server, log) = start(&tree, limits);
+    let http = server.addrs().http[0];
+    let request = "GET /pxelinux.0 HTTP/1.1\r\nHost: x\r\n\r\n";
+
+    // Answered, then quiet: closed with nothing more said.
+    let mut quiet = connect(http);
+    quiet.write_all(request.as_bytes()).unwrap();
+    assert_eq!(read_response(&mut quiet, false).status, 200);
+    let mut said = Vec::new();
+    quiet.read_to_end(&mut said).unwrap();
+    assert_eq!(String::from_utf8_lossy(&said), "");
+    wait_for_line(&log, "idle close", |l| l.contains("idle timeout"));
+    assert_eq!(count_lines(&log, |l| l.contains("408")), 0);
+
+    // Answered, with the start of a second request behind the first in the same write.
+    let mut begun = connect(http);
+    write!(begun, "{request}GET /pxe").unwrap();
+    assert_eq!(read_response(&mut begun, false).status, 200);
+    assert_eq!(read_response(&mut begun, false).status, 408);
+}
+
+#[test]
+fn http_slot_is_freed_after_a_408_although_the_client_never_closes() {
+    let tree = Tree::new();
+    let limits = roomy_limits()
+        .with_max_http_connections(1)
+        .with_idle_timeout(Duration::from_millis(200));
+    let (server, _log) = start(&tree, limits);
+    let http = server.addrs().http[0];
+    let mut held = connect(http);
+    held.write_all(b"GET /pxe").unwrap();
+    assert_eq!(read_response(&mut held, false).status, 408);
+    // `held` stays open. The staged close lasts a second at most.
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        if get(http, "/pxelinux.0", "").status == 200 {
+            break;
+        }
+        assert!(Instant::now() < end, "slot never freed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

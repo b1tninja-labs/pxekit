@@ -5,6 +5,15 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-14: `http408`: a slow request head is answered 408
+
+`httpkit` could already say 408; `pxeserve` never told its `Session` the time and closed a slow head with no response.
+The session now keeps the idle and head limits (both `idle_timeout_secs`, its minimum-rate rule off) and the reply is
+closed in stages, so such a connection can be held up to one second longer than before. `pxekit-http` re-exports the
+time-limit types. `http.status` is `[ok]`, its wording corrected to 431 for an oversize header section: 64 of 83 rows.
+Each break named in the row was made in a scratch copy and a test failed. One bound has no test: the single attempt at
+writing the 408 to a client that is not reading. Built against `httpkit` `269b76e`. Tested on loopback only.
+
 ## 2026-12-14: `cliconf`: configuration for what the cores already did
 
 `pxeserve` gained `bootp_file` and `bootp_addresses` (`--bootp-file`, `--bootp-addresses`), `[boot_server]`

@@ -12,7 +12,8 @@ pub mod content_type;
 pub use bootfile::{BootHost, BootUrlError, boot_url, dhcpv4_option67, dhcpv6_option59};
 pub use content_type::{ContentTypePolicy, content_type_for, uefi_content_type};
 pub use httpkit::{
-    Authority, Config, ContentTypeFn, FileProvider, Host, Limits, MemoryFiles, Method, ParseError,
-    PathError, RangeOutcome, Request, ResponseError, SafePath, Session, Status, Version,
-    encode_head, evaluate_range, octet_stream, parse_head, sanitize_path,
+    Authority, CloseReason, CloseStage, Config, ContentTypeFn, Deadline, DeadlineKind,
+    FileProvider, Host, Limits, MemoryFiles, Method, ParseError, PathError, RangeOutcome, Request,
+    ResponseError, SafePath, Session, Status, Timeouts, Version, encode_head, evaluate_range,
+    octet_stream, parse_head, sanitize_path,
 };

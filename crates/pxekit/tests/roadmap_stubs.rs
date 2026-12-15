@@ -83,9 +83,7 @@ fn http_range() {}
 
 // http.keepalive: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "http.status: not built; see ROADMAP.md"]
-fn http_status() {}
+// http.status: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "http.target.map: not built; see ROADMAP.md"]
