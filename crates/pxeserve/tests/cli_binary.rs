@@ -488,6 +488,49 @@ fn print_config_lists_the_dhcpv6_port_broadcast_listen_and_relays() {
 }
 
 #[test]
+fn print_config_lists_the_boot_server_and_bootp_settings() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+
+    let args = with(base(&dir, &ports), &["--print-config"]);
+    let (code, events, err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 0, "{err}");
+    let e = &events[0];
+    assert_eq!(e.get("boot_server").keys(), [] as [&str; 0]);
+    assert_eq!(e.get("bootp_file"), &Json::Null);
+    assert_eq!(e.get("bootp_addresses"), &Json::Bool(false));
+
+    let args = with(
+        base(&dir, &ports),
+        &[
+            "--arch",
+            "7=elsewhere.efi",
+            "--boot-server",
+            "7=192.0.2.9",
+            "--bootp-file",
+            "boot.bin",
+            "--bootp-addresses",
+            "--mode",
+            "dhcp",
+            "--switch",
+            "lab",
+            "--i-am-the-only-dhcp-server",
+            "no-other-dhcp-server-on-this-switch",
+            "--relay",
+            "fd00::1",
+            "--print-config",
+        ],
+    );
+    let (code, events, err) = run_to_exit(&args, &[]);
+    assert_eq!(code, 0, "{err}");
+    let e = &events[0];
+    assert_eq!(e.get("boot_server").get("7").str(), "192.0.2.9");
+    assert_eq!(e.get("bootp_file").str(), "boot.bin");
+    assert_eq!(e.get("bootp_addresses"), &Json::Bool(true));
+    assert_eq!(e.get("relays").strings(), ["fd00::1"]);
+}
+
+#[test]
 fn print_config_rejects_what_a_run_would_reject() {
     let dir = Dir::new("root");
     let ports = Ports::free();

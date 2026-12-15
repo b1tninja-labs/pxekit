@@ -18,8 +18,9 @@
 //! * Each peer address has a token bucket per protocol family ([`RateLimiter`]); DHCP clients
 //!   that have no address yet are keyed by hardware address. That key is the sender's choice, so
 //!   all DISCOVERs, and all other requests from 0.0.0.0, also share one bucket each.
-//! * A DHCP request with a non-zero `giaddr` is answered only when its source address is a
-//!   configured relay ([`Config::relays`]); otherwise any host could aim the reply.
+//! * A DHCP request with a non-zero `giaddr`, or a `DHCPv6` Relay-forward, is answered only when
+//!   its source address is a configured relay ([`Config::relays`]); otherwise any host could aim
+//!   the reply.
 //! * A DHCP reply larger than [`AMPLIFY_FACTOR`] times its request is not sent. TFTP and HTTP
 //!   answers to a bad request are small errors; TFTP DATA only follows a request that the
 //!   session accepted and is paced by the client's ACKs.
@@ -89,6 +90,8 @@ pub struct ServerOptions {
     pub clock: Arc<dyn Clock>,
     /// The port `DHCPv6` replies are sent to (546, RFC 9915 section 7.2); tests move it.
     pub dhcp6_client_port: u16,
+    /// The port `DHCPv6` Relay-reply messages are sent to (547, the same section); tests move it.
+    pub dhcp6_relay_port: u16,
 }
 
 impl Default for ServerOptions {
@@ -99,6 +102,7 @@ impl Default for ServerOptions {
             pool: None,
             clock: Arc::new(SystemClock),
             dhcp6_client_port: dhcp6::CLIENT_PORT,
+            dhcp6_relay_port: dhcp6::RELAY_PORT,
         }
     }
 }
@@ -375,6 +379,13 @@ fn dhcp_responders(
             boot: table.clone(),
             max_reply_len: 1472,
         })
+        .and_then(|core| match &config.bootp_file {
+            Some(file) => core.with_bootp(dhcp_core::BootpConfig {
+                boot_file: file.name.replace('\\', "/"),
+                automatic_addresses: config.bootp_addresses,
+            }),
+            None => Ok(core),
+        })
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
     };
     // Two keys: DISCOVERs, and the other requests from 0.0.0.0.
@@ -402,6 +413,8 @@ fn dhcp_responders(
             client_port: config.ports.dhcp_client,
             limiter: Arc::clone(limiter),
             relays: config.relays.clone(),
+            bootp: config.bootp_file.is_some(),
+            bootp_allocates: config.bootp_addresses,
             unaddressed: Arc::clone(&unaddressed),
         };
         // The broadcast socket only receives: its replies leave by the bound socket, and it
@@ -453,7 +466,7 @@ impl RunningServer {
                 socket,
                 ip,
                 config,
-                options.dhcp6_client_port,
+                (options.dhcp6_client_port, options.dhcp6_relay_port),
                 Arc::clone(&dhcp6_limiter),
             )?;
             self.service("pxeserve-dhcp6", move || r.run())?;

@@ -269,6 +269,50 @@ fn relay_is_a_repeatable_option() {
 }
 
 #[test]
+fn boot_server_and_bootp_options() {
+    let a = run(&[
+        "--boot-server",
+        "7=10.0.0.9",
+        "--boot-server=0=10.0.0.8",
+        "--bootp-file",
+        "boot.bin",
+        "--bootp-addresses",
+    ]);
+    assert_eq!(
+        a.overrides.boot_server,
+        [("7", "10.0.0.9"), ("0", "10.0.0.8")].map(|(k, v)| (k.to_owned(), v.to_owned()))
+    );
+    assert_eq!(a.overrides.bootp_file.as_deref(), Some("boot.bin"));
+    assert_eq!(a.overrides.bootp_addresses.as_deref(), Some("true"));
+    for flag in ["--boot-server", "--bootp-file", "--bootp-addresses"] {
+        assert!(usage().contains(flag), "{flag}");
+    }
+    for bad in [
+        &["--bootp-addresses=true"][..],
+        &["--bootp-addresses", "--bootp-addresses"],
+        &["--bootp-file", "a", "--bootp-file", "b"],
+        &["--boot-server", "7=10.0.0.1", "--boot-server", "7=10.0.0.2"],
+        &["--boot-server", "10.0.0.1"],
+    ] {
+        assert!(parse(args(bad)).is_err(), "{bad:?}");
+    }
+    // Flags win over the file, entry by entry.
+    let mut file = RawConfig::parse(
+        "bootp_file = old\nbootp_addresses = false\n[boot_server]\n7 = 10.0.0.1\n9 = 10.0.0.2\n",
+        "test",
+    )
+    .unwrap();
+    file.merge(a.overrides);
+    assert_eq!(file.bootp_file.as_deref(), Some("boot.bin"));
+    assert_eq!(file.bootp_addresses.as_deref(), Some("true"));
+    assert_eq!(
+        file.boot_server,
+        [("7", "10.0.0.9"), ("9", "10.0.0.2"), ("0", "10.0.0.8")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    );
+}
+
+#[test]
 fn broadcast_listen_is_a_flag_and_a_file_key() {
     let a = run(&["--broadcast-listen"]);
     assert_eq!(a.overrides.broadcast_listen.as_deref(), Some("true"));

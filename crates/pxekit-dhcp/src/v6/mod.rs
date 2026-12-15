@@ -7,6 +7,7 @@ pub mod vendor_class;
 
 pub use arch_ext::MessageArchExt;
 pub use dhcpkit::v6::duid::{Duid, DuidView, MessageDuid};
+pub use dhcpkit::v6::relay;
 pub use dhcpkit::v6::{
     IaAddr, IaNa, Message, MessageType, Opt, StatusCode, code, parse_bootfile_params,
 };

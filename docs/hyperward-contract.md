@@ -20,9 +20,9 @@ Order of lines for a run: optionally nothing; then exactly one of `ready` or `er
 
 ### `config` (from `--print-config`)
 
-    {"event":"config","mode":"dhcp","binds":["192.168.77.1"],"root":"\\\\?\\D:\\lab\\root","switch":"pxelab","ports":{"dhcp":67,"dhcp_client":68,"tftp":69,"proxy":4011,"http":8080,"dhcp6":547},"allow_wildcard":false,"broadcast_listen":false,"relays":[],"arch":{"0":"undionly.kpxe"},"http_boot":{},"limits":{},"log_file":"D:\\temp\\pxe-runs\\r1\\pxeserve.log","stop_file":null}
+    {"event":"config","mode":"dhcp","binds":["192.168.77.1"],"root":"\\\\?\\D:\\lab\\root","switch":"pxelab","ports":{"dhcp":67,"dhcp_client":68,"tftp":69,"proxy":4011,"http":8080,"dhcp6":547},"allow_wildcard":false,"broadcast_listen":false,"relays":[],"arch":{"0":"undionly.kpxe"},"boot_server":{},"bootp_file":null,"bootp_addresses":false,"http_boot":{},"limits":{},"log_file":"D:\\temp\\pxe-runs\\r1\\pxeserve.log","stop_file":null}
 
-`ports` are the configured numbers; `dhcp6` is the DHCPv6 port, listed whether or not there is an IPv6 bind to use it. `broadcast_listen` is the configured switch (boolean; it has an effect on Linux only). `relays` is the array of configured relay source addresses as IP strings (`--relay` and `relay =`), empty by default. `root` is the canonicalised path (on Windows it normally carries the `\\?\` prefix). `arch` maps an architecture number (as a string key) to the boot file name as given. `limits` echoes the `--limit` pairs, values as strings. `switch`, `log_file` and `stop_file` are strings or `null`.
+`ports` are the configured numbers; `dhcp6` is the DHCPv6 port, listed whether or not there is an IPv6 bind to use it. `broadcast_listen` is the configured switch (boolean; it has an effect on Linux only). `relays` is the array of configured relay source addresses as IP strings, IPv4 or IPv6 (`--relay` and `relay =`), empty by default. `boot_server` maps an architecture number (as a string key) to the IPv4 boot server that holds its file (`--boot-server`), empty by default. `bootp_file` is the file name given to BOOTP clients, or `null` (the default: BOOTP is not answered), and `bootp_addresses` (boolean, default false) says whether a BOOTP client can be given a pool address. `root` is the canonicalised path (on Windows it normally carries the `\\?\` prefix). `arch` maps an architecture number (as a string key) to the boot file name as given. `limits` echoes the `--limit` pairs, values as strings. `switch`, `log_file` and `stop_file` are strings or `null`.
 
 ### `ready`
 
@@ -93,7 +93,7 @@ The durable record is `--log-file FILE` (the file must be outside the root and i
 ## Served root and the boot-file table
 
 - `--root DIR` is served read-only by both TFTP (UDP) and HTTP (TCP). Requests name files by path relative to the root; `..`, absolute paths, drive letters, backslashes, NUL, alternate data streams, reserved device names and links that leave the root are refused. HTTP supports GET and HEAD, one byte range, persistent connections; HTTPS is refused; there are no writes. A file that does not exist is a TFTP error 1 or HTTP 404, never an empty success.
-- `--arch N=FILE` (or `[arch]`) maps DHCP option 93 value `N` to a file in the root. The file must exist when the server starts or the start fails with exit 2. The name sent to the client has its backslashes changed to `/`.
+- `--arch N=FILE` (or `[arch]`) maps DHCP option 93 value `N` to a file in the root. The file must exist when the server starts or the start fails with exit 2 (unless `--boot-server N=IP` names another server as holding it, `docs/running.md`). The name sent to the client has its backslashes changed to `/`.
 - `--http-boot-url N=URL` (or `[http_boot]`) gives an HTTP Boot client of architecture `N` the URL. `http://` only.
 - A client whose architecture has no entry gets no offer; the log has a `dropped` line saying so. There is no default image.
 

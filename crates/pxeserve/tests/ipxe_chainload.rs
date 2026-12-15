@@ -71,6 +71,9 @@ fn rig(client: &UdpSocket) -> (RunningServer, Tree) {
             dhcp6: 0,
         },
         boot_files,
+        boot_servers: BTreeMap::new(),
+        bootp_file: None,
+        bootp_addresses: false,
         http_boot_urls: BTreeMap::new(),
         limits: Vec::new(),
     };

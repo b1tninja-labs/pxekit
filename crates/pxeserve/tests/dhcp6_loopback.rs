@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use pxekit_dhcp::pxe::Arch;
 use pxekit_dhcp::v6::MessageArchExt;
+use pxekit_dhcp::v6::relay::{RelayKind, RelayLayer, decode_relay, wrap};
 use pxekit_dhcp::v6::{Message, MessageType, Opt, code};
 use pxeserve::config::{BootFile, Config, Mode, Ports};
 use pxeserve::limits::{Limits, SystemClock};
@@ -74,6 +75,9 @@ impl Tree {
                 dhcp6: 0,
             },
             boot_files,
+            boot_servers: BTreeMap::new(),
+            bootp_file: None,
+            bootp_addresses: false,
             http_boot_urls,
             ipxe_script: None,
             ipxe_script_url: None,
@@ -108,33 +112,39 @@ struct Rig {
     server: RunningServer,
     log: Arc<PacketLog>,
     client: UdpSocket,
+    /// Stands for a relay agent's port 547.
+    relay: UdpSocket,
     target: SocketAddr,
     _tree: Tree,
 }
 
 fn rig(limits: Limits) -> Option<Rig> {
+    rig_configured(limits, |_| {})
+}
+
+fn rig_configured(limits: Limits, change: impl FnOnce(&mut Config)) -> Option<Rig> {
     if !ipv6_loopback_works() {
         return None;
     }
     let tree = Tree::new();
     let client = UdpSocket::bind("[::1]:0").unwrap();
+    let relay = UdpSocket::bind("[::1]:0").unwrap();
     let options = ServerOptions {
         dhcp6_client_port: client.local_addr().unwrap().port(),
+        dhcp6_relay_port: relay.local_addr().unwrap().port(),
         ..ServerOptions::default()
     };
     let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
-    let server = Server::start_with(
-        &tree.config(vec![LOCAL6]),
-        Arc::clone(&log),
-        limits,
-        &options,
-    )
-    .expect("server starts");
+    let mut config = tree.config(vec![LOCAL6]);
+    change(&mut config);
+    let server =
+        Server::start_with(&config, Arc::clone(&log), limits, &options).expect("server starts");
     let target = server.addrs().dhcp6[0];
     Some(Rig {
         server,
         log,
         client,
+        relay,
         target,
         _tree: tree,
     })
@@ -591,4 +601,76 @@ fn link_local_bind_takes_its_scope_id_from_the_interface() {
     } else {
         eprintln!("SKIP: the group is not looped back on {index}; multicast half not run");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Relays and boot servers
+// ---------------------------------------------------------------------------------------------
+
+/// A Relay-forward around an Information-request for architecture 7.
+fn relayed_request() -> Vec<u8> {
+    let inner = info_request([7, 7, 7], &[7], &[code::BOOTFILE_URL])
+        .encode()
+        .unwrap();
+    let layer = RelayLayer::forward(0, "fd00::1".parse().unwrap(), "fe80::2".parse().unwrap());
+    wrap(&[layer], &inner).unwrap()
+}
+
+#[test]
+fn a_relay_forward_from_a_source_that_is_not_a_configured_relay_is_dropped() {
+    // No relay, and a relay that is not the sender.
+    for relays in [Vec::new(), vec!["fd00::9".parse().unwrap()]] {
+        let Some(r) = rig_configured(roomy(), |c| c.relays = relays) else {
+            return;
+        };
+        r.send(&relayed_request());
+        r.wait_line("drop", |l| {
+            l.contains("decision=dropped") && l.contains("not a configured relay")
+        });
+        r.relay.set_read_timeout(Some(QUIET)).unwrap();
+        assert!(r.relay.recv_from(&mut [0u8; 2000]).is_err(), "relay reply");
+        assert!(r.recv().is_none(), "client reply");
+    }
+}
+
+#[test]
+fn a_configured_relay_gets_a_relay_reply_on_the_relay_port() {
+    let Some(r) = rig_configured(roomy(), |c| c.relays = vec![LOCAL6]) else {
+        return;
+    };
+    r.send(&relayed_request());
+    r.relay.set_read_timeout(Some(WAIT)).unwrap();
+    let mut buf = vec![0u8; 2000];
+    let (n, from) = r.relay.recv_from(&mut buf).expect("a Relay-reply");
+    assert_eq!(from, r.target);
+    let chain = decode_relay(&buf[..n]).expect("a relay message");
+    assert_eq!(chain.layers.len(), 1);
+    assert_eq!(chain.layers[0].kind, RelayKind::Reply);
+    let reply = Message::decode(chain.inner).unwrap();
+    assert_eq!(reply.msg_type, MessageType::Reply);
+    assert_eq!(
+        url_of(&reply).as_deref(),
+        Some("tftp://[::1]/boot/bootx64.efi")
+    );
+    r.wait_line("relayed reply", |l| {
+        l.contains("relayed REPLY to") && l.contains("tftp://[::1]/boot/bootx64.efi")
+    });
+    assert!(r.recv().is_none(), "nothing for the client port");
+}
+
+#[test]
+fn a_file_on_another_boot_server_is_not_offered_as_a_url_of_this_one() {
+    let other = |c: &mut Config| {
+        c.boot_servers.insert(7, Ipv4Addr::new(192, 0, 2, 9));
+    };
+    let Some(r) = rig_configured(roomy(), other) else {
+        return;
+    };
+    r.send(
+        &info_request([8, 8, 8], &[7], &[code::BOOTFILE_URL])
+            .encode()
+            .unwrap(),
+    );
+    let reply = r.recv().expect("a reply");
+    assert_eq!(url_of(&reply), None);
 }

@@ -76,11 +76,13 @@ pub(super) fn peer_key(src: Ipv4Addr, data: &[u8]) -> IpAddr {
 }
 
 /// Which shared bucket a request spends from, if any. A DISCOVER is by definition from a client
-/// with no address, whatever its source (a relay's, or one the sender made up), and is the only
-/// message that takes an address from the pool; the other messages of such a client come from
-/// 0.0.0.0.
-fn unaddressed_key(src: Ipv4Addr, msg: &Message) -> Option<IpAddr> {
-    if msg.message_type() == Some(MessageType::Discover) {
+/// with no address, whatever its source (a relay's, or one the sender made up), and takes an
+/// address from the pool; so does a BOOTP request with no `ciaddr` when `bootp_allocates`. The
+/// other messages of such a client come from 0.0.0.0.
+fn unaddressed_key(src: Ipv4Addr, msg: &Message, bootp_allocates: bool) -> Option<IpAddr> {
+    let bootp =
+        bootp_allocates && !msg.options.contains(code::MESSAGE_TYPE) && msg.ciaddr.is_unspecified();
+    if bootp || msg.message_type() == Some(MessageType::Discover) {
         Some(IpAddr::V4(Ipv4Addr::BROADCAST))
     } else {
         src.is_unspecified()
@@ -101,7 +103,11 @@ pub(super) struct Responder {
     pub(super) client_port: u16,
     pub(super) limiter: Arc<RateLimiter>,
     /// The only source addresses whose relayed requests are answered.
-    pub(super) relays: Vec<Ipv4Addr>,
+    pub(super) relays: Vec<IpAddr>,
+    /// Plain BOOTP clients are answered.
+    pub(super) bootp: bool,
+    /// A BOOTP request can take an address from the pool.
+    pub(super) bootp_allocates: bool,
     /// The bucket all clients without an address share, keyed by [`unaddressed_key`].
     pub(super) unaddressed: Arc<RateLimiter>,
 }
@@ -135,7 +141,7 @@ pub(super) fn boot_table(config: &crate::config::Config) -> BootTable {
                 archs: vec![Arch(a)],
                 tftp_file: config.boot_files.get(&a).map(|f| f.name.replace('\\', "/")),
                 http_url: config.http_boot_urls.get(&a).cloned(),
-                boot_server: None,
+                boot_server: config.boot_servers.get(&a).copied(),
             })
             .collect(),
     }
@@ -227,7 +233,7 @@ impl Responder {
             self.drop_in(src, "broadcast with ciaddr or giaddr set", data);
             return;
         }
-        if !msg.giaddr.is_unspecified() && !self.relays.contains(src.ip()) {
+        if !msg.giaddr.is_unspecified() && !self.relays.contains(&IpAddr::V4(*src.ip())) {
             self.drop_in(
                 src,
                 "giaddr set and the source is not a configured relay",
@@ -236,7 +242,7 @@ impl Responder {
             return;
         }
         // The shared bucket protects the address pool, so it applies only to a server that has one.
-        if unaddressed_key(*src.ip(), &msg)
+        if unaddressed_key(*src.ip(), &msg, self.bootp_allocates)
             .is_some_and(|k| self.core().assigns_addresses() && !self.unaddressed.allow(k))
         {
             self.drop_in(src, "rate limited: all clients without an address", data);
@@ -257,7 +263,9 @@ impl Responder {
             // port) and has none says so; in full mode no answer is about the address.
             let asked = self.logical_port == PROXY_PORT
                 || msg.message_type() == Some(MessageType::Discover);
-            let (decision, reason) = if no_target && asked && !assigns {
+            let (decision, reason) = if self.bootp && !msg.options.contains(code::MESSAGE_TYPE) {
+                (Decision::Dropped, BOOTP_NOT_ANSWERED)
+            } else if no_target && asked && !assigns {
                 (Decision::Dropped, NO_BOOT_FILE)
             } else {
                 no_answer(&msg, assigns)
@@ -308,11 +316,23 @@ impl Responder {
             Some(MessageType::Nak) => (Decision::Refused, "NAK"),
             Some(MessageType::Offer) => (Decision::Offered, "OFFER"),
             Some(MessageType::Ack) => (Decision::Offered, "ACK"),
+            None if reply
+                .as_ref()
+                .is_some_and(|r| !r.options.contains(code::MESSAGE_TYPE)) =>
+            {
+                (Decision::Offered, "BOOTREPLY")
+            }
             _ => (Decision::Offered, "reply"),
         };
+        // A DHCP reply names the boot file in option 67; a BOOTREPLY only in the `file` field.
         let file = reply
             .as_ref()
-            .and_then(|r| r.options.get(code::BOOTFILE_NAME))
+            .and_then(|r| {
+                r.options.get(code::BOOTFILE_NAME).or_else(|| {
+                    (!r.options.contains(code::MESSAGE_TYPE) && !r.file.is_empty())
+                        .then_some(&r.file[..])
+                })
+            })
             .map(|v| String::from_utf8_lossy(v).into_owned());
         let reason = match file {
             Some(f) => format!("{what} to {dst} with boot file {f}"),
@@ -365,6 +385,10 @@ fn describe(mut rec: Record, msg: &Message) -> Record {
     }
     rec
 }
+
+/// Why a BOOTP request got no reply from a server that answers BOOTP.
+const BOOTP_NOT_ANSWERED: &str = "not answered: BOOTP request for another server or file, or \
+     with no address and none to give";
 
 /// The refusal of a boot client that the boot table has no entry for.
 const NO_BOOT_FILE: &str = "not offered: no boot file for this architecture";
@@ -474,6 +498,8 @@ mod tests {
             client_port,
             limiter: Arc::new(RateLimiter::from_limits(clock, &limits)),
             relays: Vec::new(),
+            bootp: false,
+            bootp_allocates: false,
             unaddressed,
         }
     }
@@ -602,6 +628,24 @@ mod tests {
             "{:?}",
             log.lines()
         );
+    }
+
+    #[test]
+    fn a_bootp_request_that_can_take_an_address_spends_from_the_discover_bucket() {
+        // Whatever the source says: a lease given to a BOOTP client never ends.
+        let mut m = Message::new(Op::Request);
+        let src = Ipv4Addr::LOCALHOST;
+        let shared = Some(IpAddr::V4(Ipv4Addr::BROADCAST));
+        assert_eq!(unaddressed_key(src, &m, true), shared);
+        assert_eq!(unaddressed_key(Ipv4Addr::UNSPECIFIED, &m, true), shared);
+        // Without automatic addresses nothing changes.
+        assert_eq!(unaddressed_key(src, &m, false), None);
+        m.ciaddr = src;
+        assert_eq!(unaddressed_key(src, &m, true), None);
+        m.ciaddr = Ipv4Addr::UNSPECIFIED;
+        m.options
+            .set(code::MESSAGE_TYPE, [MessageType::Request.to_u8()]);
+        assert_eq!(unaddressed_key(src, &m, true), None);
     }
 
     #[test]

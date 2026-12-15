@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pxekit_dhcp::pxe::{Arch, encode_arch_list};
-use pxekit_dhcp::v4::{Message, MessageType, Op, PoolConfig, code};
+use pxekit_dhcp::v4::{Message, MessageType, Op, Options, PoolConfig, code};
 use pxeserve::config::{BootFile, Config, DHCP_ACK_TEXT, Mode, Ports, RawConfig};
 use pxeserve::limits::{Limits, SystemClock};
 use pxeserve::logging::{HexCapture, PacketLog};
@@ -89,6 +89,9 @@ impl Tree {
                 http: 0,
             },
             boot_files,
+            boot_servers: BTreeMap::new(),
+            bootp_file: None,
+            bootp_addresses: false,
             http_boot_urls: BTreeMap::new(),
             ipxe_script: None,
             ipxe_script_url: None,
@@ -150,10 +153,16 @@ fn rig_with(pool: PoolConfig, limits: Limits) -> Rig {
 }
 
 fn rig_relayed(pool: PoolConfig, limits: Limits, relays: &[Ipv4Addr]) -> Rig {
+    rig_configured(pool, limits, |config| {
+        config.relays = relays.iter().copied().map(IpAddr::V4).collect();
+    })
+}
+
+fn rig_configured(pool: PoolConfig, limits: Limits, change: impl FnOnce(&mut Config)) -> Rig {
     let tree = Tree::new();
     let client = UdpSocket::bind(CLIENT_BIND).unwrap();
     let mut config = tree.config();
-    config.relays = relays.to_vec();
+    change(&mut config);
     config.ports.dhcp_client = client.local_addr().unwrap().port();
     let log = memory_log();
     let options = ServerOptions {
@@ -757,7 +766,7 @@ fn a_relayed_request_is_answered_with_the_address_it_arrived_on_as_server_identi
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut config = tree.config();
     config.binds = vec![LOCAL, IpAddr::V4(second)];
-    config.relays = vec![Ipv4Addr::LOCALHOST];
+    config.relays = vec![LOCAL];
     let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::On).with_memory());
     let options = ServerOptions {
         pool: Some(pool(50, 52)),
@@ -1240,4 +1249,96 @@ fn broadcast_listen_needs_exactly_one_specific_ipv4_bind() {
     let off = raw(&tree, "").validate().unwrap();
     assert!(!off.broadcast_listen);
     assert_eq!(off.broadcast_warning(), None);
+}
+
+// ============================================================ boot server and BOOTP
+
+const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 9);
+
+#[test]
+fn an_architecture_with_a_boot_server_is_sent_there_and_the_others_are_not() {
+    let rig = rig_configured(pool(50, 52), roomy(), |config| {
+        config.boot_servers.insert(7, ELSEWHERE);
+    });
+    let uefi = rig.discover(1, Some(7));
+    assert_eq!(uefi.siaddr, ELSEWHERE);
+    assert_eq!(text(&uefi, code::TFTP_SERVER_NAME), "127.0.0.9");
+    assert_eq!(text(&uefi, code::BOOTFILE_NAME), "boot/bootx64.efi");
+    assert_eq!(
+        uefi.options.get_ipv4(code::SERVER_ID),
+        Some(Ipv4Addr::LOCALHOST)
+    );
+    let bios = rig.discover(2, Some(0));
+    assert_eq!(bios.siaddr, Ipv4Addr::LOCALHOST);
+    assert_eq!(text(&bios, code::TFTP_SERVER_NAME), "127.0.0.1");
+}
+
+/// A BOOTREQUEST: no option 53. `ciaddr` is 127.0.0.1 (loopback concession).
+fn bootp(n: u8) -> Message {
+    let mut m = msg(MessageType::Discover, n, None);
+    m.options = Options::default();
+    m
+}
+
+fn with_bootp(addresses: bool) -> impl FnOnce(&mut Config) {
+    move |config| {
+        config.bootp_file = Some(BootFile {
+            name: "boot\\bootx64.efi".to_owned(),
+            path: config.root.join("boot").join("bootx64.efi"),
+        });
+        config.bootp_addresses = addresses;
+    }
+}
+
+#[test]
+fn a_bootp_request_is_not_answered_unless_a_bootp_file_is_configured() {
+    let rig = rig(50, 52);
+    rig.send(&bootp(1));
+    rig.wait_line("drop", |l| l.contains("decision=dropped"));
+    rig.expect_silence();
+}
+
+#[test]
+fn a_configured_bootp_file_is_given_to_a_bootp_client() {
+    let rig = rig_configured(pool(50, 52), roomy(), with_bootp(false));
+    rig.send(&bootp(1));
+    let reply = rig.recv();
+    assert_eq!(reply.op, Op::Reply);
+    assert_eq!(reply.message_type(), None);
+    assert_eq!(reply.file, b"boot/bootx64.efi");
+    assert_eq!(reply.siaddr, Ipv4Addr::LOCALHOST);
+    assert!(reply.yiaddr.is_unspecified());
+    rig.wait_line("bootreply", |l| {
+        l.contains("BOOTREPLY") && l.contains("with boot file boot/bootx64.efi")
+    });
+}
+
+#[test]
+fn a_bootp_client_gets_an_address_only_with_bootp_addresses() {
+    // Over loopback the server broadcasts the reply to a client with no address.
+    let mut request = bootp(1);
+    request.ciaddr = Ipv4Addr::UNSPECIFIED;
+
+    let rig = rig_configured(pool(50, 52), roomy(), with_bootp(false));
+    rig.send(&request);
+    rig.wait_line("refusal", |l| l.contains("BOOTP request for another"));
+    rig.expect_silence();
+
+    let rig = rig_configured(pool(50, 52), roomy(), with_bootp(true));
+    rig.send(&request);
+    rig.wait_line("bootreply", |l| {
+        l.contains("BOOTREPLY to 255.255.255.255") || l.contains("send to 255.255.255.255")
+    });
+}
+
+#[test]
+fn proxydhcp_answers_a_bootp_client_that_has_an_address() {
+    let rig = rig_configured(pool(50, 52), roomy(), |config| {
+        config.mode = Mode::ProxyDhcp;
+        with_bootp(false)(config);
+    });
+    rig.send(&bootp(1));
+    let reply = rig.recv();
+    assert_eq!(reply.file, b"boot/bootx64.efi");
+    assert!(reply.yiaddr.is_unspecified());
 }
