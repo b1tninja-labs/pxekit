@@ -5,6 +5,37 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-15: `gen1fix`: the first real Hyper-V runs become fixtures and tests
+
+Run 5 (Generation 1, legacy adapter, ROM "Hyper-V PXE Network Boot 09.14.2011", `pxeserve` without option 43): the guest
+DECLINEd every ACK, ack-to-decline gaps 8, 16, 32 s. Run 6 (same guest, `--log-packets --pxe-vendor-option`): the guest took
+192.168.77.100, probed `pxekit-nbp-bios.bin` with a size-only request, aborted (error 0 "TFTP Aborted"), asked again with
+blksize 1456, was served the 121-byte image, and the console showed `PXEKIT-NBP-BIOS-OK`. Run 7 (Generation 2, synthetic
+adapter, UEFI PXE over IPv4, Secure Boot off, option 43 on): firmware class `PXEClient:Arch:00007:UNDI:003000`; first request
+`tsize` + `blksize 1456` + `windowsize 4`, client error 8 "User aborted the transfer", second request `blksize 1456` +
+`windowsize 4`, `pxekit-nbp-uefi.efi` (1536 bytes, two blocks) served, console `PXEKIT-NBP-UEFI-OK`. The run folders are
+outside the repository (`D:\temp\pxe-runs\pxelab-run5` to `run7`).
+
+- Fixtures: `fixtures/hyperv/gen1-legacy-pxe.fixture` and `fixtures/hyperv/gen2-pxe.fixture`, provenance `real`, made from
+  the `kind=packet` hex of the server log (no pcap exists). Host build and firmware versions are recorded as unknown; the
+  TFTP requests and the clients' ERRORs were not logged, so the files hold only the server's TFTP replies, and the server's
+  TFTP source port is written 0 because it was not logged.
+- Tests: `crates/pxekit-fixtures/tests/hyperv_gen1.rs` and `hyperv_gen2.rs` (options the guests sent; the DHCP core in full
+  mode with `with_pxe_vendor_option(true)` answers the real DISCOVER and REQUEST with the real OFFER and ACK byte for byte;
+  with the option off the same exchange differs only by option 43, which is the run-5 failure mode for Generation 1), and
+  `crates/pxeserve/tests/hyperv_tftp.rs` (reconstructed requests, answered by the `tftpkit`-backed server exactly as in the
+  logs, including `windowsize 4` being negotiated). Each was broken once in a scratch edit and failed: option 43 never added
+  (the "on" test), option 43 always added (the "off" tests), `max_windowsize` capped to 1 (the Gen 2 TFTP test), the
+  `peer sent error` log text changed (both TFTP tests), and one byte of option 93 changed in the Gen 2 fixture (the three
+  tests that read it); every edit was reverted.
+- Rows: `hv.gen1.legacy` and `hv.gen2.pxe` are `[ok]` (count 69 of 83); the end-to-end runs are not reproducible in CI.
+  `hv.fixtures`, `hv.arch-observed`, `tftp.firmware-quirks`, `srv.simclient` stay `[open]` with notes: Generation 2 HTTP Boot
+  was not run, there is no pcap, the requests were not logged, retransmit timing was not observed. `hv.gen2.http` stays open.
+- Observed and not claimed in a row: Generation 2 sent max message size 1472 in the DISCOVER and 65280 in the REQUEST, Generation
+  1 sent 1260 in both; neither sends option 61 or 77. Whether Generation 2 needs option 43 is untested (run 7 had it on). The
+  `--pxe-vendor-option` default stays off.
+- D13 (below): the real ROMs accepted a broadcast OFFER and ACK when they had set the broadcast flag.
+
 ## 2026-12-15: `dhcpdiag`: `--log-packets` and `--pxe-vendor-option`
 
 Two diagnostics for the first real Hyper-V Generation 1 run (legacy adapter, ROM "Hyper-V PXE Network Boot 09.14.2011"),
@@ -405,7 +436,7 @@ unless `Set-VMFirmware` says otherwise (`docs/sources.md`, "Sources added after 
 | D10 | Register pxekit in `PORTFOLIO.md` | Not registered: the file has no entry for it |
 | D11 | Extract `dhcpkit`, `tftpkit` and `httpkit` siblings | `docs/research/standards-and-corpus-gaps.md` already names `dhcpkit` and `httpkit` as users of the sources; no extraction was started |
 | D12 | Move the tftp file code (`DirFiles`, `resolve_under`) out of the sans-I/O crate into `pxeserve` | Done by `fsmove`: both live in `pxeserve/src/files.rs`, the allowlist entries are gone and `boot.hostile.noio` is `[ok]` |
-| D13 | The 4011 and ARP broadcast question | `std` cannot install an ARP entry, so an OFFER or ACK for a client with `ciaddr` 0 is sent to 255.255.255.255 on the client port instead of unicast to `yiaddr`; whether real firmware accepts that when it did not set the broadcast flag is unverified (`docs/sweeps/full-dhcp.md`) |
+| D13 | The 4011 and ARP broadcast question | `std` cannot install an ARP entry, so an OFFER or ACK for a client with `ciaddr` 0 is sent to 255.255.255.255 on the client port instead of unicast to `yiaddr`; whether real firmware accepts that when it did not set the broadcast flag is unverified (`docs/sweeps/full-dhcp.md`). **Resolution note 2026-12-15 (`gen1fix`):** the Hyper-V Generation 1 legacy ROM accepted a broadcast OFFER and ACK (255.255.255.255:68, flags 0x8000) and booted, and so did the Generation 2 UEFI firmware; both set the broadcast flag in DISCOVER and REQUEST, so the case of a client that does not set it is still unverified |
 | D14 | The DHCPv6 multicast interface setting | Done by `v6iface`: the configuration takes an interface index, DHCPv6 joins `ff02::1:2` and a link-local bind takes it as scope id. Not tried against a real client |
 | D15 | Option 77 (iPXE user class) logic | Done by `ipxe77`: a user class option 77 decoder, `ipxe_script` selection in the DHCPv4 core and the `pxeserve` configuration. Not tried against a real iPXE; the runbook and the hyperward contract may still carry the older advice to serve a non-chaining loader |
 | D16 | Handle Ctrl-C and other operating-system signals | Not built: `std` has no signal API and `unsafe` is forbidden, so it needs a dependency or an exception to the lint table. `quit` on standard input and `PXESERVE_STOP_FILE` are the clean stops. The choice is the owner's; the `srv.shutdown` row's "second signal" is implemented for the second `quit` line only |

@@ -31,6 +31,8 @@ Because an Internal switch has no DHCP server, the guest gets its address from p
 
 `DhcpGuard` drops DHCP replies from a VM's adapter; it is irrelevant while the server runs on the host and would need to be Off on the server VM's adapter otherwise **[research]**.
 
+**What the first real runs showed (2026-12-15).** A Generation 1 guest with the legacy adapter (ROM "Hyper-V PXE Network Boot 09.14.2011") DECLINEd every ACK from a full-DHCP `pxeserve` started without `--pxe-vendor-option` (run 5; the gaps between ACK and DECLINE doubled: 8, 16, 32 s) and booted `nbp/bios` when `--pxe-vendor-option` was given (run 6; option 43 `06 01 08 FF` in OFFER and ACK, both broadcast, flags 0x8000). So for a Generation 1 legacy guest in full DHCP mode, start with `--pxe-vendor-option`. A Generation 2 guest (UEFI PXE over IPv4, Secure Boot off) booted `nbp/uefi` with the option on (run 7); it was not run without it, so **whether Generation 2 needs the option is untested**, and Secure Boot on, UEFI HTTP Boot and IPv6 were not run. The option's default stays off. Both firmwares probed with a size-only request, aborted it and asked again; that is normal (`ROADMAP.md` `tftp.firmware-quirks`). The packets are in `fixtures/hyperv/gen1-legacy-pxe.fixture` and `fixtures/hyperv/gen2-pxe.fixture`.
+
 ## 2. Server configuration
 
 Create `D:\temp\pxe-runs\<run>\pxeserve.conf` (the config format is in `docs/running.md`) with the root, the log file in the run folder and one entry per architecture you expect, then validate it with no sockets:
@@ -129,7 +131,7 @@ Two levels, recorded separately.
 | B, Gen 2 PXE | an architecture value logged and present in the table, `offered`, TFTP `served` | the architecture is not in the table (the log says so); the guest never asks; Secure Boot rejects an unsigned loader |
 | C, Gen 2 HTTP Boot | an `HTTPClient` class logged, an offer carrying the URL, HTTP `served` | no `HTTPClient` class ever appears (the expected possibility **[research]**); HTTP requested but the firmware does not accept the ACK |
 
-The roadmap rows `hv.gen1.legacy`, `hv.gen2.pxe`, `hv.gen2.http` and `hv.bootorder` stay `[open]` until a person with host rights has run this.
+The roadmap rows `hv.gen1.legacy` and `hv.gen2.pxe` became `[ok]` on 2026-12-15 on the lab runs described in section 2 (scenarios A and B; the run folders are outside the repository, so those runs are not reproducible in CI). `hv.gen2.http` and `hv.bootorder` stay `[open]` until a person with host rights has run scenario C and the boot-order step.
 
 ## 9. Teardown
 
