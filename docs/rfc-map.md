@@ -36,7 +36,7 @@ listed in "Errata that matter".
 | RFC 8415 | DHCPv6 | Proposed Standard, **OBSOLETE, obsoleted by RFC 9915**; obsoleted RFC 3315, 3633, 3736, 4242, 7083, 7283, 7550 | 2018-11 | 1 verified | cited by the brief that started this repository; **do not cite** |
 | RFC 3315 | DHCPv6 | Proposed Standard, **OBSOLETE** (RFC 8415, then 9915) | 2003-07 | 7 verified | historic only |
 | RFC 5970 | DHCPv6 Options for Network Boot | Proposed Standard, current | 2010-09 | none | boot file URL (3.1), parameters (3.2), client architecture type (3.3), network interface identifier (3.4), appearance (4), download protocol (5) |
-| RFC 4291 | IPv6 Addressing Architecture | Draft Standard, current | 2006-02 | 2 verified | link-local and multicast addresses for DHCPv6 binding (`srv.bind`) |
+| RFC 4291 | IPv6 Addressing Architecture | Draft Standard, current; updated by RFC 5952, 6052, 7136, 7346, 7371, 8064 | 2006-02 | 2 verified | link-local and multicast addresses for DHCPv6 binding (`srv.bind`) |
 | RFC 8200 | IPv6 Specification | Internet Standard (STD 86), current; updated by RFC 9673 | 2017-07 | 2 verified | context only |
 | RFC 7230 | HTTP/1.1 Message Syntax and Routing | Proposed Standard, **OBSOLETE** (RFC 9110, 9112) | 2014-06 | 8 verified | do not cite; superseded by the two documents above |
 | RFC 2119 | Key words | BCP 14, current; updated by RFC 8174 | 1997-03 | 8 verified | normative wording convention |
@@ -51,12 +51,14 @@ TFTP (the RFC 1350, 2347, 2348, 2349 and 7440 rows above) is implemented in the 
 | RFC 2132 | 486, verified, technical | 9.6 | The range printed for the message type option is corrected by the erratum (`dhcp4.msgtype`) |
 | RFC 1350 | 7167 (technical) and 4971 (editorial), both verified | 6 | The two disagree with each other about the datagram length that ends a transfer (and with the printed 516); `tftp.read` ends a transfer on a DATA packet with fewer data bytes than the block size and does not use the datagram length |
 | RFC 2131 | 489, 490, 7177, 7367, 7368, 7369, 8719, all verified editorial | 3, 3.1, 3.2, 4.1 | typographical only; no behaviour changes |
+| RFC 4291 | 3480 and 6848, both verified, technical | 2.7, Appendix A | interface-local multicast received from another node is discarded; the bytes inserted into a modified EUI-64 are 0xFF, 0xFE. No effect found: the lab server joins `ff02::1:2`, which is link scope, and builds no interface identifiers (errata read 2026-12-14) |
+| RFC 8200 | 5256 (editorial) and 5945 (technical), both verified | 4.8, 4.5 | context only; no behaviour changes (errata read 2026-12-14) |
 
 ## User class (option 77)
 
 RFC 3004, Proposed Standard, current, no errata (rfc_info 2026-12-05): section 4 defines the value as one or more
 length-prefixed instances, each length non-zero, summing to the option length. `pxekit_dhcp::user_class` implements it
-and additionally accepts a plain unprefixed string, the form iPXE is documented (ipxe.org, web-read, not an RFC) to send.
+and additionally accepts a plain unprefixed string, the form iPXE sends: `ipxe.org/cfg/user-class` says so, and iPXE v2.0.0 `src/net/udp/dhcp.c` builds option 77 as the four bytes `iPXE` (both read raw 2026-12-14, `docs/sources.md`; neither is an RFC).
 
 ## Not in the RFC series
 

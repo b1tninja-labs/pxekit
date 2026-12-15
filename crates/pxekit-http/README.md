@@ -54,7 +54,8 @@ Status: **web-read, re-read raw before building.**
 
 Later note: chapter 24 of UEFI **2.11** was read raw on 2026-12-05 from a local copy (`docs/sources.md`,
 `docs/research/uefi-network-boot-notes.md`); that reading supersedes the summarised one below. It did not
-specify the HTTP request headers, `HEAD`, `Range`, chunked or redirect behaviour.
+specify the HTTP request headers, `HEAD`, `Range`, chunked or redirect behaviour. So nothing in this section is
+web-read any more (2026-12-14); the bullets below are kept as the record of the first reading.
 
 * URL: `https://uefi.org/specs/UEFI/2.10/24_Network_Protocols_SNP_PXE_BIS.html`, section 24.7
   (HTTP Boot). Accessed 2026-12-05. It was read through a summarising fetch tool, not as raw

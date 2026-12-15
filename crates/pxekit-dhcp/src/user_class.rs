@@ -2,8 +2,8 @@
 //!
 //! RFC 3004 defines the value as one or more instances of `UC_Len` (non-zero) followed by that many
 //! opaque octets, with the instances filling the option exactly. iPXE does not send that form: its
-//! own documentation (ipxe.org, web-read, summarised and not checked against iPXE source) says it
-//! sends the plain string `iPXE` and calls this a long-standing bug in iPXE and ISC dhcpd. So the
+//! v2.0.0 source and `ipxe.org/cfg/user-class` (both in `docs/sources.md`) show the bare four bytes
+//! `iPXE`, which the page calls a long-standing bug in iPXE and ISC dhcpd. So the
 //! decoder reads the RFC form when the whole value parses as length-prefixed instances and
 //! otherwise treats the whole value as one class, which is what makes both `\x04iPXE` and `iPXE`
 //! yield the class `iPXE`. The fallback is a compatibility rule, not an RFC rule, and a class
@@ -11,7 +11,7 @@
 
 use crate::error::DecodeError;
 
-/// The user class string iPXE announces by default (ipxe.org, web-read, unverified here).
+/// The user class string iPXE announces by default (`docs/sources.md`).
 pub const IPXE_CLASS: &[u8] = b"iPXE";
 /// Most instances kept from one option; further instances are ignored.
 pub const MAX_CLASSES: usize = 16;

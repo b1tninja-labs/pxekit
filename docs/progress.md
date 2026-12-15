@@ -12,6 +12,15 @@ row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what h
 TFTP rollover got no setting: a wrap-or-refuse key would answer D4 with a third choice, and D4 is the owner's.
 Tested on loopback only.
 
+## 2026-12-14: `recheck`: web-read sources read raw
+
+Docs only. Every source marked web-read was fetched again as raw text or JSON; dates, sha256 and key names are in
+`docs/sources.md`, "Web-read sources re-read raw". No binary was downloaded and nothing was run on a host. Corrected:
+`Set-VMBios` takes `LegacyNetworkAdapter`, not `LegacyNIC`; `AddBootSourceSettings` has a page and a signature now;
+GitHub shows a digest for each release asset; the ipxe/shim licence and `COPYING.UBDL` were read; iPXE's option 77 bytes
+were read from its source. `src.recheck` stays `[open]`: closing it needs its stub in `roadmap_stubs.rs` replaced and a
+named test, which a docs-only change does not do, so the counts are unchanged. D9 is done (the older table below).
+
 ## 2026-12-13: `openrows`: the open rows that needed only code and tests
 
 63 of the 83 rows are `[ok]`. Flipped: `dhcp4.options.core`, `dhcp4.bootp`, `dhcp4.relay`, `tftp.modes`,
@@ -330,7 +339,7 @@ unless `Set-VMFirmware` says otherwise (`docs/sources.md`, "Sources added after 
 | D6 | The Intel PXE specification | A text extract from a third-party mirror is in use and unverified against Intel's own copy |
 | D7 | Hyper-V captures | Blocked, see above |
 | D8 | Configuration format | A hand-written `key = value` file with sections is built, no TOML dependency; needs confirmation |
-| D9 | Create a GitHub repository for pxekit | Not created; there is no remote, so no `projecthub sync` and no issue per row |
+| D9 | Create a GitHub repository for pxekit | Done: `https://github.com/b1tninja-labs/pxekit` is public (see 2026-12-13). Whether `projecthub sync` has issues for the rows was not checked |
 | D10 | Register pxekit in `PORTFOLIO.md` | Not registered: the file has no entry for it |
 | D11 | Extract `dhcpkit`, `tftpkit` and `httpkit` siblings | `docs/research/standards-and-corpus-gaps.md` already names `dhcpkit` and `httpkit` as users of the sources; no extraction was started |
 | D12 | Move the tftp file code (`DirFiles`, `resolve_under`) out of the sans-I/O crate into `pxeserve` | Done by `fsmove`: both live in `pxeserve/src/files.rs`, the allowlist entries are gone and `boot.hostile.noio` is `[ok]` |

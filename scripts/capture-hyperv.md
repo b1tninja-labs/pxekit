@@ -43,7 +43,7 @@ A filter on the guest MAC (`pktmon filter add -m <mac>`) exists (**[verified]** 
 ## Scenario A: Generation 1, legacy adapter, BIOS PXE (run A of the research note)
 
 1. VM: Generation 1, no disk, a **legacy** network adapter on `pxelab` with a static MAC (`Add-VMNetworkAdapter -IsLegacy $true`, **[verified]** S7). hyperward cannot add a legacy adapter (research note 2.2): PowerShell only.
-2. Boot order: legacy NIC first (**[unverified]** `Set-VMBios`; WMI `BootOrder` with 3 = PXE, **[verified]** S6).
+2. Boot order: legacy NIC first (`Set-VMBios -StartupOrder` takes `LegacyNetworkAdapter`, `CD`, `IDE`, `Floppy`, **[verified]** by its page, never run; WMI `BootOrder` with 3 = PXE, **[verified]** S6).
 3. Server offers `undionly.kpxe` for architecture 0 and logs options 60, 93, 94, 97 as received.
 4. `.\capture-hyperv.ps1 -Scenario Gen1Legacy ... -Execute`; when it says capture is running, start the VM; stop at the iPXE banner or after the timeout.
 5. Convert (the script prints the command): `--guest-generation 1 --nic-type legacy`.
