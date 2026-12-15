@@ -140,8 +140,52 @@ fn start(tree: &Tree, limits: Limits) -> (RunningServer, Arc<PacketLog>) {
 
 fn start_with(config: &Config, limits: Limits) -> (RunningServer, Arc<PacketLog>) {
     let log = memory_log();
-    let server = Server::start(config, Arc::clone(&log), limits).expect("server starts");
+    let sink = Arc::clone(&log);
+    let server = with_buffers(move || Server::start(config, Arc::clone(&sink), limits.clone()))
+        .expect("server starts");
     (server, log)
+}
+
+/// Run `f` again while the system refuses it for want of socket buffers (Winsock error 10055),
+/// for at most `WAIT`. A machine that opens and closes sockets by the thousand says that now and
+/// then, even to a bind of port 0; it says nothing about the server. `Server::start` keeps only the
+/// text of the error, so the text is what is looked at.
+fn with_buffers<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let end = Instant::now() + WAIT;
+    loop {
+        match f() {
+            Err(e) if e.to_string().contains("(os error 10055)") && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn client_socket() -> UdpSocket {
+    with_buffers(|| UdpSocket::bind("127.0.0.1:0")).unwrap()
+}
+
+#[test]
+fn what_is_refused_for_want_of_buffers_is_tried_again() {
+    let mut calls = 0;
+    let got = with_buffers(|| {
+        calls += 1;
+        if calls < 3 {
+            Err(std::io::Error::from_raw_os_error(10055))
+        } else {
+            Ok(calls)
+        }
+    });
+    assert_eq!(got.unwrap(), 3);
+    // Any other error is the caller's at once.
+    let mut calls = 0;
+    let got: std::io::Result<()> = with_buffers(|| {
+        calls += 1;
+        Err(std::io::Error::from_raw_os_error(10048))
+    });
+    assert!(got.is_err());
+    assert_eq!(calls, 1);
 }
 
 /// Poll until `log` holds a line for which `pred` is true.
@@ -749,19 +793,16 @@ fn shutdown_joins_promptly_with_open_connections_and_transfers() {
             .with_file(&log_path)
             .unwrap(),
     );
-    let server = Server::start(&tree.config(), Arc::clone(&log), roomy_limits()).unwrap();
+    // A file that only this server has, to tell it from another one on the same port later.
+    let marker = tree.base.file_name().unwrap().to_str().unwrap().to_owned();
+    fs::write(tree.root().join(&marker), b"mine").unwrap();
+    let server =
+        with_buffers(|| Server::start(&tree.config(), Arc::clone(&log), roomy_limits())).unwrap();
     let addrs = server.addrs().clone();
     // An idle HTTP connection and a TFTP transfer that waits for an ACK that never comes.
     let idle = connect(addrs.http[0]);
-    let tftp = UdpSocket::bind("127.0.0.1:0").unwrap();
-    tftp.send_to(&rrq("boot/payload.bin").encode().unwrap(), addrs.tftp[0])
-        .unwrap();
-    let mut buf = [0u8; 2048];
-    let (n, _) = recv_within(&tftp, &mut buf, WAIT).unwrap();
-    assert!(matches!(
-        Packet::decode(&buf[..n]).unwrap(),
-        Packet::Data { .. }
-    ));
+    let (tftp, _from, first) = tftp_start(addrs.tftp[0], "boot/payload.bin");
+    assert!(matches!(first, Packet::Data { .. }), "{first:?}");
     // A connection mid-conversation: the head is half sent.
     let mut half = connect(addrs.http[0]);
     half.write_all(b"GET /pxelinux.0 HTT").unwrap();
@@ -777,6 +818,7 @@ fn shutdown_joins_promptly_with_open_connections_and_transfers() {
     assert!(report.joined >= 5, "{report:?}");
     // The aborted transfer told its client.
     let mut got_error = false;
+    let mut buf = [0u8; 2048];
     for _ in 0..16 {
         match recv_within(&tftp, &mut buf, WAIT) {
             Ok((n, _)) => {
@@ -791,13 +833,40 @@ fn shutdown_joins_promptly_with_open_connections_and_transfers() {
     assert!(got_error, "the aborted transfer should send an ERROR");
     drop((idle, half));
     // Sockets are closed.
-    assert!(TcpStream::connect_timeout(&addrs.http[0], Duration::from_secs(2)).is_err());
+    assert_no_longer_listening(addrs.http[0], &marker);
     // The log reached the file during shutdown, not only at drop.
     let text = fs::read_to_string(&log_path).unwrap();
     assert!(
         text.contains("proto=tftp") && text.contains("server shutting down"),
         "{text}"
     );
+}
+
+/// The HTTP server that had the file `marker` no longer listens on `addr`. A refused connection
+/// shows that, but an accepted one does not show the opposite: the port is free, and the system may
+/// have given it to another server already (the tests run side by side). That one does not have the
+/// file. A listener that was left open and unserved gives no answer at all.
+fn assert_no_longer_listening(addr: SocketAddr, marker: &str) {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+        return;
+    };
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let request = format!("GET /{marker} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let mut status = [0u8; 12];
+    let answer = stream
+        .write_all(request.as_bytes())
+        .and_then(|()| stream.read_exact(&mut status));
+    match answer {
+        Ok(()) => assert_ne!(&status, b"HTTP/1.1 200", "still serving on {addr}"),
+        Err(e) => assert!(!is_timeout(&e), "{addr} is still open and unserved"),
+    }
+}
+
+#[test]
+fn a_port_that_another_server_took_is_not_taken_for_an_open_one() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits());
+    assert_no_longer_listening(server.addrs().http[0], "a-file-it-does-not-have");
 }
 
 #[test]
@@ -1391,13 +1460,39 @@ fn http_refused_clients_that_never_close_are_bounded() {
     }
 }
 
-/// Ask for `name`, return the socket and the first DATA datagram's sender.
+/// Ask for `name`; return the socket, the sender of the first reply and that reply. The request is
+/// sent again after each second of silence, as a TFTP client does (RFC 1350 section 2): the server
+/// says nothing to a request that it cannot open a port for.
 fn tftp_start(listen: SocketAddr, name: &str) -> (UdpSocket, SocketAddr, Packet) {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.send_to(&rrq(name).encode().unwrap(), listen).unwrap();
+    let sock = client_socket();
+    let request = rrq(name).encode().unwrap();
     let mut buf = [0u8; 2048];
-    let (n, from) = recv_within(&sock, &mut buf, WAIT).unwrap();
-    (sock, from, Packet::decode(&buf[..n]).unwrap())
+    let end = Instant::now() + WAIT;
+    loop {
+        with_buffers(|| sock.send_to(&request, listen)).unwrap();
+        match recv_within(&sock, &mut buf, Duration::from_secs(1)) {
+            Ok((n, from)) => return (sock, from, Packet::decode(&buf[..n]).unwrap()),
+            Err(e) if is_timeout(&e) && Instant::now() < end => {}
+            Err(e) => panic!("no reply to the request for {name}: {e}"),
+        }
+    }
+}
+
+#[test]
+fn a_request_that_got_no_reply_is_sent_again() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let listen = server.local_addr().unwrap();
+    let deaf_once = std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        recv_within(&server, &mut buf, WAIT).unwrap();
+        let (_, client) = recv_within(&server, &mut buf, WAIT).expect("a second request");
+        let reply = Packet::Ack { block: 7 }.encode().unwrap();
+        server.send_to(&reply, client).unwrap();
+    });
+    let (_sock, from, reply) = tftp_start(listen, "pxelinux.0");
+    assert_eq!(from, listen);
+    assert!(matches!(reply, Packet::Ack { block: 7 }), "{reply:?}");
+    deaf_once.join().unwrap();
 }
 
 /// Read datagrams until an ERROR arrives or `within` passes.
@@ -1659,8 +1754,9 @@ fn a_late_first_reply_is_not_taken_for_silence() {
 
 /// Send one request from a socket that will never acknowledge anything.
 fn unacked(listen: SocketAddr, from: &str, request: &Packet) -> std::io::Result<UdpSocket> {
-    let sock = UdpSocket::bind(from)?;
-    sock.send_to(&request.encode().unwrap(), listen)?;
+    let sock = with_buffers(|| UdpSocket::bind(from))?;
+    let request = request.encode().unwrap();
+    with_buffers(|| sock.send_to(&request, listen))?;
     Ok(sock)
 }
 
