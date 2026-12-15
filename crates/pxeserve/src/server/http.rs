@@ -8,14 +8,34 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::files::DirFiles;
-use pxekit_http::{CloseReason, Session, Timeouts};
+use pxekit_http::{CloseReason, Session, Timeouts, format_http_date};
 
 use super::common::{POLL, Shared, stream_retry, transient};
 use super::files::HttpFiles;
-use crate::limits::{Gate, PeerGate, PeerPermit, Permit, RateLimiter};
+use crate::limits::{Clock, Gate, PeerGate, PeerPermit, Permit, RateLimiter};
 use crate::logging::{Decision, Protocol, Record};
 
-const REFUSAL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n";
+const REFUSAL: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n";
+
+/// The time for a `Date` field, in seconds since the Unix epoch. [`crate::limits::SystemClock`]
+/// reads 0 when the system time is before the epoch: that is no clock, and a server without one
+/// must not send `Date` (RFC 9110 section 6.6.1).
+fn date_secs(clock: &dyn Clock) -> Option<u64> {
+    Some(clock.unix_millis() / 1000).filter(|&secs| secs > 0)
+}
+
+/// The whole 503: [`REFUSAL`], `Date` if there is a time (RFC 9110 section 6.6.1 allows it on a
+/// 5xx), and the empty line.
+fn refusal(now: Option<u64>) -> Vec<u8> {
+    let mut out = REFUSAL.as_bytes().to_vec();
+    if let Some(date) = now.and_then(|t| format_http_date(t).ok()) {
+        out.extend_from_slice(b"Date: ");
+        out.extend_from_slice(&date);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
 
 /// How long, and for how many bytes, a connection the server is closing is still read. A client
 /// that reads `Connection: close` closes at once; these bound the one that does not.
@@ -45,6 +65,8 @@ pub(super) struct Listener {
     pub(super) shared: Arc<Shared>,
     pub(super) files: DirFiles,
     pub(super) session_cfg: pxekit_http::Config,
+    /// The time of day for `Date`.
+    pub(super) clock: Arc<dyn Clock>,
     pub(super) gate: Gate,
     pub(super) limiter: Arc<RateLimiter>,
     /// Bounds the threads that deliver refusals.
@@ -71,11 +93,12 @@ impl Listener {
             return;
         };
         let shared = Arc::clone(&self.shared);
+        let clock = Arc::clone(&self.clock);
         let _ = self.shared.spawn_worker("pxeserve-http-refuse", move || {
             let _slots = (slot, peer_slot);
             let _ = stream.set_read_timeout(Some(POLL));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-            let _ = (&stream).write_all(REFUSAL);
+            let _ = (&stream).write_all(&refusal(date_secs(&*clock)));
             let _ = stream.shutdown(std::net::Shutdown::Write);
             linger(&stream, || shared.stopping());
         });
@@ -120,6 +143,7 @@ impl Listener {
             shared: Arc::clone(&self.shared),
             files: self.files.clone(),
             cfg: self.session_cfg,
+            clock: Arc::clone(&self.clock),
             stream,
             peer,
             opened: Instant::now(),
@@ -143,6 +167,7 @@ struct Connection {
     shared: Arc<Shared>,
     files: DirFiles,
     cfg: pxekit_http::Config,
+    clock: Arc<dyn Clock>,
     stream: TcpStream,
     peer: SocketAddr,
     opened: Instant,
@@ -219,6 +244,7 @@ impl Connection {
             }
             // The session has no clock. It is told the time after every read, one that brought
             // bytes too: a peer sending one byte per interval never leaves a read waiting.
+            self.stamp(&mut session);
             session.on_time(self.opened.elapsed());
             match session.close_reason() {
                 Some(CloseReason::IdleTimeout) => break Some(End::Idle),
@@ -241,6 +267,13 @@ impl Connection {
             linger(&self.stream, || self.shared.stopping());
         }
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// Give the session the time of day. It stamps `Date` when it queues a response head, which
+    /// it may do inside `feed`, `on_time` or `poll_transmit`, so each of those is preceded by
+    /// this.
+    fn stamp(&self, session: &mut Session<HttpFiles>) {
+        session.set_time(date_secs(&*self.clock));
     }
 
     /// The limits the session keeps: silence between requests closes without an answer, and a head
@@ -291,6 +324,7 @@ impl Connection {
     ) -> Result<bool, End> {
         let mut offset = 0;
         loop {
+            self.stamp(session);
             let taken = session.feed(&data[offset..]);
             offset += taken;
             self.drain(session, tracker, outbuf)?;
@@ -321,6 +355,8 @@ impl Connection {
             if started.elapsed() > self.shared.limits.total_transfer_time {
                 return Err(End::TotalTime);
             }
+            // A pipelined request is answered from in here, maybe long after it was fed.
+            self.stamp(session);
             let n = session.poll_transmit(outbuf).map_err(End::Io)?;
             if n == 0 {
                 break;

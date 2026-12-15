@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use pxekit_dhcp::pxe::{Arch, encode_arch_list};
 use pxekit_dhcp::v4::{Message, MessageType, Op, code};
 use pxeserve::config::{BootFile, Config, Mode, Ports};
-use pxeserve::limits::{Limits, SystemClock};
+use pxeserve::limits::{Limits, ManualClock, SystemClock};
 use pxeserve::logging::{HexCapture, PacketLog};
-use pxeserve::server::{RunningServer, Server};
+use pxeserve::server::{RunningServer, Server, ServerOptions};
 use pxeserve::udp::recv_within;
 use tftpkit::{
     ClientAction, ClientConfig, ClientEvent, ClientSession, ErrorCode, Mode as TftpMode, Outcome,
@@ -1794,4 +1794,181 @@ fn a_datagram_flood_is_summed_in_the_log_and_every_drop_is_counted() {
         })
         .sum();
     assert_eq!(counted, FLOOD, "{lines:?}");
+}
+
+// ------------------------------------------------------------------ HTTP Date and methods
+
+/// The instant of the RFC 9110 section 5.6.7 examples, and its IMF-fixdate.
+const EPOCH_MS: u64 = 784_111_777_000;
+const DATE: &str = "Sun, 06 Nov 1994 08:49:37 GMT";
+/// 63 seconds later.
+const LATER_MS: u64 = EPOCH_MS + 63_000;
+const LATER_DATE: &str = "Sun, 06 Nov 1994 08:50:40 GMT";
+
+fn start_at(tree: &Tree, limits: Limits, ms: u64) -> (RunningServer, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(ms));
+    let options = ServerOptions {
+        clock: clock.clone(),
+        ..ServerOptions::default()
+    };
+    let server =
+        Server::start_with(&tree.config(), memory_log(), limits, &options).expect("server starts");
+    (server, clock)
+}
+
+/// Every `Date` value of `r`.
+fn dates(r: &Response) -> Vec<&str> {
+    r.headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("date"))
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+fn exchange(addr: SocketAddr, request: &str) -> Response {
+    let mut s = connect(addr);
+    s.write_all(request.as_bytes()).unwrap();
+    read_response(&mut s, request.starts_with("HEAD "))
+}
+
+#[test]
+fn http_every_response_carries_the_date_of_the_server_clock() {
+    let tree = Tree::new();
+    let (server, _clock) = start_at(
+        &tree,
+        roomy_limits().with_max_http_head_bytes(256),
+        EPOCH_MS,
+    );
+    let http = server.addrs().http[0];
+    let long = "a".repeat(300);
+    let file = "/boot/payload.bin HTTP/1.1\r\nHost: x\r\n";
+    let cases = [
+        (200, format!("GET {file}\r\n")),
+        (200, format!("HEAD {file}\r\n")),
+        (206, format!("GET {file}Range: bytes=0-9\r\n\r\n")),
+        (416, format!("GET {file}Range: bytes=999999-\r\n\r\n")),
+        (404, "GET /missing HTTP/1.1\r\nHost: x\r\n\r\n".to_owned()),
+        (400, "BAD\r\n\r\n".to_owned()),
+        (405, "PUT /a HTTP/1.1\r\nHost: x\r\n\r\n".to_owned()),
+        (414, format!("GET /{long} HTTP/1.1\r\nHost: x\r\n\r\n")),
+        (
+            431,
+            format!("GET / HTTP/1.1\r\nHost: x\r\nX-A: {long}\r\n\r\n"),
+        ),
+        (501, "BREW /a HTTP/1.1\r\nHost: x\r\n\r\n".to_owned()),
+        (505, "GET /a HTTP/2.0\r\nHost: x\r\n\r\n".to_owned()),
+    ];
+    for (status, request) in &cases {
+        let r = exchange(http, request);
+        assert_eq!(r.status, *status, "{request:?}");
+        assert_eq!(dates(&r), [DATE], "{status}");
+    }
+    // HEAD has the header section of GET.
+    let get = exchange(http, &cases[0].1);
+    let head = exchange(http, &cases[1].1);
+    assert_eq!(get.headers, head.headers);
+}
+
+/// The 408 is made long after the last bytes, so it takes the time of its own sending.
+#[test]
+fn http_408_is_dated_when_it_is_sent() {
+    let tree = Tree::new();
+    let limits = roomy_limits().with_idle_timeout(Duration::from_secs(1));
+    let (server, clock) = start_at(&tree, limits, EPOCH_MS);
+    let mut s = connect(server.addrs().http[0]);
+    s.write_all(b"GET /pxe").unwrap();
+    // Let the server read them first; nothing on the wire says when it has.
+    std::thread::sleep(Duration::from_millis(300));
+    clock.set(LATER_MS);
+    let r = read_response(&mut s, false);
+    assert_eq!(r.status, 408);
+    assert_eq!(dates(&r), [LATER_DATE]);
+}
+
+#[test]
+fn http_503_over_the_connection_cap_carries_the_date() {
+    let tree = Tree::new();
+    let limits = roomy_limits().with_max_http_connections(1);
+    let (server, _clock) = start_at(&tree, limits, EPOCH_MS);
+    let http = server.addrs().http[0];
+    let _hold = connect(http);
+    let r = read_response(&mut connect(http), false);
+    assert_eq!(r.status, 503);
+    assert_eq!(dates(&r), [DATE]);
+}
+
+/// A pipelined request is answered when the response before it has gone, which may be much later
+/// than when it arrived.
+#[test]
+fn http_pipelined_response_is_dated_when_it_is_made() {
+    let tree = Tree::new();
+    // Far more than the socket buffers hold, so the server is still writing when the clock moves.
+    let len = 32 << 20;
+    fs::write(tree.root().join("huge.bin"), vec![0u8; len]).unwrap();
+    let (server, clock) = start_at(&tree, roomy_limits(), EPOCH_MS);
+    let mut s = connect(server.addrs().http[0]);
+    s.write_all(
+        b"GET /huge.bin HTTP/1.1\r\nHost: x\r\n\r\nGET /pxelinux.0 HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    .unwrap();
+    let first = read_response(&mut s, true);
+    assert_eq!(dates(&first), [DATE]);
+    clock.set(LATER_MS);
+    s.read_exact(&mut vec![0u8; len]).unwrap();
+    let second = read_response(&mut s, false);
+    assert_eq!(second.body, b"BIOS-NBP");
+    assert_eq!(dates(&second), [LATER_DATE]);
+}
+
+/// A clock reading 0 is a system time before the epoch, which is no clock: no `Date` then
+/// (RFC 9110 section 6.6.1).
+#[test]
+fn http_without_a_clock_there_is_no_date() {
+    let tree = Tree::new();
+    let limits = roomy_limits().with_max_http_connections(1);
+    let (server, _clock) = start_at(&tree, limits, 0);
+    let http = server.addrs().http[0];
+    let mut hold = connect(http);
+    let refused = read_response(&mut connect(http), false);
+    assert_eq!(refused.status, 503);
+    assert_eq!(dates(&refused), [""; 0]);
+    hold.write_all(b"GET /pxelinux.0 HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let answered = read_response(&mut hold, false);
+    assert_eq!(answered.status, 200);
+    assert_eq!(dates(&answered), [""; 0]);
+}
+
+/// `OPTIONS` is answered by `httpkit`, whose checkouts differ: from commit 269b76e it is 200 with
+/// `Allow` and no content; before it, 405 like the other methods that are not served. Either is
+/// accepted, and every `Allow` of the run has to agree with whichever it is.
+#[test]
+fn http_methods_other_than_get_and_head() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits());
+    let http = server.addrs().http[0];
+    let send = |method: &str| {
+        exchange(
+            http,
+            &format!("{method} /pxelinux.0 HTTP/1.1\r\nHost: x\r\n\r\n"),
+        )
+    };
+    let options = send("OPTIONS");
+    let allow = match options.status {
+        200 => {
+            assert_eq!(options.header("content-length"), Some("0"));
+            "GET, HEAD, OPTIONS"
+        }
+        405 => "GET, HEAD",
+        other => panic!("OPTIONS answered {other}"),
+    };
+    assert_eq!(options.header("allow"), Some(allow));
+    for method in ["POST", "PUT", "DELETE", "CONNECT", "TRACE", "PATCH"] {
+        let r = send(method);
+        assert_eq!(r.status, 405, "{method}");
+        assert_eq!(r.header("allow"), Some(allow), "{method}");
+    }
+    for method in ["BREW", "get"] {
+        assert_eq!(send(method).status, 501, "{method}");
+    }
 }

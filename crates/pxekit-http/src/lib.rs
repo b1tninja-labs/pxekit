@@ -15,5 +15,5 @@ pub use httpkit::{
     Authority, CloseReason, CloseStage, Config, ContentTypeFn, Deadline, DeadlineKind,
     FileProvider, Host, Limits, MemoryFiles, Method, ParseError, PathError, RangeOutcome, Request,
     ResponseError, SafePath, Session, Status, Timeouts, Version, encode_head, evaluate_range,
-    octet_stream, parse_head, sanitize_path,
+    format_http_date, octet_stream, parse_head, sanitize_path,
 };

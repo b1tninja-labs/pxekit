@@ -86,7 +86,7 @@ pub struct ServerOptions {
     pub http: pxekit_http::Config,
     /// The address pool for full DHCP mode; `None` derives one beside the bind address.
     pub pool: Option<PoolConfig>,
-    /// The clock the rate limiters use.
+    /// The clock the rate limiters and the HTTP `Date` field use.
     pub clock: Arc<dyn Clock>,
     /// The port `DHCPv6` replies are sent to (546, RFC 9915 section 7.2); tests move it.
     pub dhcp6_client_port: u16,
@@ -502,6 +502,7 @@ impl RunningServer {
                 shared: Arc::clone(&shared),
                 files: files.clone(),
                 session_cfg: http_cfg,
+                clock: Arc::clone(&options.clock),
                 gate: http_gate.clone(),
                 limiter: Arc::clone(&http_limiter),
                 refusals: Gate::new(8),
