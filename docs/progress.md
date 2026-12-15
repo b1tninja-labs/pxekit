@@ -5,6 +5,23 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-14: `targetmap`: dot segments are refused, and the row now says so
+
+Decision, no server code changed. `http.target.map` said dot segments are removed by the RFC 3986 5.2.4 algorithm; the
+server refuses them with 400. Refusing is conformant. RFC 3986 5.2.4 is a step of reference resolution (5.2), and 6.2.2.3
+says `.` and `..` are for relative references and that normalisers `should` apply the algorithm; RFC 9110 4.2.3 says any
+component `MAY` normalise, so nothing obliges a server to rewrite a target before serving it. RFC 9110 17.3 asks an
+origin server to avoid mapping names such as `..` to the file system, and RFC 9112 3.2 advises against correcting a bad
+target and serving it, since it may be crafted to bypass a filter. A lab server over a sandboxed directory gains nothing
+from removing dot segments and a refusal cannot be walked around. The row is reworded to say what the code does.
+
+New test `crates/pxeserve/tests/server_loopback.rs::http_dot_segments_are_refused_not_removed`: six targets that name
+`/boot/payload.bin` only after removal (`..`, `.`, `%2e%2e`, `%2E`, `.%2e`) are 400; the plain path, `payload%2ebin`
+(decoded once) and a query holding `/../` are 200; `#` is 400. Three breaks, each in a scratch copy of `httpkit` outside
+the repository, each failed it: dot segments removed instead of refused, `#` allowed in a path, the query not split off.
+The older `http_path_escapes_never_reach_the_file` still passed with the first break, because it accepts 404, so it could
+not tell removal from refusal. `http.target.map` is `[ok]`: 65 of 83 rows. Built against `httpkit` `19b29b4`; loopback only.
+
 ## 2026-12-14: `http408`: a slow request head is answered 408
 
 `httpkit` could already say 408; `pxeserve` never told its `Session` the time and closed a slow head with no response.
