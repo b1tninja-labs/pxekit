@@ -2,3 +2,4 @@
 *.log
 *.out
 /assets/
+/nbp/uefi/out/
