@@ -1,9 +1,7 @@
 //! Stubs for ROADMAP.md rows. Each stays `#[ignore]` with its row id until the row is built.
 //! A built row's stub becomes a comment line here and ROADMAP.md names the real test in the owning crate.
 
-#[test]
-#[ignore = "src.recheck: not built; see ROADMAP.md"]
-fn src_recheck() {}
+// src.recheck: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "src.intel-pxe: not built; see ROADMAP.md"]

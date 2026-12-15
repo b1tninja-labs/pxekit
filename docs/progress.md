@@ -21,6 +21,17 @@ writing the 408 to a client that is not reading. Built against `httpkit` `269b76
 TFTP rollover got no setting: a wrap-or-refuse key would answer D4 with a third choice, and D4 is the owner's.
 Tested on loopback only.
 
+## 2026-12-14: `recheck2`: `src.recheck` closed by a test over the record
+
+`src.recheck` is `[ok]`: 65 of 83 rows, M0 2 of 3, 18 stubs left. The new `crates/pxekit/tests/sources_recheck.rs` has six
+tests over the record of the raw re-read: every row of the re-read section of `docs/sources.md` has a date, a sha256 of
+64 hex digits and key names; every source row and every RFC in the spine has a status marker; no document or Rust
+comment calls a source web-read without naming the raw re-read; `assets.lock.json` gives every asset what it serves, a
+licence, an allowed https host and no invented hash; the row is `[ok]` and the stub is gone. The tests cannot check
+that an upstream page still hashes to the recorded value (network, and pages change between fetches), and the row says
+so. Three stale lines in `docs/research/standards-and-corpus-gaps.md` that still said "Web-read only" and a garbled
+sentence in `docs/sources.md` were corrected: the scan found them. Each test was broken once in the working tree and failed, then the file was restored: one sha256 cut by a digit; a State cell reduced to "Web-read only"; the status of RFC 951 replaced by text with no status word; a line "web-read only" added to `docs/plan.md`; the licence of the first asset emptied in `assets.lock.json`; the row set back to `[open]`. (The fifth test also failed once for real, on the garbled paragraph in `docs/sources.md`, before it was repaired.)
+
 ## 2026-12-14: `recheck`: web-read sources read raw
 
 Docs only. Every source marked web-read was fetched again as raw text or JSON; dates, sha256 and key names are in
