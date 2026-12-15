@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::files::DirFiles;
-use pxekit_http::Session;
+use pxekit_http::{CloseReason, Session, Timeouts};
 
 use super::common::{POLL, Shared, stream_retry, transient};
 use super::files::HttpFiles;
@@ -192,13 +192,11 @@ impl Connection {
         let _ = self.stream.set_read_timeout(Some(POLL));
         let _ = self.stream.set_write_timeout(Some(POLL));
         let mut session = Session::new(HttpFiles::new(self.files.clone()), self.cfg);
+        session.set_timeouts(self.timeouts());
+        session.on_time(self.opened.elapsed());
         let mut tracker = Tracker::default();
         let mut inbuf = vec![0u8; 16 * 1024];
         let mut outbuf = vec![0u8; 64 * 1024];
-        let mut last_progress = Instant::now();
-        // When the request now being read began arriving; cleared once something was answered.
-        // Without it a peer sending one byte per interval never goes idle and holds a slot.
-        let mut head_started: Option<Instant> = None;
         let end = loop {
             if self.shared.stopping() {
                 break Some(End::Shutdown);
@@ -206,46 +204,80 @@ impl Connection {
             if self.outlived() {
                 break Some(End::Lifetime);
             }
-            let n = match (&self.stream).read(&mut inbuf) {
+            match (&self.stream).read(&mut inbuf) {
                 Ok(0) => break None,
-                Ok(n) => n,
-                Err(e) if stream_retry(&e) => {
-                    if last_progress.elapsed() > self.shared.limits.idle_timeout {
-                        break Some(End::Idle);
+                Ok(n) => {
+                    tracker.input(&inbuf[..n]);
+                    match self.exchange(&mut session, &mut tracker, &inbuf[..n], &mut outbuf) {
+                        Ok(true) => {}
+                        Ok(false) => break None,
+                        Err(e) => break Some(e),
                     }
-                    if head_started.is_some_and(|t| t.elapsed() > self.shared.limits.idle_timeout) {
-                        break Some(End::SlowHead);
-                    }
-                    continue;
                 }
+                Err(e) if stream_retry(&e) => {}
                 Err(e) => break Some(End::Io(e)),
-            };
-            let began = *head_started.get_or_insert_with(Instant::now);
-            tracker.input(&inbuf[..n]);
-            let sent_before = tracker.out_bytes;
-            match self.exchange(&mut session, &mut tracker, &inbuf[..n], &mut outbuf) {
-                Ok(true) => {}
-                Ok(false) => break None,
-                Err(e) => break Some(e),
             }
-            last_progress = Instant::now();
-            if tracker.out_bytes > sent_before {
-                head_started = None;
-            } else if began.elapsed() > self.shared.limits.idle_timeout {
-                break Some(End::SlowHead);
+            // The session has no clock. It is told the time after every read, one that brought
+            // bytes too: a peer sending one byte per interval never leaves a read waiting.
+            session.on_time(self.opened.elapsed());
+            match session.close_reason() {
+                Some(CloseReason::IdleTimeout) => break Some(End::Idle),
+                Some(CloseReason::HeadTimeout) => {
+                    self.send_timeout(&mut session, &mut tracker, &mut outbuf);
+                    break Some(End::SlowHead);
+                }
+                _ => {}
             }
         };
         if let Some(end) = &end {
             self.log(Decision::Dropped, &end.text());
         }
-        // The lifetime cap can fall just after a complete reply, so it closes like an orderly end.
-        if matches!(end, None | Some(End::Lifetime)) {
+        // The lifetime cap can fall just after a complete reply, so it closes like an orderly end;
+        // a slow head has just been answered 408.
+        if matches!(end, None | Some(End::Lifetime | End::SlowHead)) {
             // Closed in stages (RFC 9112 section 9.6): a full close with input unread, or with
             // more still arriving, resets the connection and can destroy the reply in flight.
             let _ = self.stream.shutdown(std::net::Shutdown::Write);
             linger(&self.stream, || self.shared.stopping());
         }
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// The limits the session keeps: silence between requests closes without an answer, and a head
+    /// not complete `idle_timeout` after its first byte is answered 408. The session's minimum
+    /// rate is off, so `idle_timeout` is the only head limit. Its write and drain limits never
+    /// act here: [`Self::write_all`] and [`linger`] bound those.
+    fn timeouts(&self) -> Timeouts {
+        let mut limits = Timeouts::default();
+        limits.idle = Some(self.shared.limits.idle_timeout);
+        limits.head = Some(self.shared.limits.idle_timeout);
+        limits.min_head_rate = 0;
+        limits
+    }
+
+    /// Send the session's 408. Each write gets one attempt of at most [`POLL`], not the stall
+    /// limit of [`Self::write_all`]: a peer that has run out of time and is not reading either
+    /// must not hold its slot for a second time limit.
+    fn send_timeout(
+        &self,
+        session: &mut Session<HttpFiles>,
+        tracker: &mut Tracker,
+        outbuf: &mut [u8],
+    ) {
+        while session.has_output() {
+            let Ok(n) = session.poll_transmit(outbuf) else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            for (decision, reason) in tracker.output(&outbuf[..n]) {
+                self.log(decision, &reason);
+            }
+            if (&self.stream).write_all(&outbuf[..n]).is_err() {
+                return;
+            }
+        }
     }
 
     /// Feed `data` to the session and write everything it yields. `Ok(false)` means the
@@ -349,9 +381,6 @@ pub(super) struct Tracker {
     out_head: Vec<u8>,
     body_left: u64,
     lost: bool,
-    /// Response bytes seen so far; the connection loop reads it to see that something was
-    /// answered, whether or not the bookkeeping above could follow the response.
-    out_bytes: u64,
 }
 
 const MAX_LINE: usize = 200;
@@ -389,7 +418,6 @@ impl Tracker {
     /// Consume response bytes; returns one `(decision, reason)` per response head completed.
     pub(super) fn output(&mut self, mut data: &[u8]) -> Vec<(Decision, String)> {
         let mut out = Vec::new();
-        self.out_bytes += data.len() as u64;
         while !data.is_empty() && !self.lost {
             if self.body_left > 0 {
                 let skip = usize::try_from(self.body_left)

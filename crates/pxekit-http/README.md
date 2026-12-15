@@ -85,7 +85,7 @@ Unverified firmware behaviours (nothing in this crate relies on them being true 
 ## Tests
 
 `cargo test -p pxekit-http` (from the workspace root) runs `tests/boot_url.rs` (the composer, including the 253-octet host name limit) and
-`tests/content_type.rs` (the UEFI labels driven through `httpkit::Session`). The HTTP core's suites (parser, smuggling,
+`tests/content_type.rs` (the UEFI labels driven through `httpkit::Session`) and `tests/status.rs` (every error answer, byte for byte). The HTTP core's suites (parser, smuggling,
 session, range, response, sandbox, fuzz and the `hostile_*` files) moved with the code to
 [`httpkit`'s `crates/httpkit/tests/`](https://github.com/b1tninja-labs/httpkit/tree/main/crates/httpkit/tests); there `HTTPKIT_FUZZ_ITERATIONS` scales the seeded (splitmix64) loops (it was
 `PXEKIT_FUZZ_ITERATIONS` here). The original mutation sweep (87 one-expression mutants) is in this repository's
