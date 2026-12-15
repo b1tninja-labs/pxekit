@@ -27,7 +27,7 @@ listed in "Errata that matter".
 | RFC 2348 | TFTP Blocksize Option | Draft Standard, current; obsoletes RFC 1783 | 1998-05 | none | `tftp.blksize` |
 | RFC 2349 | TFTP Timeout Interval and Transfer Size Options | Draft Standard, current; obsoletes RFC 1784 | 1998-05 | none | `tftp.timeout-tsize` |
 | RFC 7440 | TFTP Windowsize Option | Proposed Standard, current | 2015-01 | none | `tftp.windowsize` (sections 3, 4, 6) |
-| RFC 9110 | HTTP Semantics | Internet Standard (STD 97), current; obsoletes RFC 2818, 7230 (part), 7231, 7232, 7233, 7235, 7538, 7615, 7694 | 2022-06 | 6 verified | GET and HEAD (9.3.1, 9.3.2), Content-Length (8.6), Range (14), statuses (15) |
+| RFC 9110 | HTTP Semantics | Internet Standard (STD 97), current; obsoletes RFC 2818, 7230 (part), 7231, 7232, 7233, 7235, 7538, 7615, 7694 | 2022-06 | 6 verified | GET and HEAD (9.3.1, 9.3.2), Content-Length (8.6), Date (6.6.1), Range (14), statuses (15) |
 | RFC 9112 | HTTP/1.1 | Internet Standard (STD 99), current; obsoletes RFC 7230 (part); **updated by RFC 9931** | 2022-06 | 2 verified | message syntax, request line, body length, persistence (2, 3, 5, 6, 9, 11.2) |
 | RFC 9931 | Security Considerations for Optimistic Protocol Transitions in HTTP/1.1 | Proposed Standard, current; updates RFC 9112 | 2026-03 | none | concerns protocol upgrade; this server does not upgrade, so no row; recorded because it updates the document the HTTP rows cite |
 | RFC 3986 | URI: Generic Syntax | Internet Standard (STD 66), current; updated by RFC 7320, 8820 | 2005-01 | 2 verified | percent-encoding (2.1), authority and host (3.2), absolute URI (4.3), dot segments (5.2.4), malicious construction (7.2) |
