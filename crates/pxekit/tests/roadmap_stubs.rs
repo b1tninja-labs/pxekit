@@ -155,13 +155,9 @@ fn hv_fixtures() {}
 #[ignore = "hv.arch-observed: not built; see ROADMAP.md"]
 fn hv_arch_observed() {}
 
-#[test]
-#[ignore = "hv.gen1.legacy: not built; see ROADMAP.md"]
-fn hv_gen1_legacy() {}
+// hv.gen1.legacy: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "hv.gen2.pxe: not built; see ROADMAP.md"]
-fn hv_gen2_pxe() {}
+// hv.gen2.pxe: built; the real tests are named in ROADMAP.md.
 
 #[test]
 #[ignore = "hv.gen2.http: not built; see ROADMAP.md"]
