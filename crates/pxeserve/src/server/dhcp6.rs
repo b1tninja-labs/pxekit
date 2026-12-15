@@ -31,7 +31,7 @@ use pxekit_dhcp::v6::{
 use super::common::{MAX_DATAGRAM, POLL, Shared, bad_source, decide, transient};
 use crate::config::Config;
 use crate::limits::RateLimiter;
-use crate::logging::{Decision, Direction, Protocol, Record};
+use crate::logging::{Decision, Direction, HexCapture, Protocol, Record};
 use crate::udp::recv_within;
 
 /// The port clients listen on (RFC 9915 section 7.2); replies go here unless told otherwise.
@@ -249,6 +249,16 @@ impl Responder {
             }
         };
         let identify = |rec: Record| describe(rec, &msg);
+        // `--log-packets`: every request that gets this far, whatever happens to it next.
+        if self.shared.log.hex_capture() == HexCapture::On {
+            self.shared.log.capture(
+                Protocol::Dhcp6,
+                &peer.to_string(),
+                Direction::In,
+                data,
+                &format!("request type={:?} relayed={}", msg.msg_type, relayed),
+            );
+        }
         let replies = self.core.handle(data, src);
         if replies.is_empty() {
             let rec = identify(Record::new(
@@ -260,9 +270,8 @@ impl Responder {
                     msg.msg_type
                 ),
             ));
-            self.shared
-                .log
-                .log_packet(&rec, Direction::In, data, &rec.reason);
+            // The request itself was captured above, when capture is on.
+            self.shared.log.log(&rec);
             return;
         }
         for dg in replies {

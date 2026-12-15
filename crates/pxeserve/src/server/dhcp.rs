@@ -7,13 +7,13 @@ use std::time::Instant;
 
 use pxekit_dhcp::pxe::{VendorClass, parse_arch_list};
 use pxekit_dhcp::v4::{
-    BootTable, Datagram, MAX_CLIENT_ID, Message, MessageType, PROXY_PORT, Received,
+    BootTable, Datagram, MAX_CLIENT_ID, Message, MessageType, Op, PROXY_PORT, Received,
     Server as DhcpCore, code,
 };
 
 use super::common::{MAX_DATAGRAM, POLL, Shared, decide, transient};
 use crate::limits::RateLimiter;
-use crate::logging::{Decision, Direction, Protocol, Record, format_mac};
+use crate::logging::{Decision, Direction, HexCapture, Protocol, Record, format_mac};
 use crate::udp::recv_within;
 
 /// The server port of DHCP (RFC 2131). The core is told this logical port for the main socket
@@ -249,6 +249,16 @@ impl Responder {
             return;
         }
         let identify = |rec: Record| describe(rec, &msg);
+        // `--log-packets`: every request that gets this far, whatever happens to it next.
+        if self.shared.log.hex_capture() == HexCapture::On {
+            self.shared.log.capture(
+                self.protocol(),
+                &peer.to_string(),
+                Direction::In,
+                data,
+                &request_summary(&msg),
+            );
+        }
         // The boot table has nothing for this client: a refusal, logged as one (`pxe.arch-table`).
         let no_target = self.core().has_no_boot_target(&msg);
         let replies = self.core().handle(&Received {
@@ -276,9 +286,8 @@ impl Responder {
                 decision,
                 reason,
             ));
-            self.shared
-                .log
-                .log_packet(&rec, Direction::In, data, &rec.reason);
+            // The request itself was captured above, when capture is on.
+            self.shared.log.log(&rec);
             return;
         }
         for dg in replies {
@@ -345,7 +354,10 @@ impl Responder {
             Ok(_) => {
                 let rec = identify(Record::new(proto, peer.to_string(), decision, reason));
                 log.log(&rec);
-                log.capture(proto, &rec.peer, Direction::Out, &dg.payload, &rec.reason);
+                if log.hex_capture() == HexCapture::On {
+                    let summary = reply_summary(dst, reply.as_ref(), &rec.reason);
+                    log.capture(proto, &rec.peer, Direction::Out, &dg.payload, &summary);
+                }
             }
             Err(e) => {
                 let rec = identify(Record::new(
@@ -357,6 +369,64 @@ impl Responder {
                 log.log(&rec);
             }
         }
+    }
+}
+
+/// The option codes of `msg` in wire order of the table, comma separated: the decoded list that
+/// goes with the hex of a captured packet.
+fn option_codes(msg: &Message) -> String {
+    let codes: Vec<String> = msg.options.iter().map(|(c, _)| c.to_string()).collect();
+    codes.join(",")
+}
+
+/// The type of `msg` for the capture summary: its DHCP message type in capitals, or `BOOTP` when it
+/// has none (RFC 1534 section 2).
+fn type_name(msg: &Message) -> String {
+    match msg.message_type() {
+        Some(t) => format!("{t:?}").to_uppercase(),
+        None if msg.options.contains(code::MESSAGE_TYPE) => "UNKNOWN".to_owned(),
+        None => "BOOTP".to_owned(),
+    }
+}
+
+/// The one-line decoded form of a received request, written beside its hex under `--log-packets`:
+/// the op code, the message type, the whole `flags` field and whether its broadcast bit (RFC 2131
+/// section 2, bit 0 of the field, 0x8000) is set, `giaddr`, `ciaddr` and the option codes present.
+pub(crate) fn request_summary(msg: &Message) -> String {
+    let op = match msg.op {
+        Op::Request => 1,
+        Op::Reply => 2,
+    };
+    format!(
+        "request op={op} type={} flags=0x{:04x} broadcast={} giaddr={} ciaddr={} opts={}",
+        type_name(msg),
+        msg.flags,
+        u8::from(msg.broadcast()),
+        msg.giaddr,
+        msg.ciaddr,
+        option_codes(msg),
+    )
+}
+
+/// The one-line decoded form of a sent reply: the type, where it really went, the addresses it
+/// carries and the option codes present. `reply` is `None` only if the datagram did not decode,
+/// which the core never produces; `fallback` stands in then.
+pub(crate) fn reply_summary(dst: SocketAddrV4, reply: Option<&Message>, fallback: &str) -> String {
+    match reply {
+        Some(r) => format!(
+            "reply op={} type={} dst={dst} flags=0x{:04x} yiaddr={} siaddr={} giaddr={} opts={}",
+            match r.op {
+                Op::Request => 1,
+                Op::Reply => 2,
+            },
+            type_name(r),
+            r.flags,
+            r.yiaddr,
+            r.siaddr,
+            r.giaddr,
+            option_codes(r),
+        ),
+        None => format!("reply dst={dst} {fallback}"),
     }
 }
 
@@ -661,5 +731,60 @@ mod tests {
             peer_key(Ipv4Addr::LOCALHOST, &discover(1)),
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         );
+    }
+
+    #[test]
+    fn request_summary_decodes_flags_giaddr_ciaddr_and_type() {
+        let mut m = Message::new(Op::Request);
+        m.options
+            .set(code::MESSAGE_TYPE, [MessageType::Discover.to_u8()]);
+        m.options.set(code::VENDOR_CLASS, "PXEClient");
+        m.flags = 0x8000;
+        assert_eq!(
+            request_summary(&m),
+            "request op=1 type=DISCOVER flags=0x8000 broadcast=1 giaddr=0.0.0.0 ciaddr=0.0.0.0 \
+             opts=53,60"
+        );
+        // The broadcast flag is bit 0 of the field only: other bits do not set it.
+        m.flags = 0x0001;
+        m.giaddr = Ipv4Addr::new(10, 0, 0, 1);
+        m.ciaddr = Ipv4Addr::new(10, 0, 0, 2);
+        let s = request_summary(&m);
+        assert!(
+            s.contains("flags=0x0001 broadcast=0 giaddr=10.0.0.1 ciaddr=10.0.0.2"),
+            "{s}"
+        );
+        // No option 53: BOOTP.
+        let bootp = Message::new(Op::Request);
+        assert!(request_summary(&bootp).contains("type=BOOTP"));
+    }
+
+    #[test]
+    fn reply_summary_names_the_destination_and_the_options() {
+        let mut r = Message::new(Op::Reply);
+        r.options
+            .set(code::MESSAGE_TYPE, [MessageType::Offer.to_u8()]);
+        r.options.set(code::VENDOR_SPECIFIC, [6, 1, 8, 255]);
+        r.yiaddr = Ipv4Addr::new(192, 168, 77, 100);
+        let dst = SocketAddrV4::new(Ipv4Addr::BROADCAST, 68);
+        assert_eq!(
+            reply_summary(dst, Some(&r), "x"),
+            "reply op=2 type=OFFER dst=255.255.255.255:68 flags=0x0000 yiaddr=192.168.77.100 \
+             siaddr=0.0.0.0 giaddr=0.0.0.0 opts=53,43"
+        );
+        assert_eq!(
+            reply_summary(dst, None, "why"),
+            "reply dst=255.255.255.255:68 why"
+        );
+    }
+
+    #[test]
+    fn a_summary_never_carries_a_control_character() {
+        let mut m = Message::new(Op::Request);
+        m.options.set(code::MESSAGE_TYPE, [200]);
+        m.options.set(code::VENDOR_CLASS, "a\nb\x1b[31m");
+        let s = request_summary(&m);
+        assert!(s.contains("type=UNKNOWN"), "{s}");
+        assert!(s.chars().all(|c| (' '..='~').contains(&c)), "{s:?}");
     }
 }

@@ -321,3 +321,30 @@ fn broadcast_listen_is_a_flag_and_a_file_key() {
     file.merge(a.overrides);
     assert_eq!(file.broadcast_listen.as_deref(), Some("true"));
 }
+
+#[test]
+fn diagnostic_flags() {
+    let a = run(&["--log-packets", "--pxe-vendor-option"]);
+    assert_eq!(a.overrides.log_packets.as_deref(), Some("true"));
+    assert_eq!(a.overrides.pxe_vendor_option.as_deref(), Some("true"));
+    let none = run(&["--quiet"]);
+    assert_eq!(none.overrides.log_packets, None);
+    assert_eq!(none.overrides.pxe_vendor_option, None);
+    for flag in ["--log-packets", "--pxe-vendor-option"] {
+        assert!(usage().contains(flag), "{flag}");
+    }
+    for bad in [
+        &["--log-packets=true"][..],
+        &["--log-packets", "--log-packets"],
+        &["--pxe-vendor-option=true"],
+        &["--pxe-vendor-option", "--pxe-vendor-option"],
+    ] {
+        assert!(parse(args(bad)).is_err(), "{bad:?}");
+    }
+    // Flags win over the file.
+    let mut file =
+        RawConfig::parse("log_packets = false\npxe_vendor_option = false\n", "test").unwrap();
+    file.merge(a.overrides);
+    assert_eq!(file.log_packets.as_deref(), Some("true"));
+    assert_eq!(file.pxe_vendor_option.as_deref(), Some("true"));
+}

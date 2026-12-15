@@ -56,6 +56,8 @@ impl Rig {
             boot_servers: BTreeMap::new(),
             bootp_file: None,
             bootp_addresses: false,
+            log_packets: false,
+            pxe_vendor_option: false,
             http_boot_urls: BTreeMap::new(),
             ipxe_script: None,
             ipxe_script_url: None,
