@@ -70,7 +70,7 @@ use self::common::Shared;
 pub use self::dhcp::AMPLIFY_FACTOR;
 use crate::config::{Config, Mode, Transport, bind_failure_message};
 use crate::files::{DirFiles, LinkPolicy};
-use crate::limits::{Clock, Gate, Limits, RateLimiter, SystemClock};
+use crate::limits::{Clock, Gate, Limits, PeerGate, RateLimiter, SystemClock};
 use crate::logging::PacketLog;
 
 /// How long [`RunningServer::shutdown`] waits for threads before it detaches them.
@@ -505,6 +505,7 @@ impl RunningServer {
                 gate: http_gate.clone(),
                 limiter: Arc::clone(&http_limiter),
                 refusals: Gate::new(8),
+                refusal_peers: PeerGate::new(2),
             };
             self.service("pxeserve-http", move || listener.run(&socket))?;
         }

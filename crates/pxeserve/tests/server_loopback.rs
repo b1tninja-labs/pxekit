@@ -1235,6 +1235,83 @@ fn http_client_that_never_closes_after_a_refusal_loses_the_connection() {
     }
 }
 
+/// Write `request` only now, to a connection the server has already answered and finished with,
+/// and check that the reply is still there, ending in a clean end of stream and not a reset.
+fn assert_reply_survives_a_late_request(s: &mut TcpStream, request: &str, status: &str) {
+    s.write_all(request.as_bytes()).unwrap();
+    // Time for a reset, if the server had fully closed, to arrive and discard the reply.
+    std::thread::sleep(Duration::from_millis(50));
+    let mut reply = Vec::new();
+    s.read_to_end(&mut reply)
+        .unwrap_or_else(|e| panic!("{status}: reset instead of the reply: {e}"));
+    let text = String::from_utf8_lossy(&reply);
+    assert!(
+        text.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{status}: {text:?}"
+    );
+}
+
+#[test]
+fn http_busy_refusal_reaches_a_client_that_sends_its_request_late() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits().with_max_http_connections(1));
+    let http = server.addrs().http[0];
+    let _hold = connect(http);
+    let mut late = connect(http);
+    wait_for_line(&log, "cap logged", |l| l.contains("connection cap reached"));
+    std::thread::sleep(Duration::from_millis(400));
+    let request = "GET /pxelinux.0 HTTP/1.1\r\nHost: x\r\n\r\n";
+    assert_reply_survives_a_late_request(&mut late, request, "503");
+}
+
+#[test]
+fn http_reply_before_the_lifetime_cap_reaches_a_client_that_sends_again() {
+    let tree = Tree::new();
+    // Long enough that a loaded machine still answers the first request inside it.
+    let limits = roomy_limits().with_http_connection_time(Duration::from_secs(1));
+    let (server, log) = start(&tree, limits);
+    let mut s = connect(server.addrs().http[0]);
+    let request = "GET /pxelinux.0 HTTP/1.1\r\nHost: x\r\n\r\n";
+    s.write_all(request.as_bytes()).unwrap();
+    // The reply has arrived, and is left unread until the connection has outlived its cap.
+    assert_eq!(s.peek(&mut [0u8; 1]).unwrap(), 1, "closed with no reply");
+    wait_for_line(&log, "lifetime", |l| {
+        l.contains("connection lifetime exceeded")
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    assert_reply_survives_a_late_request(&mut s, request, "200");
+}
+
+/// Refused clients that never close are waited for only so many at a time from one address, and
+/// only for so long: the rest are closed at once, and the accept loop goes on.
+#[test]
+fn http_refused_clients_that_never_close_are_bounded() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits().with_max_http_connections(1));
+    let http = server.addrs().http[0];
+    let _hold = connect(http);
+    let mut silent: Vec<TcpStream> = (0..2).map(|_| connect(http)).collect();
+    for s in &mut silent {
+        assert_eq!(read_response(s, false).status, 503);
+    }
+    // Closed with nothing to say; nothing was sent, so there is nothing for a reset to destroy.
+    let reply_to_one_more = || {
+        let mut reply = Vec::new();
+        connect(http).read_to_end(&mut reply).unwrap();
+        String::from_utf8_lossy(&reply).into_owned()
+    };
+    assert_eq!(reply_to_one_more(), "");
+    // The two neither close nor send anything, yet are given up on and their slots serve again.
+    let end = Instant::now() + WAIT;
+    while !reply_to_one_more().starts_with("HTTP/1.1 503 ") {
+        assert!(
+            Instant::now() < end,
+            "silent refused clients kept their slots"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Ask for `name`, return the socket and the first DATA datagram's sender.
 fn tftp_start(listen: SocketAddr, name: &str) -> (UdpSocket, SocketAddr, Packet) {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
