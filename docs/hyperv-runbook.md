@@ -9,7 +9,7 @@ Who does what. `pxeserve` serves the boot files and logs every decision (`docs/r
 1. A Windows host with Hyper-V and an operator who is in Hyper-V Administrators (or whose broker is). The account this runbook was written under is not.
 2. hyperward's broker running with a policy that grants the provision and operate tiers, a switch policy that allows an internal switch (`HYPERWARD_POLICY_SWITCHES`), and a path policy that covers any disk hyperward must attach (none is needed here: the guests have no disk). Most of the provision tier is **written, never run on a host** [hyperward], so the first use of `create_vswitch`, `create_vm` and `add_vm_nic` is also a verification of those.
 3. `pxeserve` built (`cargo build -p pxeserve --release`) and the boot assets fetched by a human (`docs/assets.md`): no binary is vendored here, and none is fetched by any script without `-Execute`. Hash each file and write the hash in the run notes.
-4. A **first-party marker boot program does not exist yet** (`hv.nbp` is open). Without it, "the guest ran something" can only be shown by the server log. See "What pass means".
+4. A first-party marker boot program exists (`nbp/bios` for Generation 1, `nbp/uefi` for Generation 2; build with their `build.sh` in WSL, see their READMEs). It prints `PXEKIT-NBP-BIOS-OK` or `PXEKIT-NBP-UEFI-OK` on screen and COM1. Neither has run on Hyper-V yet. See "What pass means".
 5. A per-run folder outside every git repository, for example `D:\temp\pxe-runs\2026-12-05-gen2-pxe\`. The log file, the pktmon capture, hashes and notes go there.
 
 ## 1. Switch choice

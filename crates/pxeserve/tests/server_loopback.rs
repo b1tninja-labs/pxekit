@@ -665,6 +665,44 @@ fn http_path_escapes_never_reach_the_file() {
     }
 }
 
+/// `http.target.map`: a dot segment is refused with 400, never removed. Every target below would
+/// name the served file `/boot/payload.bin` if RFC 3986 section 5.2.4 were applied to it, so a
+/// server that normalised would answer 200 here (the test above accepts a 404 and cannot tell).
+#[test]
+fn http_dot_segments_are_refused_not_removed() {
+    let tree = Tree::new();
+    let (server, _log) = start(&tree, roomy_limits());
+    let http = server.addrs().http[0];
+    for path in [
+        "/boot/../boot/payload.bin",
+        "/boot/./payload.bin",
+        "/./boot/payload.bin",
+        "/boot/%2e%2e/boot/payload.bin",
+        "/boot/%2E/payload.bin",
+        "/boot/.%2e/boot/payload.bin",
+    ] {
+        let r = get(http, path, "");
+        assert_eq!(r.status, 400, "{path}: a dot segment was not refused");
+        assert_ne!(r.body, tree.big, "{path}: the file was served");
+    }
+    // The same file by the plain path, and by a path whose only escape is decoded once into a
+    // name, a query that holds dot segments, is served.
+    for path in [
+        "/boot/payload.bin",
+        "/boot/payload%2ebin",
+        "/boot/payload.bin?x=/../y",
+    ] {
+        let r = get(http, path, "");
+        assert_eq!(r.status, 200, "{path}");
+        assert_eq!(r.body, tree.big, "{path}");
+    }
+    // A fragment is not part of a request target (RFC 9110 section 7.1), so a `#` that arrives
+    // in one is not a legal path character: 400, and the file before it is not selected.
+    let r = get(http, "/boot/payload.bin#f", "");
+    assert_eq!(r.status, 400);
+    assert_ne!(r.body, tree.big);
+}
+
 #[test]
 fn http_keep_alive_serves_two_requests_on_one_connection() {
     let tree = Tree::new();

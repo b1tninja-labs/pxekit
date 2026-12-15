@@ -83,9 +83,7 @@ fn http_range() {}
 
 // http.status: built; the real tests are named in ROADMAP.md.
 
-#[test]
-#[ignore = "http.target.map: not built; see ROADMAP.md"]
-fn http_target_map() {}
+// http.target.map: built; the real tests are named in ROADMAP.md.
 
 // http.tls.refused: built; the real tests are named in ROADMAP.md.
 
@@ -173,9 +171,7 @@ fn hv_gen2_http() {}
 #[ignore = "hv.bootorder: not built; see ROADMAP.md"]
 fn hv_bootorder() {}
 
-#[test]
-#[ignore = "hv.nbp: not built; see ROADMAP.md"]
-fn hv_nbp() {}
+// hv.nbp: built; the real tests are named in ROADMAP.md.
 
 // srv.bind: built; the real tests are named in ROADMAP.md.
 

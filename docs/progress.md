@@ -5,6 +5,23 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-14: `targetmap`: dot segments are refused, and the row now says so
+
+Decision, no server code changed. `http.target.map` said dot segments are removed by the RFC 3986 5.2.4 algorithm; the
+server refuses them with 400. Refusing is conformant. RFC 3986 5.2.4 is a step of reference resolution (5.2), and 6.2.2.3
+says `.` and `..` are for relative references and that normalisers `should` apply the algorithm; RFC 9110 4.2.3 says any
+component `MAY` normalise, so nothing obliges a server to rewrite a target before serving it. RFC 9110 17.3 asks an
+origin server to avoid mapping names such as `..` to the file system, and RFC 9112 3.2 advises against correcting a bad
+target and serving it, since it may be crafted to bypass a filter. A lab server over a sandboxed directory gains nothing
+from removing dot segments and a refusal cannot be walked around. The row is reworded to say what the code does.
+
+New test `crates/pxeserve/tests/server_loopback.rs::http_dot_segments_are_refused_not_removed`: six targets that name
+`/boot/payload.bin` only after removal (`..`, `.`, `%2e%2e`, `%2E`, `.%2e`) are 400; the plain path, `payload%2ebin`
+(decoded once) and a query holding `/../` are 200; `#` is 400. Three breaks, each in a scratch copy of `httpkit` outside
+the repository, each failed it: dot segments removed instead of refused, `#` allowed in a path, the query not split off.
+The older `http_path_escapes_never_reach_the_file` still passed with the first break, because it accepts 404, so it could
+not tell removal from refusal. `http.target.map` is `[ok]`: 65 of 83 rows. Built against `httpkit` `19b29b4`; loopback only.
+
 ## 2026-12-14: `http408`: a slow request head is answered 408
 
 `httpkit` could already say 408; `pxeserve` never told its `Session` the time and closed a slow head with no response.
@@ -378,3 +395,25 @@ responder and the `interface` setting added by `v6iface`.
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo doc --no-deps` were run in the
 `recon2` worktree after the edits; results are in the commit report. Fuzz targets, the Hyper-V runbook, the capture script
 and every real-network behaviour were not run.
+
+## 2026-12-14: nbp (hv.nbp)
+
+First-party test boot programs, written in this workspace with no third-party loader or code, built reproducibly in WSL
+(GNU binutils 2.47, gcc 16.2.1 for the UEFI one) and tested under the installed QEMU 11.1.4. Nothing was downloaded and
+nothing ran on Hyper-V.
+
+- `nbp/bios` (121 bytes): entered at 0:7C00, prints `PXEKIT-NBP-BIOS-OK` through INT 10h and COM1, then `cli; hlt`.
+  SHA-256 `305f21b5cb1f1676de488e5f647db2afb593a5be8024d9381ffbfe29ecee4227` (two builds identical). QEMU's PXE ROM
+  loaded it over TFTP and the marker was read from the serial capture and from text video memory. Changing the marker
+  in the source made the test fail.
+- `nbp/uefi` (1536 bytes, PE32+ written by `build.py`): prints `PXEKIT-NBP-UEFI-OK` to COM1 and ConOut, then loops on
+  `Stall`. SHA-256 `77a9f0061844dd5fcd7ab4387322870d3c3c0a95b8754a5213a8ad31d30426f5` (two builds identical). Run as
+  `/EFI/BOOT/BOOTX64.EFI` from a FAT drive under OVMF: the marker appears and the image does not fall through to another
+  boot option. **Not a network test.** The installed OVMF has no MNP, IP4, UDP4, DHCP4, PxeBc or HttpBoot drivers, so
+  UEFI PXE over TFTP and UEFI HTTP Boot were not tested at all; QEMU user networking also cannot send option 60 or a boot
+  URI. `test.sh pxe` is written and fails here, as expected.
+- Not known: whether Hyper-V's Generation 1 legacy ROM accepts a flat 121-byte image, whether Generation 2 firmware
+  accepts the minimal PE headers (Secure Boot off; the image is unsigned), and what the guest's COM1 shows, if
+  anything. Hashes hold only for the recorded toolchain.
+- `ROADMAP.md` `hv.nbp` is `[ok]` on `crates/pxekit/tests/nbp_sources.rs` (sources, markers, recorded hashes, no
+  committed binary) plus the manual QEMU scripts. Merged with `src.recheck` and `http.target.map`; the count is 67 of 83.
