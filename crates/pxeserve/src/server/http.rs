@@ -12,7 +12,7 @@ use pxekit_http::Session;
 
 use super::common::{POLL, Shared, stream_retry, transient};
 use super::files::HttpFiles;
-use crate::limits::{Gate, PeerPermit, Permit, RateLimiter};
+use crate::limits::{Gate, PeerGate, PeerPermit, Permit, RateLimiter};
 use crate::logging::{Decision, Protocol, Record};
 
 const REFUSAL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n";
@@ -49,6 +49,8 @@ pub(super) struct Listener {
     pub(super) limiter: Arc<RateLimiter>,
     /// Bounds the threads that deliver refusals.
     pub(super) refusals: Gate,
+    /// Bounds how many of those one address holds: each may be held for [`LINGER_TIME`].
+    pub(super) refusal_peers: PeerGate,
 }
 
 impl Listener {
@@ -57,28 +59,25 @@ impl Listener {
         self.shared.log.log(&rec);
     }
 
-    /// Answer 503 and close without a reset. Closing a socket that still has unread input resets
-    /// the connection and can destroy the answer in flight, so the refusal waits briefly for the
-    /// peer's request to arrive; that wait must not stall the accept loop, hence its own short
-    /// thread, and the number of those is capped (past it the connection is just closed).
-    fn refuse(&self, stream: TcpStream) {
+    /// Answer 503 and close in stages, as [`Connection::run`] does: the request may arrive well
+    /// after the answer, and a full close would then reset the connection and could destroy it.
+    /// That wait must not stall the accept loop, hence a thread of its own. Their number is
+    /// capped, in all and per address; past either cap the connection is just closed.
+    fn refuse(&self, stream: TcpStream, peer: SocketAddr) {
+        let Some(peer_slot) = self.refusal_peers.acquire(peer.ip()) else {
+            return;
+        };
         let Some(slot) = self.refusals.acquire() else {
             return;
         };
+        let shared = Arc::clone(&self.shared);
         let _ = self.shared.spawn_worker("pxeserve-http-refuse", move || {
-            let _slot = slot;
+            let _slots = (slot, peer_slot);
+            let _ = stream.set_read_timeout(Some(POLL));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
             let _ = (&stream).write_all(REFUSAL);
             let _ = stream.shutdown(std::net::Shutdown::Write);
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-            let end = Instant::now() + Duration::from_millis(300);
-            let mut sink = [0u8; 512];
-            while Instant::now() < end {
-                match (&stream).read(&mut sink) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
+            linger(&stream, || shared.stopping());
         });
     }
 
@@ -109,12 +108,12 @@ impl Listener {
                 Decision::Refused,
                 "connection cap for this address reached",
             );
-            self.refuse(stream);
+            self.refuse(stream, peer);
             return;
         };
         let Some(permit) = self.gate.acquire() else {
             self.log(peer, Decision::Refused, "connection cap reached");
-            self.refuse(stream);
+            self.refuse(stream, peer);
             return;
         };
         let conn = Connection {
@@ -236,9 +235,11 @@ impl Connection {
                 break Some(End::SlowHead);
             }
         };
-        if let Some(end) = end {
+        if let Some(end) = &end {
             self.log(Decision::Dropped, &end.text());
-        } else {
+        }
+        // The lifetime cap can fall just after a complete reply, so it closes like an orderly end.
+        if matches!(end, None | Some(End::Lifetime)) {
             // Closed in stages (RFC 9112 section 9.6): a full close with input unread, or with
             // more still arriving, resets the connection and can destroy the reply in flight.
             let _ = self.stream.shutdown(std::net::Shutdown::Write);
