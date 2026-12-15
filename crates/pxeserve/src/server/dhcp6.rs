@@ -3,6 +3,11 @@
 //! replies that carry boot options only; no addresses are ever assigned, and there is no
 //! proxy `DHCPv6`, owner decision D3).
 //!
+//! # Relays
+//!
+//! A Relay-forward is answered, in Relay-reply messages sent to the relay's port 547, only when its
+//! source address is a configured relay ([`crate::config::Config::relays`]).
+//!
 //! # Multicast
 //!
 //! A real client sends its Solicit and Information-request to `All_DHCP_Relay_Agents_and_Servers`,
@@ -15,8 +20,10 @@ use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::sync::Arc;
 
+use pxekit_dhcp::DecodeError;
 use pxekit_dhcp::pxe::Arch;
 use pxekit_dhcp::v6::MessageArchExt;
+use pxekit_dhcp::v6::relay::{RELAY_FORW, RELAY_REPL, decode_relay};
 use pxekit_dhcp::v6::{
     Datagram, Message, MessageType, Server as Core, ServerConfig, V6BootTable, code,
 };
@@ -29,6 +36,8 @@ use crate::udp::recv_within;
 
 /// The port clients listen on (RFC 9915 section 7.2); replies go here unless told otherwise.
 pub(super) const CLIENT_PORT: u16 = 546;
+/// The port relay agents listen on (the same section); Relay-reply messages go here.
+pub(super) const RELAY_PORT: u16 = 547;
 /// Largest request taken. Client messages are small; anything bigger is junk.
 pub(super) const MAX_REQUEST: usize = 1500;
 /// A reply may be this multiple of its request, or [`REPLY_FLOOR`], whichever is larger: a
@@ -105,7 +114,8 @@ fn encode_path(path: &str) -> String {
 
 /// The boot URL table: the configured HTTP-boot URL of an architecture, else the configured
 /// TFTP file as `tftp://[server]/file`. The core cannot tell an HTTP client from a PXE client,
-/// so where both are configured for one architecture the HTTP URL wins.
+/// so where both are configured for one architecture the HTTP URL wins. A file on another boot
+/// server gets no `tftp://` URL: that server is named by an IPv4 address.
 pub(super) fn boot_table(config: &Config, server: Ipv6Addr) -> V6BootTable {
     let mut archs: Vec<u16> = config
         .boot_files
@@ -119,7 +129,8 @@ pub(super) fn boot_table(config: &Config, server: Ipv6Addr) -> V6BootTable {
         .into_iter()
         .filter_map(|a| {
             let url = config.http_boot_urls.get(&a).cloned().or_else(|| {
-                config.boot_files.get(&a).map(|f| {
+                let local = !config.boot_servers.contains_key(&a);
+                config.boot_files.get(&a).filter(|_| local).map(|f| {
                     let name = f.name.replace('\\', "/");
                     format!("tftp://[{server}]/{}", encode_path(&name))
                 })
@@ -139,6 +150,8 @@ pub(super) struct Responder {
     socket: UdpSocket,
     core: Core,
     client_port: u16,
+    relay_port: u16,
+    relays: Vec<IpAddr>,
     limiter: Arc<RateLimiter>,
 }
 
@@ -148,7 +161,7 @@ impl Responder {
         socket: UdpSocket,
         ip: Ipv6Addr,
         config: &Config,
-        client_port: u16,
+        (client_port, relay_port): (u16, u16),
         limiter: Arc<RateLimiter>,
     ) -> io::Result<Self> {
         let core = Core::new(ServerConfig {
@@ -163,6 +176,8 @@ impl Responder {
             socket,
             core,
             client_port,
+            relay_port,
+            relays: config.relays.clone(),
             limiter,
         })
     }
@@ -217,7 +232,16 @@ impl Responder {
             );
             return;
         }
-        let msg = match Message::decode(data) {
+        let relayed = data.first() == Some(&RELAY_FORW);
+        if relayed && !self.relays.contains(&IpAddr::V6(*src.ip())) {
+            self.drop_in(
+                src,
+                "Relay-forward and the source is not a configured relay",
+                data,
+            );
+            return;
+        }
+        let msg = match client_message(data) {
             Ok(m) => m,
             Err(e) => {
                 self.drop_in(src, &format!("malformed: {e}"), data);
@@ -267,8 +291,14 @@ impl Responder {
             log.log(&rec);
             return;
         }
-        let dst = SocketAddrV6::new(*dg.dst.ip(), self.client_port, 0, dg.dst.scope_id());
-        let reply = Message::decode(&dg.payload).ok();
+        let relayed = dg.payload.first() == Some(&RELAY_REPL);
+        let port = if relayed {
+            self.relay_port
+        } else {
+            self.client_port
+        };
+        let dst = SocketAddrV6::new(*dg.dst.ip(), port, 0, dg.dst.scope_id());
+        let reply = client_message(&dg.payload).ok();
         let what = match reply.as_ref().map(|r| r.msg_type) {
             Some(MessageType::Advertise) => "ADVERTISE",
             Some(MessageType::Reply) => "REPLY",
@@ -278,6 +308,11 @@ impl Responder {
             .as_ref()
             .and_then(|r| r.get(code::BOOTFILE_URL))
             .map(|v| String::from_utf8_lossy(v).into_owned());
+        let what = if relayed {
+            format!("relayed {what}")
+        } else {
+            what.to_owned()
+        };
         let reason = match url {
             Some(u) => format!("{what} to {dst} with boot file URL {u}"),
             None => format!("{what} to {dst} without boot options"),
@@ -309,6 +344,16 @@ impl Responder {
                 log.log(&rec);
             }
         }
+    }
+}
+
+/// The client or server message of a datagram: the datagram itself, or what the relay messages
+/// around it carry.
+fn client_message(data: &[u8]) -> Result<Message, DecodeError> {
+    if matches!(data.first(), Some(&(RELAY_FORW | RELAY_REPL))) {
+        Message::decode(decode_relay(data)?.inner)
+    } else {
+        Message::decode(data)
     }
 }
 

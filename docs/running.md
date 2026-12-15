@@ -18,7 +18,7 @@ At least `--bind` and `--root` are needed. Nothing is bound unless named: with n
 | Flag | Meaning |
 |---|---|
 | `--bind IP` | Interface address to bind; repeatable. A name is not accepted, only an IP. |
-| `--relay IP` | Source address of a DHCP relay agent to answer; repeatable (file: `relay = IP`). None by default. See "Relays, and clients that have no address yet". |
+| `--relay IP` | Source address of a DHCP (IPv4) or DHCPv6 relay agent to answer; repeatable (file: `relay = IP`). None by default. See "Relays, and clients that have no address yet". |
 | `--interface N` | IPv6 interface index (`ifIndex`, a non-zero number, not a name). With it the DHCPv6 responder joins `ff02::1:2` on that interface and a link-local (`fe80::/10`) `--bind` is bound with it as scope id. Needs a specific IPv6 `--bind`; a link-local bind without it is an error naming `interface`. See the IPv6 section below. |
 | `--allow-wildcard` | Permit `0.0.0.0` or `::` as a bind address. A wildcard bind gets TFTP and HTTP but no DHCP responder (the responder must know which address to advertise). Not allowed with full DHCP. |
 | `--broadcast-listen` | Linux only: also receive DHCP sent to 255.255.255.255 (see "DHCP broadcasts on Linux"). Off by default. Needs exactly one IPv4 `--bind`. No effect on Windows. |
@@ -29,6 +29,9 @@ At least `--bind` and `--root` are needed. Nothing is bound unless named: with n
 | `--log-file FILE` | Append the decision log here. Must be outside the root (a log inside the root would be downloadable). The parent directory must exist. |
 | `--arch N=FILE` | TFTP boot file for DHCP client architecture `N` (option 93), relative to the root; the file must exist at start. Repeatable, `N` at most once. |
 | `--http-boot-url N=URL` | URL to give an HTTP Boot client of architecture `N`. `http://` only; `https://` is rejected. |
+| `--boot-server N=IP` | Boot server (IPv4) that holds the `--arch N` file, when it is not this server (file: `[boot_server]`). None by default. See "A boot server for one architecture". |
+| `--bootp-file FILE` | Answer plain BOOTP clients with this file, relative to the root (file: `bootp_file`). Off by default. See "BOOTP". |
+| `--bootp-addresses` | Give a BOOTP client with no address one from the pool, with an infinite lease (file: `bootp_addresses = true`). Off by default; needs `--mode dhcp` and `--bootp-file`. |
 | `--limit KEY=VALUE` | Pass a limit through (see below). |
 | `--dhcp-port`, `--dhcp-client-port`, `--tftp-port`, `--proxy-port`, `--http-port` | Override 67, 68, 69, 4011 (UDP) and 80 (TCP). Range 1 to 65535; the UDP ports (these four and the DHCPv6 port) must differ. Port 0 is not accepted. The DHCPv6 port (547) has no flag: set `dhcp6` under `[ports]`. |
 | `--config FILE` | Read settings from a file; flags win over the file. |
@@ -61,7 +64,7 @@ A hand-written `key = value` format with `[section]` headers (owner decision D8:
     [limits]
     max_tftp_transfers = 8
 
-Top-level keys: `root`, `log_file`, `bind`, `relay`, `allow_wildcard`, `broadcast_listen`, `mode`, `switch`, `interface`, `ipxe_script`, `ipxe_script_url` (the last two have no flag, see "Chainloading iPXE"). Sections: `ports` (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`, `dhcp6`), `arch`, `http_boot`, `limits`. An unknown key or section is an error that names it. Full DHCP cannot be switched on from a file.
+Top-level keys: `root`, `log_file`, `bind`, `relay`, `allow_wildcard`, `broadcast_listen`, `mode`, `switch`, `interface`, `bootp_file`, `bootp_addresses`, `ipxe_script`, `ipxe_script_url` (the last two have no flag, see "Chainloading iPXE"). Sections: `ports` (`dhcp`, `dhcp_client`, `tftp`, `proxy`, `http`, `dhcp6`), `arch`, `boot_server`, `http_boot`, `limits`. An unknown key or section is an error that names it. Full DHCP cannot be switched on from a file.
 
 Limits (all at least 1 except `rate_per_sec` and `unaddressed_per_sec`, at most 1 000 000): `max_tftp_transfers` (16), `max_http_connections` (32), `max_http_head_bytes` (8192), `idle_timeout_secs` (30), `total_transfer_secs` (300), `max_leases` (1024), `rate_burst` (20), `rate_per_sec` (10; 0 never refills), `rate_table_entries` (1024), `unaddressed_burst` (16), `unaddressed_per_sec` (1; 0 never refills), `max_tftp_transfers_per_ip` (4), `max_http_connections_per_ip` (4), `http_connection_secs` (600), `tftp_first_ack_secs` (5), `max_log_mib` (32).
 
@@ -104,11 +107,29 @@ Rules, all checked before a socket opens: the value is a non-zero 32-bit number;
 
 A link-local bind makes the generated `tftp://[fe80::...]/file` boot URL unusable for a client (no zone), so the startup note suggests `[http_boot]` URLs or a ULA or global address as well. The multicast join is tested on loopback only; reception on a real Hyper-V switch is **unverified**. On Windows a socket bound to a unicast address hears the group it joined; that was not tried on Linux, where it may not.
 
+## A boot server for one architecture
+
+By default every boot file is served by `pxeserve`, and a PXE client is told the bind address as its boot server. `--boot-server N=IP` (file section `[boot_server]`, `N = IP`) names another TFTP server for the file of architecture `N`: a PXE client of that architecture gets `IP` in `siaddr` and option 66, and the `--arch N` name in option 67. The DHCP server identifier stays the bind address.
+
+    [arch]
+    7 = snponly.efi
+
+    [boot_server]
+    7 = 192.168.77.9
+
+Every `boot_server` entry needs an `arch` entry with the same number. The file name keeps the same rule (relative, no `..`), but it need not exist under the root, since the other server holds it; `pxeserve` cannot check that it does. When `IP` is one of the `bind` addresses the file must exist as usual. The entry changes nothing for HTTP Boot (an `http_boot` URL names its own host) or for the iPXE script. A DHCPv6 client gets no generated `tftp://` URL for that architecture, because the boot server is an IPv4 address; an `http_boot` URL for it is still given. No other boot server was tried against this.
+
+## BOOTP
+
+A request without DHCP option 53 is from a BOOTP client, and by default it is not answered. `--bootp-file FILE` answers it with that one file (BOOTP states no architecture, so the `arch` table is not used), the bind address in `siaddr`, and no DHCP message type. The file must exist under the root and its name is at most 127 octets. Only a client that already has an address (`ciaddr`) is answered, in either mode, unless `--bootp-addresses` is also given. That needs full DHCP mode, and gives a client with no address one from the pool with an **infinite lease** (RFC 1534 section 2, which also has this off by default): the address is not freed while the server runs. Those requests spend from the same `unaddressed_burst` bucket as DISCOVERs, whatever their source. A request that names a server (`sname`) or another file is discarded. The relay rule below applies to BOOTP too. No real BOOTP client has been tried.
+
 ## Relays, and clients that have no address yet
 
 **Relays.** A DHCPv4 request with a non-zero `giaddr` asks for the reply to be sent to port 67 of the address in `giaddr` (RFC 2131 section 4.1), and any host can put any address there. Such a request is therefore dropped (`giaddr set and the source is not a configured relay`) unless its UDP source address is listed with `--relay IP` or `relay = IP`; the list is empty by default, and it applies to the ProxyDHCP responder too. List the address the relay **sends from**, which need not be the one it writes in `giaddr`. A listed relay is trusted to name any `giaddr`, and a UDP source address can be forged by a host that is able to spoof, so list only relays you run. All requests from one relay share one per-peer rate bucket. The server identifier is still the bind address, and in full DHCP mode the pool is still the one beside it, whatever subnet the relay is on.
 
 **Clients without an address.** Their per-peer rate bucket is keyed by hardware address, which the sender chooses, so a new one each time would get a new bucket. In full DHCP mode, on top of it, one bucket of `unaddressed_burst` tokens, refilled at `unaddressed_per_sec`, is shared by all DISCOVERs (whatever their source), and a second one of the same size by all other requests from 0.0.0.0; a request over it is dropped (`rate limited: all clients without an address`). ProxyDHCP has no pool to protect, so only the per-peer limit applies there. With the defaults (16, 1 per second) and the 60 second offer hold, unclaimed offers never number more than 76, fewer than the 80 to 100 addresses of the derived pool. Two limits remain. During a flood, real clients compete for the same tokens, so they boot slowly or not at all until it stops. And an attacker that completes the exchange turns offers into one-hour leases, one per token, so a patient one can still fill the pool; this bounds the rate, it does not authenticate anybody. To boot many machines at once, raise both values, for example `--limit unaddressed_burst=200`.
+
+**DHCPv6 relays.** A Relay-forward is dropped (`Relay-forward and the source is not a configured relay`) unless its UDP source address is listed, the same `--relay IP` or `relay = IP` with an IPv6 address. From a listed relay it is answered in matching Relay-reply messages sent to port 547 of that address (RFC 9915 section 7.2). The relay must be able to reach a specific IPv6 `bind` address (or `ff02::1:2` on the `--interface` link); `pxeserve` joins no other multicast group. All requests from one relay share one rate bucket. The boot URL still names the bind address. This was tried on loopback only, not with a real relay agent.
 
 ## ProxyDHCP versus full DHCP, and the guard
 
@@ -149,7 +170,7 @@ Why there is no Ctrl-C handler: the Rust standard library has no signal API, ins
 
 ## Output
 
-Standard output carries JSON lines only (see `docs/hyperward-contract.md`): `config` (from `--print-config`), `ready`, `stopped`, `error`. `config` lists the configured ports (with `dhcp6`), `broadcast_listen` and `relays`; `ready` lists the sockets actually bound (with `dhcp6` and `dhcp_broadcast`). Standard error carries the human text: the plan, notes (for example a bind address that got no DHCP responder), the full-DHCP warning and one decision line per packet, unless `--quiet`. A caller that pipes standard error must drain it, or the process blocks when the pipe fills; redirect it to a file or pass `--quiet`. `--help` is the only non-JSON output on standard output.
+Standard output carries JSON lines only (see `docs/hyperward-contract.md`): `config` (from `--print-config`), `ready`, `stopped`, `error`. `config` lists the configured ports (with `dhcp6`), `broadcast_listen`, `relays`, `arch`, `boot_server`, `bootp_file` and `bootp_addresses`; `ready` lists the sockets actually bound (with `dhcp6` and `dhcp_broadcast`). Standard error carries the human text: the plan, notes (for example a bind address that got no DHCP responder), the full-DHCP warning and one decision line per packet, unless `--quiet`. A caller that pipes standard error must drain it, or the process blocks when the pipe fills; redirect it to a file or pass `--quiet`. `--help` is the only non-JSON output on standard output.
 
 Exit codes: 0 clean stop (or `--print-config`, or `--help`); 1 forced exit by a second stop request; 2 usage or configuration error, an unopenable log, or a stale stop file; 3 a socket could not be bound.
 

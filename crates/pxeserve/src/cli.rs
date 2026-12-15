@@ -105,7 +105,8 @@ addresses (nothing is bound unless named):
   --bind IP                     bind this interface address (repeatable)
   --allow-wildcard              permit 0.0.0.0 or :: as a bind address
   --relay IP                    answer DHCP requests relayed by this source address
-                                (repeatable; default none: a request with giaddr is dropped)
+                                (repeatable; default none: a request with giaddr and a DHCPv6
+                                Relay-forward are dropped)
   --broadcast-listen            Linux: also hear DHCP broadcasts (from every interface; replies
                                 still leave only by the bound one). Needs one IPv4 --bind
   --interface N                 IPv6 interface index (ifIndex): DHCPv6 joins ff02::1:2 on it and
@@ -123,6 +124,12 @@ files:
   --log-file FILE               log file (must be outside the root)
   --arch N=FILE                 boot file for client architecture N, relative to the root
   --http-boot-url N=URL         HTTP-boot URL for client architecture N
+  --boot-server N=IP            boot server holding the --arch file of architecture N, when it
+                                is not this server
+  --bootp-file FILE             answer plain BOOTP clients with this file, relative to the root
+                                (default: BOOTP is not answered)
+  --bootp-addresses             give a BOOTP client with no address one from the pool, for good
+                                (--mode dhcp and --bootp-file only)
   --limit KEY=VALUE             pass a limit through to the limits module
 
 ports:
@@ -144,7 +151,7 @@ docs/hyperward-contract.md. exit codes: 0 clean stop, 1 forced exit (second stop
     )
 }
 
-const VALUE_OPTIONS: [&str; 17] = [
+const VALUE_OPTIONS: [&str; 19] = [
     "config",
     "bind",
     "relay",
@@ -156,6 +163,8 @@ const VALUE_OPTIONS: [&str; 17] = [
     "log-file",
     "arch",
     "http-boot-url",
+    "boot-server",
+    "bootp-file",
     "limit",
     "dhcp-port",
     "dhcp-client-port",
@@ -193,7 +202,7 @@ where
         let option = format!("--{name}");
         if matches!(
             name,
-            "allow-wildcard" | "broadcast-listen" | "print-config" | "quiet"
+            "allow-wildcard" | "bootp-addresses" | "broadcast-listen" | "print-config" | "quiet"
         ) {
             if inline.is_some() {
                 return Err(CliError::UnexpectedValue(option));
@@ -202,6 +211,11 @@ where
                 "allow-wildcard" => inv
                     .overrides
                     .allow_wildcard
+                    .replace("true".to_owned())
+                    .is_some(),
+                "bootp-addresses" => inv
+                    .overrides
+                    .bootp_addresses
                     .replace("true".to_owned())
                     .is_some(),
                 "broadcast-listen" => inv
@@ -291,6 +305,8 @@ fn apply(inv: &mut Invocation, name: &str, option: &str, value: String) -> Resul
         "log-file" => single(&mut o.log_file, option, value),
         "arch" => pair(&mut o.arch, option, &value),
         "http-boot-url" => pair(&mut o.http_boot, option, &value),
+        "boot-server" => pair(&mut o.boot_server, option, &value),
+        "bootp-file" => single(&mut o.bootp_file, option, value),
         "limit" => pair(&mut o.limits, option, &value),
         "dhcp-port" => port(inv, option, "dhcp", value),
         "dhcp-client-port" => port(inv, option, "dhcp_client", value),

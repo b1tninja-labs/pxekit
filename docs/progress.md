@@ -5,6 +5,13 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-14: `cliconf`: configuration for what the cores already did
+
+`pxeserve` gained `bootp_file` and `bootp_addresses` (`--bootp-file`, `--bootp-addresses`), `[boot_server]`
+(`--boot-server N=IP`), and IPv6 addresses in `relay`, which lets a listed DHCPv6 relay through. All are off by default.
+TFTP rollover got no setting: a wrap-or-refuse key would answer D4 with a third choice, and D4 is the owner's.
+Tested on loopback only.
+
 ## 2026-12-13: `openrows`: the open rows that needed only code and tests
 
 63 of the 83 rows are `[ok]`. Flipped: `dhcp4.options.core`, `dhcp4.bootp`, `dhcp4.relay`, `tftp.modes`,

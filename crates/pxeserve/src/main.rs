@@ -105,7 +105,7 @@ fn print_config_line(config: &Config) -> ExitCode {
     write_identity(&mut s, config);
     let _ = write!(
         s,
-        ",\"ports\":{},\"allow_wildcard\":{},\"broadcast_listen\":{},\"relays\":{},\"arch\":{},\"http_boot\":{},\"limits\":{},\"log_file\":{},\"stop_file\":{}}}",
+        ",\"ports\":{},\"allow_wildcard\":{},\"broadcast_listen\":{},\"relays\":{},\"arch\":{},\"boot_server\":{},\"bootp_file\":{},\"bootp_addresses\":{},\"http_boot\":{},\"limits\":{},\"log_file\":{},\"stop_file\":{}}}",
         configured_ports(config),
         config.allow_wildcard,
         config.broadcast_listen,
@@ -116,6 +116,17 @@ fn print_config_line(config: &Config) -> ExitCode {
                 .iter()
                 .map(|(a, f)| (a.to_string(), jstr(&f.name)))
         ),
+        object(
+            config
+                .boot_servers
+                .iter()
+                .map(|(a, s)| (a.to_string(), jstr(&s.to_string())))
+        ),
+        config
+            .bootp_file
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), |f| jstr(&f.name)),
+        config.bootp_addresses,
         object(
             config
                 .http_boot_urls

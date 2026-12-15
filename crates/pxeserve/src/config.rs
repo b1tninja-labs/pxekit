@@ -8,8 +8,8 @@
 //!
 //! - Blank lines and lines starting with `#` or `;` are ignored. There are no inline comments, because
 //!   Windows paths may contain `#` and `;`.
-//! - Keys before the first section header are top-level keys. `[ports]`, `[arch]`, `[http_boot]` and
-//!   `[limits]` are the only sections.
+//! - Keys before the first section header are top-level keys. `[ports]`, `[arch]`, `[boot_server]`,
+//!   `[http_boot]` and `[limits]` are the only sections.
 //! - A key may appear once, except `bind` and `relay`, which may repeat (one address per line).
 //! - Values are taken verbatim after trimming; there is no quoting.
 //!
@@ -35,7 +35,8 @@
 //!
 //! Top-level keys: `root`, `log_file`, `bind`, `relay` (see [`Config::relays`]), `allow_wildcard`, `broadcast_listen` (Linux, see
 //! [`Config::broadcast_listen`]), `mode`, `switch`, `interface` (the
-//! IPv6 interface index, see [`Config::interface`]). Full DHCP is
+//! IPv6 interface index, see [`Config::interface`]), `bootp_file` and `bootp_addresses` (see
+//! [`Config::bootp_file`]). Full DHCP is
 //! acknowledged only on the command line (`--i-am-the-only-dhcp-server`), never in a file, so a copied
 //! config cannot switch a lab server into answering as the DHCP server.
 //!
@@ -263,8 +264,9 @@ pub struct Config {
     pub binds: Vec<IpAddr>,
     /// The source addresses of the DHCP relay agents this server answers, empty by default. A
     /// `DHCPv4` request with a non-zero `giaddr` makes the reply go to the address in `giaddr`
-    /// (RFC 2131 section 4.1), so it is dropped unless its source address is listed here.
-    pub relays: Vec<Ipv4Addr>,
+    /// (RFC 2131 section 4.1), so it is dropped unless its source address is listed here. A
+    /// `DHCPv6` Relay-forward is likewise dropped unless its source address is listed.
+    pub relays: Vec<IpAddr>,
     /// Whether wildcard addresses were explicitly allowed.
     pub allow_wildcard: bool,
     /// On Linux, also receive DHCP sent to the limited broadcast 255.255.255.255, which a socket
@@ -289,6 +291,15 @@ pub struct Config {
     pub ports: Ports,
     /// Client architecture number to boot file.
     pub boot_files: BTreeMap<u16, BootFile>,
+    /// Client architecture number to the boot server that holds that architecture's file, sent as
+    /// `siaddr` and option 66 in place of the bind address. Empty by default.
+    pub boot_servers: BTreeMap<u16, Ipv4Addr>,
+    /// The file for plain BOOTP clients (requests without DHCP option 53). `None`, the default,
+    /// does not answer them.
+    pub bootp_file: Option<BootFile>,
+    /// Give a BOOTP client that has no address one from the pool, with an infinite lease. Full
+    /// DHCP only, and only with [`Config::bootp_file`]. Off by default.
+    pub bootp_addresses: bool,
     /// Client architecture number to HTTP-boot URL.
     pub http_boot_urls: BTreeMap<u16, String>,
     /// The iPXE chainload script (a file under the root) handed to clients whose user class is
@@ -329,6 +340,12 @@ pub struct RawConfig {
     pub ipxe_script: Option<String>,
     /// `ipxe_script_url`.
     pub ipxe_script_url: Option<String>,
+    /// `bootp_file`.
+    pub bootp_file: Option<String>,
+    /// `bootp_addresses`.
+    pub bootp_addresses: Option<String>,
+    /// `[boot_server]` entries in order.
+    pub boot_server: Vec<(String, String)>,
     /// `[arch]` entries in order.
     pub arch: Vec<(String, String)>,
     /// `[http_boot]` entries in order.
@@ -389,7 +406,10 @@ impl RawConfig {
                     return Err(syntax("section header is missing `]`"));
                 };
                 let name = name.trim();
-                if !matches!(name, "ports" | "arch" | "http_boot" | "limits") {
+                if !matches!(
+                    name,
+                    "ports" | "arch" | "boot_server" | "http_boot" | "limits"
+                ) {
                     return Err(ConfigError::UnknownSection {
                         section: name.to_owned(),
                     });
@@ -425,6 +445,9 @@ impl RawConfig {
             ("", "log_file") => once(&mut self.log_file, key, value)?,
             ("", "ipxe_script") => once(&mut self.ipxe_script, key, value)?,
             ("", "ipxe_script_url") => once(&mut self.ipxe_script_url, key, value)?,
+            ("", "bootp_file") => once(&mut self.bootp_file, key, value)?,
+            ("", "bootp_addresses") => once(&mut self.bootp_addresses, key, value)?,
+            ("boot_server", k) => push_unique(&mut self.boot_server, section, k, value)?,
             ("ports", k) if PORT_KEYS.contains(&k) => {
                 if self.ports.insert(k.to_owned(), value.to_owned()).is_some() {
                     return Err(ConfigError::DuplicateKey {
@@ -480,6 +503,8 @@ impl RawConfig {
             (&mut self.log_file, other.log_file),
             (&mut self.ipxe_script, other.ipxe_script),
             (&mut self.ipxe_script_url, other.ipxe_script_url),
+            (&mut self.bootp_file, other.bootp_file),
+            (&mut self.bootp_addresses, other.bootp_addresses),
         ];
         for (slot, new) in scalars {
             if new.is_some() {
@@ -489,6 +514,7 @@ impl RawConfig {
         self.ports.extend(other.ports);
         for (mine, theirs) in [
             (&mut self.arch, other.arch),
+            (&mut self.boot_server, other.boot_server),
             (&mut self.http_boot, other.http_boot),
             (&mut self.limits, other.limits),
         ] {
@@ -518,7 +544,17 @@ impl RawConfig {
         let (mode, switch) = self.validate_mode(&binds)?;
         let root = self.validate_root()?;
         let log_file = self.validate_log(&root)?;
-        let boot_files = self.validate_boot_files(&root)?;
+        let boot_servers = self.validate_boot_servers()?;
+        let boot_files = self.validate_boot_files(&root, &boot_servers, &binds)?;
+        if let Some(arch) = boot_servers.keys().find(|a| !boot_files.contains_key(a)) {
+            return Err(ConfigError::Missing {
+                key: format!("arch.{arch}"),
+                hint: format!(
+                    "`boot_server.{arch}` needs the file that server holds (--arch {arch}=<file>)"
+                ),
+            });
+        }
+        let (bootp_file, bootp_addresses) = self.validate_bootp(&root, &mode)?;
         let http_boot_urls = self.validate_http_urls()?;
         let ipxe_script = self.validate_ipxe_script(&root)?;
         let ipxe_script_url = self.validate_ipxe_script_url()?;
@@ -543,6 +579,9 @@ impl RawConfig {
             log_file,
             ports,
             boot_files,
+            boot_servers,
+            bootp_file,
+            bootp_addresses,
             http_boot_urls,
             ipxe_script,
             ipxe_script_url,
@@ -586,18 +625,18 @@ impl RawConfig {
         Ok(out)
     }
 
-    /// Each relay is one unicast IPv4 address: the source its requests come from.
-    fn validate_relays(&self) -> Result<Vec<Ipv4Addr>, ConfigError> {
-        let mut out: Vec<Ipv4Addr> = Vec::new();
+    /// Each relay is one unicast IP address: the source its requests come from.
+    fn validate_relays(&self) -> Result<Vec<IpAddr>, ConfigError> {
+        let mut out: Vec<IpAddr> = Vec::new();
         for text in &self.relay {
             let addr = text
-                .parse::<Ipv4Addr>()
+                .parse::<IpAddr>()
                 .ok()
-                .filter(|a| !(a.is_unspecified() || a.is_broadcast() || a.is_multicast()))
+                .filter(|a| unicast(*a))
                 .ok_or_else(|| ConfigError::InvalidValue {
                     key: "relay".to_owned(),
                     value: text.clone(),
-                    reason: "expected the unicast IPv4 address of a DHCP relay agent".to_owned(),
+                    reason: "expected the unicast IP address of a DHCP relay agent".to_owned(),
                 })?;
             if out.contains(&addr) {
                 return Err(ConfigError::DuplicateKey {
@@ -829,7 +868,94 @@ impl RawConfig {
         Ok(Some(resolved))
     }
 
-    fn validate_boot_files(&self, root: &Path) -> Result<BTreeMap<u16, BootFile>, ConfigError> {
+    fn validate_boot_servers(&self) -> Result<BTreeMap<u16, Ipv4Addr>, ConfigError> {
+        let mut out = BTreeMap::new();
+        for (k, text) in &self.boot_server {
+            let key = format!("boot_server.{k}");
+            let arch = parse_arch(&key, k)?;
+            if out.contains_key(&arch) {
+                return Err(ConfigError::DuplicateKey { key });
+            }
+            let addr = text
+                .parse::<Ipv4Addr>()
+                .ok()
+                .filter(|a| unicast(IpAddr::V4(*a)))
+                .ok_or_else(|| ConfigError::InvalidValue {
+                    key,
+                    value: text.clone(),
+                    reason: "expected the unicast IPv4 address of a boot server".to_owned(),
+                })?;
+            out.insert(arch, addr);
+        }
+        Ok(out)
+    }
+
+    /// The BOOTP file (under the root, at most 127 octets) and whether BOOTP clients get addresses.
+    fn validate_bootp(
+        &self,
+        root: &Path,
+        mode: &Mode,
+    ) -> Result<(Option<BootFile>, bool), ConfigError> {
+        let addresses = parse_bool("bootp_addresses", self.bootp_addresses.as_deref())?;
+        let invalid = |key: &str, value: &str, reason: &str| ConfigError::InvalidValue {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            reason: reason.to_owned(),
+        };
+        if addresses && matches!(mode, Mode::ProxyDhcp) {
+            return Err(invalid(
+                "bootp_addresses",
+                "true",
+                "only full DHCP (`--mode dhcp`) has an address pool",
+            ));
+        }
+        let Some(name) = &self.bootp_file else {
+            if addresses {
+                return Err(ConfigError::Missing {
+                    key: "bootp_file".to_owned(),
+                    hint: "`bootp_addresses` needs the BOOTP boot file (--bootp-file <file>)"
+                        .to_owned(),
+                });
+            }
+            return Ok((None, false));
+        };
+        let key = "bootp_file".to_owned();
+        if !clean_relative(name) {
+            return Err(ConfigError::PathEscapesRoot {
+                key,
+                path: name.clone(),
+            });
+        }
+        if name.len() > 127 {
+            return Err(invalid(
+                "bootp_file",
+                name,
+                "longer than the 127 octets the BOOTP `file` field holds",
+            ));
+        }
+        let path = root.join(name);
+        if !path.is_file() {
+            return Err(ConfigError::PathMissing {
+                key,
+                path,
+                expected: "an existing file",
+            });
+        }
+        let file = BootFile {
+            name: name.clone(),
+            path,
+        };
+        Ok((Some(file), addresses))
+    }
+
+    /// A file named for another boot server need not exist here: that server holds it. One whose
+    /// boot server is a bind address of this server is served from the root like any other.
+    fn validate_boot_files(
+        &self,
+        root: &Path,
+        boot_servers: &BTreeMap<u16, Ipv4Addr>,
+        binds: &[IpAddr],
+    ) -> Result<BTreeMap<u16, BootFile>, ConfigError> {
         let mut out = BTreeMap::new();
         for (k, name) in &self.arch {
             let key = format!("arch.{k}");
@@ -837,18 +963,17 @@ impl RawConfig {
             if out.contains_key(&arch) {
                 return Err(ConfigError::DuplicateKey { key });
             }
-            let rel = Path::new(name);
-            let clean = !name.contains('\0')
-                && !rel.has_root()
-                && rel.components().all(|c| matches!(c, Component::Normal(_)));
-            if !clean {
+            if !clean_relative(name) {
                 return Err(ConfigError::PathEscapesRoot {
                     key,
                     path: name.clone(),
                 });
             }
-            let path = root.join(rel);
-            if !path.is_file() {
+            let path = root.join(name);
+            let elsewhere = boot_servers
+                .get(&arch)
+                .is_some_and(|server| !binds.contains(&IpAddr::V4(*server)));
+            if !elsewhere && !path.is_file() {
                 return Err(ConfigError::PathMissing {
                     key,
                     path,
@@ -957,6 +1082,19 @@ impl RawConfig {
     }
 }
 
+/// Whether `addr` can be one peer: not unspecified, not a group, not the limited broadcast.
+fn unicast(addr: IpAddr) -> bool {
+    !(addr.is_unspecified() || addr.is_multicast() || addr == IpAddr::V4(Ipv4Addr::BROADCAST))
+}
+
+/// Whether `name` is a relative path that stays inside the directory it is joined to.
+fn clean_relative(name: &str) -> bool {
+    let rel = Path::new(name);
+    !name.contains('\0')
+        && !rel.has_root()
+        && rel.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
 fn parse_bool(key: &str, value: Option<&str>) -> Result<bool, ConfigError> {
     match value {
         None | Some("false") => Ok(false),
@@ -1020,6 +1158,17 @@ impl Config {
         };
         for (arch, f) in &self.boot_files {
             let _ = writeln!(s, "boot file: arch {arch} -> {}", f.name);
+        }
+        for (arch, server) in &self.boot_servers {
+            let _ = writeln!(s, "boot server: arch {arch} -> {server}");
+        }
+        if let Some(f) = &self.bootp_file {
+            let addresses = if self.bootp_addresses {
+                "assigned from the pool"
+            } else {
+                "not assigned"
+            };
+            let _ = writeln!(s, "bootp: file {}, addresses {addresses}", f.name);
         }
         for (arch, u) in &self.http_boot_urls {
             let _ = writeln!(s, "http boot: arch {arch} -> {u}");

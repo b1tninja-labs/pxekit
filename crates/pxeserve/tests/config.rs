@@ -112,22 +112,16 @@ fn bind_must_be_an_ip_not_a_name_or_duplicate() {
 }
 
 #[test]
-fn relays_are_unicast_ipv4_source_addresses_and_none_by_default() {
+fn relays_are_unicast_ip_source_addresses_and_none_by_default() {
     let t = Tree::new();
-    assert_eq!(
-        t.raw("").validate().unwrap().relays,
-        [] as [std::net::Ipv4Addr; 0]
-    );
+    assert_eq!(t.raw("").validate().unwrap().relays, [] as [IpAddr; 0]);
     let c = t
         .raw("relay = 10.0.0.1\nrelay = 10.0.1.1\n")
         .validate()
         .unwrap();
     assert_eq!(
         c.relays,
-        [
-            std::net::Ipv4Addr::new(10, 0, 0, 1),
-            std::net::Ipv4Addr::new(10, 0, 1, 1)
-        ]
+        ["10.0.0.1", "10.0.1.1"].map(|a| a.parse::<IpAddr>().unwrap())
     );
     assert!(c.startup_message().contains("relayed by 10.0.1.1"));
     for bad in [
@@ -135,7 +129,8 @@ fn relays_are_unicast_ipv4_source_addresses_and_none_by_default() {
         "0.0.0.0",
         "255.255.255.255",
         "224.0.0.1",
-        "fd00::1",
+        "::",
+        "ff02::1:2",
         "10.0.0.0/24",
     ] {
         let e = err_of(&t.raw(&format!("relay = {bad}\n")));
@@ -143,6 +138,8 @@ fn relays_are_unicast_ipv4_source_addresses_and_none_by_default() {
     }
     let twice = t.raw("relay = 10.0.0.1\nrelay = 10.0.0.1\n");
     assert!(matches!(err_of(&twice), ConfigError::DuplicateKey { .. }));
+    let v6 = t.raw("relay = fd00::1\n").validate().unwrap();
+    assert_eq!(v6.relays, ["fd00::1".parse::<IpAddr>().unwrap()]);
     // The command line replaces the file's list.
     let mut file = t.raw("relay = 10.0.0.1\n");
     file.merge(RawConfig {
@@ -151,7 +148,7 @@ fn relays_are_unicast_ipv4_source_addresses_and_none_by_default() {
     });
     assert_eq!(
         file.validate().unwrap().relays,
-        [std::net::Ipv4Addr::new(10, 0, 0, 2)]
+        ["10.0.0.2".parse::<IpAddr>().unwrap()]
     );
 }
 
@@ -626,4 +623,78 @@ fn interface_merge_lets_the_command_line_win() {
     let mut file = v6(&t, "bind = fd00::1\ninterface = 12\n");
     file.merge(RawConfig::default());
     assert_eq!(file.validate().unwrap().interface, Some(12));
+}
+
+#[test]
+fn boot_server_and_bootp_are_off_by_default() {
+    let t = Tree::new();
+    let c = t.raw("").validate().unwrap();
+    assert!(c.boot_servers.is_empty());
+    assert!(c.bootp_file.is_none());
+    assert!(!c.bootp_addresses);
+}
+
+#[test]
+fn a_boot_server_holds_its_own_file() {
+    let t = Tree::new();
+    let c = t
+        .raw("[arch]\n7 = remote/only.efi\n[boot_server]\n7 = 192.168.50.9\n")
+        .validate()
+        .unwrap();
+    assert_eq!(c.boot_servers[&7].to_string(), "192.168.50.9");
+    assert_eq!(c.boot_files[&7].name, "remote/only.efi");
+    assert!(
+        c.startup_message()
+            .contains("boot server: arch 7 -> 192.168.50.9")
+    );
+    // Our own bind address is this server: the file must be here.
+    let own = t.raw("[arch]\n7 = remote/only.efi\n[boot_server]\n7 = 192.168.50.1\n");
+    assert!(msg(&err_of(&own)).contains("`arch.7`"));
+    // The name is still a relative path, and a boot server needs one.
+    let escape = t.raw("[arch]\n7 = ../only.efi\n[boot_server]\n7 = 192.168.50.9\n");
+    assert!(matches!(
+        err_of(&escape),
+        ConfigError::PathEscapesRoot { .. }
+    ));
+    let alone = t.raw("[boot_server]\n7 = 192.168.50.9\n");
+    assert!(msg(&err_of(&alone)).contains("`arch.7`"));
+    for bad in ["0.0.0.0", "255.255.255.255", "224.0.0.1", "fd00::1", "host"] {
+        let e = err_of(&t.raw(&format!(
+            "[arch]\n0 = pxelinux.0\n[boot_server]\n0 = {bad}\n"
+        )));
+        assert!(msg(&e).contains("`boot_server.0`"), "{bad}: {e}");
+    }
+    let twice = t.raw("[arch]\n0 = pxelinux.0\n[boot_server]\n0 = 10.0.0.1\n00 = 10.0.0.2\n");
+    assert!(matches!(err_of(&twice), ConfigError::DuplicateKey { .. }));
+}
+
+#[test]
+fn bootp_needs_a_file_and_addresses_need_full_dhcp() {
+    let t = Tree::new();
+    let c = t.raw("bootp_file = pxelinux.0\n").validate().unwrap();
+    assert_eq!(c.bootp_file.as_ref().unwrap().name, "pxelinux.0");
+    assert!(!c.bootp_addresses);
+    assert!(c.startup_message().contains("bootp: file pxelinux.0"));
+    for (text, key) in [
+        ("bootp_file = missing\n", "`bootp_file`"),
+        ("bootp_file = ../pxelinux.0\n", "`bootp_file`"),
+        ("bootp_addresses = yes\n", "`bootp_addresses`"),
+        (
+            "bootp_file = pxelinux.0\nbootp_addresses = true\n",
+            "`bootp_addresses`",
+        ),
+    ] {
+        let e = err_of(&t.raw(text));
+        assert!(msg(&e).contains(key), "{text}: {e}");
+    }
+    let long = t.raw(&format!("bootp_file = {}\n", "a".repeat(128)));
+    assert!(msg(&err_of(&long)).contains("127 octets"));
+
+    let full = "mode = dhcp\nswitch = s\nbootp_addresses = true\n";
+    let mut no_file = t.raw(full);
+    no_file.dhcp_ack = Some(DHCP_ACK_TEXT.to_owned());
+    assert!(msg(&err_of(&no_file)).contains("`bootp_file`"));
+    let mut ok = t.raw(&format!("{full}bootp_file = pxelinux.0\n"));
+    ok.dhcp_ack = Some(DHCP_ACK_TEXT.to_owned());
+    assert!(ok.validate().unwrap().bootp_addresses);
 }
