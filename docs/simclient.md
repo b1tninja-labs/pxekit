@@ -57,3 +57,10 @@ Each of these was broken once (see the commit message) and the test failed.
 `srv.simclient` asks for clients "built from the captured fixtures". No capture exists, so these are built from the specifications; the row keeps `[open]` with the real tests listed after "partial". It flips when a client replays a real Generation 1 or Generation 2 fixture and the server answers it.
 
 `srv.transport` asks for a real transport and a simulated transport with a fake clock that drive the same cores. The real transport is exercised here and in `server_loopback.rs`; the simulated one is not built, so that row also stays `[open]`.
+
+## Update 2026-12-16: clients built from the real fixtures
+
+`crates/pxeserve/tests/simclient_fixtures.rs` adds a second harness that plays a captured fixture against a running `pxeserve` (full DHCP mode, lab pool, `--pxe-vendor-option`, OS-chosen loopback ports; the client socket is the server's client port). The real Gen 1 (BIOS PXE) and Gen 2 (UEFI PXE) DISCOVER and REQUEST are sent as captured; only `ciaddr` (127.0.0.1, so the reply is unicast) and, in the REQUEST, options 50 and 54 (taken from our OFFER, as a client does) are changed; `xid` and `chaddr` are not. The OFFER and ACK are compared with the real server's for message type, boot file and option 43. The TFTP requests were never logged by the real runs, so they are reconstructed from the real OACKs; every OACK and DATA the server sends must equal the real one byte for byte, and the downloaded file must equal the fixture's DATA payload. Without `--pxe-vendor-option` the client reports `OFFER: option 43: the real run had 06 01 08 ff, this server sent (nothing)`, the run-5 failure.
+
+The HTTP Boot client in that file is **synthetic**: no HTTP Boot capture exists (Hyper-V Gen 2 did not attempt it, run 8), so it is the real Gen 2 DISCOVER and REQUEST with options 60 and 93 swapped for `HTTPClient` and 16, followed by a GET of the URL in the ACK. `srv.simclient` stays `[open]` because the row asks for clients built from captured fixtures and the third kind has no capture.
+

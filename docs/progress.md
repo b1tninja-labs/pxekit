@@ -482,3 +482,8 @@ and REQUEST carried only `PXEClient:Arch:00007:UNDI:003000` (options 53, 57, 55,
 architecture 16. `pxeserve` logged no HTTP request, and the guest booted `pxekit-nbp-uefi.efi` over the TFTP fallback, as in
 run 7. So `hv.gen2.http` stays `[open]` with this recorded as a measured negative; whether another firmware setting turns on
 UEFI HTTP Boot in Hyper-V is unknown. The run folder (`pxelab-run8`) is outside the repository.
+
+## 2026-12-16: simulated clients from the real fixtures (srv.simclient)
+
+`crates/pxeserve/tests/simclient_fixtures.rs`: BIOS PXE and UEFI PXE clients built from `fixtures/hyperv/gen1-legacy-pxe.fixture` and `gen2-pxe.fixture` run DISCOVER, OFFER, REQUEST, ACK and the TFTP download (tsize probe, abort, blksize read, windowsize 4 for Gen 2) against a running `pxeserve` in the normal test run, comparing every reply with the real run's. The TFTP requests are reconstructed (not logged by the runs). A negative test shows the same client against a server without `--pxe-vendor-option` seeing no option 43 and reporting it. A synthetic UEFI HTTP Boot client (real Gen 2 DHCP with options 60/93 swapped) fetches the file in full DHCP mode. Broken once and reverted: option 43 switched off in `pxekit-dhcp` made the BIOS and UEFI tests fail; serving one octet less made all three download tests fail. `srv.simclient` stays `[open]`: HTTP Boot has no capture. No row changed; counts unchanged.
+
