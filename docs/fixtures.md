@@ -2,6 +2,8 @@
 
 Status: format and tooling done 2026-12-05. **Update 2026-12-15: two real Hyper-V fixtures exist** (`fixtures/hyperv/gen1-legacy-pxe.fixture`, Generation 1 legacy adapter, BIOS PXE; `fixtures/hyperv/gen2-pxe.fixture`, Generation 2 UEFI PXE over IPv4, Secure Boot off). Both are the DHCP and TFTP datagrams from the `pxeserve --log-packets` log of a lab run, not a pcap, with the TFTP requests and the host build missing; Generation 2 HTTP Boot has no fixture. The sentence that follows describes the state before them: **no real Hyper-V capture existed** (owner decision D7, `ROADMAP.md` row `hv.fixtures`). The Hyper-V host account used for this work lacks the Hyper-V Administrators group, so nothing was captured. `fixtures/hyperv/` is empty on purpose. `fixtures/qemu/` holds captures of SeaBIOS with iPXE under QEMU (provenance `emulated`), which are not Hyper-V captures. The three files under `fixtures/synthetic/` are built from the specifications by the repository's own encoders and say nothing about what Hyper-V sends.
 
+**Update 2026-12-16:** `--log-packets` now also logs the client's TFTP datagrams (RRQ, ACK, ERROR), so the RRQs in the two Hyper-V fixtures are still reconstructed but the next real Hyper-V run will record the true ones; replace them then (see "The log" in `docs/running.md`).
+
 A fixture is one exchange: a few packets between a booting client and a server, kept as text so that a diff shows what changed and a person can read it. The parser and writer are the `pxekit-fixtures` crate (std only).
 
 ## Directories and the rules that go with them

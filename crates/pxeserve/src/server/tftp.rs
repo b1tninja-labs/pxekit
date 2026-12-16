@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::files::DirFiles;
-use tftpkit::packet::{MAX_REQUEST_LEN, is_error_datagram};
+use tftpkit::packet::{DecodeError, MAX_REQUEST_LEN, Request, is_error_datagram};
 use tftpkit::{
     ErrorCode, FileError, FileProvider, FileReader, Outcome, Packet, ServerAction, ServerConfig,
     ServerEvent, ServerSession,
@@ -19,7 +19,7 @@ use tftpkit::{
 
 use super::common::{MAX_DATAGRAM, POLL, Shared, bad_source, decide, transient};
 use crate::limits::{Gate, PeerPermit, Permit, RateLimiter};
-use crate::logging::{Decision, Direction, Protocol, Record};
+use crate::logging::{Decision, Direction, HexCapture, Protocol, Record};
 use crate::udp::recv_within;
 
 /// Everything the listener and its workers share.
@@ -60,6 +60,20 @@ impl Listener {
             Direction::In,
             raw,
         );
+    }
+
+    /// `--log-packets`: the request that starts a transfer. A request turned away before this
+    /// has its line beside its decision line already.
+    fn capture_request(&self, src: SocketAddr, data: &[u8], packet: &Packet) {
+        if self.shared.log.hex_capture() == HexCapture::On {
+            self.shared.log.capture(
+                Protocol::Tftp,
+                &src.to_string(),
+                Direction::In,
+                data,
+                &inbound_summary(data, &Ok(packet.clone())),
+            );
+        }
     }
 
     pub(super) fn run(&self, socket: &UdpSocket) {
@@ -150,6 +164,7 @@ impl Listener {
                 return;
             }
         };
+        self.capture_request(src, data, &packet);
         let transfer = Transfer {
             shared: Arc::clone(&self.shared),
             files: self.files.clone(),
@@ -229,6 +244,23 @@ struct Waiting {
     /// sent is repeated once, after at most half of `tftp_first_ack_time`.
     acked: bool,
     resent: bool,
+    /// `--log-packets`: how many inbound datagrams of each class were captured and held back.
+    seen: Seen,
+}
+
+/// Most acknowledgements from the peer captured per transfer; the rest are counted.
+const ACKS_LOGGED: u32 = 8;
+/// Most other inbound datagrams (ERROR, malformed, strays) captured per transfer.
+const OTHERS_LOGGED: u32 = 64;
+
+/// Inbound capture counters of one transfer.
+#[derive(Default)]
+struct Seen {
+    acks: u32,
+    acks_held: u32,
+    last_ack: u16,
+    others: u32,
+    others_held: u32,
 }
 
 impl Waiting {
@@ -241,6 +273,7 @@ impl Waiting {
             why: None,
             acked: false,
             resent: false,
+            seen: Seen::default(),
         }
     }
 }
@@ -278,6 +311,76 @@ impl Transfer {
                     Direction::Out,
                     &bytes,
                     "tftp",
+                );
+            }
+        }
+    }
+
+    /// `--log-packets`: capture one inbound datagram. The peer's acknowledgements are capped per
+    /// transfer ([`ACKS_LOGGED`]) and everything else too ([`OTHERS_LOGGED`]); what is held back is
+    /// counted and reported by [`Self::report_held`] when the transfer ends.
+    fn capture_in(
+        &self,
+        seen: &mut Seen,
+        from: SocketAddr,
+        raw: &[u8],
+        decoded: &Result<Packet, DecodeError>,
+    ) {
+        if self.shared.log.hex_capture() != HexCapture::On {
+            return;
+        }
+        let ack = match decoded {
+            Ok(Packet::Ack { block }) if from == self.peer => Some(*block),
+            _ => None,
+        };
+        if let Some(block) = ack {
+            if seen.acks >= ACKS_LOGGED {
+                seen.acks_held += 1;
+                seen.last_ack = block;
+                return;
+            }
+            seen.acks += 1;
+        } else if seen.others >= OTHERS_LOGGED {
+            seen.others_held += 1;
+            return;
+        } else {
+            seen.others += 1;
+        }
+        self.shared.log.capture(
+            Protocol::Tftp,
+            &from.to_string(),
+            Direction::In,
+            raw,
+            &inbound_summary(raw, decoded),
+        );
+    }
+
+    /// `--log-packets`: one line per class of inbound datagram that was not captured.
+    fn report_held(&self, seen: &Seen) {
+        let held = [
+            (
+                seen.acks_held,
+                format!(
+                    "ack suppressed {} more (first {ACKS_LOGGED} logged, last block={})",
+                    seen.acks_held, seen.last_ack
+                ),
+            ),
+            (
+                seen.others_held,
+                format!(
+                    "other datagrams suppressed {} more (first {OTHERS_LOGGED} logged)",
+                    seen.others_held
+                ),
+            ),
+        ];
+        for (n, text) in held {
+            if n > 0 {
+                self.shared.log.capture(
+                    Protocol::Tftp,
+                    &self.peer.to_string(),
+                    Direction::In,
+                    &[],
+                    &text,
                 );
             }
         }
@@ -323,6 +426,7 @@ impl Transfer {
                     }
                     ServerAction::Finish(outcome) => {
                         self.finish(&outcome, size, wait.why);
+                        self.report_held(&wait.seen);
                         return;
                     }
                 }
@@ -331,6 +435,7 @@ impl Transfer {
                 // The peer never acknowledged anything: nothing more is sent, not even an ERROR.
                 let reason = format!("{}: no acknowledgement from peer", self.name);
                 self.log(Decision::Dropped, &reason);
+                self.report_held(&wait.seen);
                 return;
             };
             let is_ack = matches!(
@@ -385,7 +490,9 @@ impl Transfer {
                     if from == self.peer {
                         wait.last_rx = Instant::now();
                     }
-                    return Some(match Packet::decode(&buf[..n]) {
+                    let decoded = Packet::decode(&buf[..n]);
+                    self.capture_in(&mut wait.seen, from, &buf[..n], &decoded);
+                    return Some(match decoded {
                         Ok(packet) => ServerEvent::Packet { from, packet },
                         Err(error) => ServerEvent::Malformed {
                             from,
@@ -420,5 +527,40 @@ impl Transfer {
             ),
         };
         self.log(decision, &reason);
+    }
+}
+
+/// The one-line decoded form of a received datagram, written beside its hex under `--log-packets`.
+/// Raw text: the log sanitises and caps the whole summary when it writes the line.
+fn inbound_summary(raw: &[u8], decoded: &Result<Packet, DecodeError>) -> String {
+    fn request(kind: &str, r: &Request) -> String {
+        let opts: Vec<String> = r.options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let opts = if opts.is_empty() {
+            "-".to_owned()
+        } else {
+            opts.join(",")
+        };
+        format!(
+            "{kind} mode={} opts={opts} file={}",
+            r.mode.as_str(),
+            r.filename
+        )
+    }
+    match decoded {
+        Ok(Packet::Rrq(r)) => request("rrq", r),
+        Ok(Packet::Wrq(r)) => request("wrq", r),
+        Ok(Packet::Ack { block }) => format!("ack block={block}"),
+        Ok(Packet::Error { code, message }) => {
+            format!("error code={} message={message}", code.to_u16())
+        }
+        Ok(Packet::Data { block, data }) => format!("data block={block} bytes={}", data.len()),
+        Ok(Packet::Oack(o)) => {
+            let opts: Vec<String> = o.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            format!("oack opts={}", opts.join(","))
+        }
+        Err(e) => match raw {
+            [a, b, ..] => format!("malformed opcode={} ({e})", u16::from_be_bytes([*a, *b])),
+            _ => format!("malformed ({e})"),
+        },
     }
 }

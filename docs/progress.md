@@ -5,6 +5,22 @@
 A dated running log. Newest entry first; add an entry, do not rewrite an old one. `ROADMAP.md` holds the status of every
 row, `docs/sweeps/` the evidence behind the hostile-input rows, this file what happened and in what order.
 
+## 2026-12-16: `tftplog`: `--log-packets` logs the client's TFTP datagrams
+
+`--log-packets` logged DHCP both ways but, for TFTP, only the server's OACK and DATA, so the real Hyper-V fixtures hold
+RECONSTRUCTED RRQs. Now every inbound TFTP datagram is a `kind=packet proto=tftp dir=in` line in the existing format (hex
+last, at most 2048 bytes, sanitised summary): the RRQ that starts a transfer (summary `rrq mode=octet opts=k=v,... file=NAME`),
+each ACK, ERROR (`error code=N message=...`) and any datagram that does not decode (`malformed opcode=N (reason)`).
+- Volume: per transfer the first 8 ACKs from the peer are logged, the rest counted, and at transfer end one line with an empty
+  `hex=` reports `ack suppressed N more (first 8 logged, last block=B)`; other inbound datagrams are capped at 64 the same way.
+- Without the flag nothing is written or built (the summary is only formatted when capture is on); the log is unchanged.
+- A request turned away before a transfer has its line beside its decision line as before, not twice.
+- Fixtures and ROADMAP rows are not touched: the next real Hyper-V run will record true RRQs to replace the reconstructed ones
+  (`docs/fixtures.md`).
+- Tests: `crates/pxeserve/tests/tftp_inbound_log.rs` (hex of the logged inbound lines equals the datagrams sent: RRQ with
+  tsize/blksize/windowsize, ACKs, abort ERROR, second RRQ; the ACK cap; malformed and hostile-name lines; flag off writes no
+  `kind=packet` line). Broken once (ACK cap 8 to 1000, ERROR summary text changed): two tests failed; reverted.
+
 ## 2026-12-15: `gen1fix`: the first real Hyper-V runs become fixtures and tests
 
 Run 5 (Generation 1, legacy adapter, ROM "Hyper-V PXE Network Boot 09.14.2011", `pxeserve` without option 43): the guest

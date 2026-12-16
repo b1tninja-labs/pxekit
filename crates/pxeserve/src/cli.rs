@@ -133,8 +133,9 @@ files:
   --limit KEY=VALUE             pass a limit through to the limits module
 
 diagnostics:
-  --log-packets                 log every DHCP datagram received and sent as hex (kind=packet
-                                lines), with a decoded summary (default: no payload is logged)
+  --log-packets                 log every DHCP and TFTP datagram received and sent as hex
+                                (kind=packet lines), with a decoded summary (default: no
+                                payload is logged)
   --pxe-vendor-option           --mode dhcp only: add option 43 (PXE_DISCOVERY_CONTROL, use the
                                 boot file) to the OFFER and ACK of a PXEClient (default: off)
 
