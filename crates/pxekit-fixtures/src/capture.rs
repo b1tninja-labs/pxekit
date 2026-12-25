@@ -30,7 +30,8 @@ pub struct ConvertOptions {
 /// What the converter left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ConvertReport {
-    /// Records skipped: not IPv4 UDP/TCP, fragments, empty payloads, other stations.
+    /// Records skipped: not IPv4 UDP/TCP, fragments, empty payloads, other stations, IPv4 or UDP
+    /// lengths larger than the bytes captured.
     pub skipped: usize,
 }
 
@@ -275,13 +276,13 @@ fn parse_frame(f: &[u8]) -> Option<Parsed<'_>> {
     }
     let total = usize::from(u16::from_be_bytes([*ip.get(2)?, *ip.get(3)?]));
     let frag = u16::from_be_bytes([*ip.get(6)?, *ip.get(7)?]);
-    if frag & 0x3fff != 0 || total < ihl {
+    if frag & 0x3fff != 0 || total < ihl || total > ip.len() {
         return None;
     }
     let proto = *ip.get(9)?;
     let sip = Ipv4Addr::new(*ip.get(12)?, *ip.get(13)?, *ip.get(14)?, *ip.get(15)?);
     let dip = Ipv4Addr::new(*ip.get(16)?, *ip.get(17)?, *ip.get(18)?, *ip.get(19)?);
-    let l4 = ip.get(ihl..total.min(ip.len()))?;
+    let l4 = ip.get(ihl..total)?;
     let sp = u16::from_be_bytes([*l4.first()?, *l4.get(1)?]);
     let dp = u16::from_be_bytes([*l4.get(2)?, *l4.get(3)?]);
     let (udp, payload) = match proto {
@@ -290,7 +291,7 @@ fn parse_frame(f: &[u8]) -> Option<Parsed<'_>> {
             if ulen < 8 {
                 return None;
             }
-            (true, l4.get(8..ulen.min(l4.len()))?)
+            (true, l4.get(8..ulen)?)
         }
         6 => {
             let hl = usize::from(*l4.get(12)? >> 4) * 4;
@@ -319,7 +320,7 @@ fn parse_frame(f: &[u8]) -> Option<Parsed<'_>> {
 /// UDP 67, 68 and 4011 become `dhcp4`; UDP to port 69 starts a TFTP flow and every UDP packet
 /// to or from that client address and port afterwards is `tftp` (data comes from a server port
 /// the server picked); TCP segments with a payload become `http`. Packet times are relative
-/// to the first kept packet.
+/// to the first kept packet and never go backwards.
 ///
 /// # Errors
 /// A [`ConvertError`]; the fixture itself is validated when it is written.
@@ -376,8 +377,10 @@ pub fn from_capture(
             return Err(ConvertError::TooMany);
         }
         let base = *first_ns.get_or_insert(r.ts_ns);
-        let time_us = u64::try_from(r.ts_ns.saturating_sub(base) / 1000)
+        let since = u64::try_from(r.ts_ns.saturating_sub(base) / 1000)
             .map_err(|_| ConvertError::Malformed)?;
+        // Capture order is arrival order. A clock step backwards holds time still.
+        let time_us = packets.last().map_or(since, |p| since.max(p.time_us));
         packets.push(Packet {
             proto,
             direction,
@@ -390,8 +393,6 @@ pub fn from_capture(
     if packets.is_empty() {
         return Err(ConvertError::NoUsablePackets);
     }
-    // Capture order is arrival order; make time monotonic if a clock step reordered records.
-    packets.sort_by_key(|p| p.time_us);
     Ok((
         Fixture {
             meta: opts.meta.clone(),

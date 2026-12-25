@@ -40,6 +40,14 @@ use pxeserve::limits::{Limits, SystemClock};
 use pxeserve::logging::{HexCapture, PacketLog};
 use pxeserve::server::{BoundAddrs, Server};
 
+/// `eprintln!` that ignores a write error: a caller that closes our standard error must not stop
+/// the server.
+macro_rules! note {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 /// A second stop request on standard input exits at once with this code.
 const EXIT_FORCED: u8 = 1;
 /// Bad command line, bad configuration, an unopenable log or a stale stop file.
@@ -74,7 +82,7 @@ fn main() -> ExitCode {
 
 /// Print one `error` event on standard output and the message on standard error.
 fn fail(code: u8, kind: &str, message: &str) -> ExitCode {
-    eprintln!("pxeserve: {message}");
+    note!("pxeserve: {message}");
     emit(&format!(
         "{{\"event\":\"error\",\"kind\":{},\"message\":{},\"exit\":{code}}}",
         jstr(kind),
@@ -99,7 +107,7 @@ fn print_config_line(config: &Config) -> ExitCode {
         .into_iter()
         .flatten()
     {
-        eprintln!("{warning}");
+        note!("{warning}");
     }
     let mut s = String::from("{\"event\":\"config\",");
     write_identity(&mut s, config);
@@ -265,10 +273,10 @@ fn run(config: &Config, quiet: bool) -> ExitCode {
         .into_iter()
         .flatten()
     {
-        eprintln!("{warning}");
+        note!("{warning}");
     }
     if !quiet {
-        eprint!("{}", config.startup_message());
+        let _ = write!(std::io::stderr(), "{}", config.startup_message());
     }
     let server = match Server::start(config, Arc::clone(&log), limits) {
         Ok(s) => s,
@@ -276,14 +284,17 @@ fn run(config: &Config, quiet: bool) -> ExitCode {
     };
     if !quiet {
         for note in server.notes() {
-            eprintln!("note: {note}");
+            note!("note: {note}");
         }
         let a = server.addrs();
-        eprintln!(
+        note!(
             "listening: dhcp {:?}, proxy {:?}, tftp {:?}, http {:?}",
-            a.dhcp, a.proxy, a.tftp, a.http
+            a.dhcp,
+            a.proxy,
+            a.tftp,
+            a.http
         );
-        eprintln!(
+        note!(
             "stop with `quit` on standard input or by creating PXESERVE_STOP_FILE; Ctrl-C ends the process without a clean shutdown"
         );
     }
@@ -305,7 +316,7 @@ fn run(config: &Config, quiet: bool) -> ExitCode {
         }
     };
     if !quiet {
-        eprintln!("shutting down");
+        note!("shutting down");
     }
     let report = server.shutdown();
     if !quiet {
@@ -374,7 +385,7 @@ impl Echo {
             .and_then(|l| lines.iter().rposition(|x| x == l))
             .map_or(0, |i| i + 1);
         for line in &lines[start..] {
-            eprintln!("{line}");
+            note!("{line}");
         }
         if let Some(l) = lines.last() {
             self.last = Some(l.clone());
