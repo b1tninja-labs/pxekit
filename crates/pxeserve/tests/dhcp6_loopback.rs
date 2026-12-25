@@ -389,12 +389,35 @@ fn rate_limit_applies_per_source() {
     assert!((1..6).contains(&replies), "{replies} replies to 6 requests");
 }
 
+/// A server whose `DHCPv6` port is below every system's dynamic range, so that no bind to port 0
+/// (a parallel test's, or another program's) can be given it once the server has let it go. A
+/// port that is in use or reserved fails the start, and the next one is tried.
+fn server_on_a_port_of_its_own() -> (RunningServer, Tree) {
+    let tree = Tree::new();
+    let mut config = tree.config(vec![LOCAL6]);
+    // Two runs of this binary at once start their search at different places.
+    let first = 20_000 + u16::try_from(std::process::id() % 10_000).unwrap();
+    let mut refused = String::new();
+    for port in first..first + 100 {
+        config.ports.dhcp6 = port;
+        let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
+        match Server::start(&config, log, roomy()) {
+            Ok(server) => return (server, tree),
+            Err(e) => refused = e.to_string(),
+        }
+    }
+    panic!("no port from {first} on could be served: {refused}");
+}
+
 #[test]
 fn shutdown_joins_the_responder_and_frees_the_port() {
-    let Some(r) = rig(roomy()) else { return };
-    let target = r.target;
+    if !ipv6_loopback_works() {
+        return;
+    }
+    let (server, _tree) = server_on_a_port_of_its_own();
+    let target = server.addrs().dhcp6[0];
     let started = Instant::now();
-    let report = r.server.shutdown();
+    let report = server.shutdown();
     assert_eq!(report.detached, 0, "{report:?}");
     assert!(
         report.joined >= 3,

@@ -417,6 +417,51 @@ fn with(mut args: Vec<String>, extra: &[&str]) -> Vec<String> {
     args
 }
 
+/// How many sets of ports a test tries before it reports the refusal.
+const PORT_ATTEMPTS: usize = 5;
+
+/// Whether `event` is the refusal of a port that something else holds. [`Ports::free`] releases its
+/// ports before the server binds them, so a test running beside this one can take one in between.
+fn port_was_taken(event: &Json) -> bool {
+    event.get("event").str() == "error"
+        && event.get("kind").str() == "bind"
+        && event
+            .get("message")
+            .str()
+            .contains("another program already uses this port")
+}
+
+/// Start a server that is meant to run, and return it with its first line. `setup` chooses the
+/// ports and builds the arguments; it is called again if one of them was taken before the server
+/// bound it. Any other first line, and the last attempt's, goes back to the test to judge.
+fn start_with(
+    mut setup: impl FnMut() -> (Ports, Vec<String>),
+    env: &[(&str, &str)],
+) -> (Ports, Proc, Json) {
+    let mut attempt = 1;
+    loop {
+        let (ports, args) = setup();
+        let p = Proc::spawn(&args, env);
+        let first = p.next_event();
+        if attempt == PORT_ATTEMPTS || !port_was_taken(&first) {
+            return (ports, p, first);
+        }
+        attempt += 1;
+    }
+}
+
+/// [`start_with`] for the usual loopback server: [`base`] on free ports, then `extra`.
+fn start(dir: &Dir, extra: &[&str], env: &[(&str, &str)]) -> (Ports, Proc, Json) {
+    start_with(
+        || {
+            let ports = Ports::free();
+            let args = with(base(dir, &ports), extra);
+            (ports, args)
+        },
+        env,
+    )
+}
+
 // ---------------------------------------------------------------------------------------------
 // --print-config
 // ---------------------------------------------------------------------------------------------
@@ -657,13 +702,8 @@ fn hostile_text_in_the_output_cannot_break_the_line() {
 #[test]
 fn hostile_stop_file_path_is_escaped_in_the_ready_line() {
     let dir = Dir::new("root");
-    let ports = Ports::free();
     let stop = dir.0.join("st\"op\\file\u{e9}").display().to_string();
-    let mut p = Proc::spawn(
-        &with(base(&dir, &ports), &["--quiet"]),
-        &[("PXESERVE_STOP_FILE", &stop)],
-    );
-    let ready = p.next_event();
+    let (_, mut p, ready) = start(&dir, &["--quiet"], &[("PXESERVE_STOP_FILE", &stop)]);
     assert_eq!(ready.get("event").str(), "ready");
     assert_eq!(ready.get("stop_file").str(), stop);
     p.quit();
@@ -677,10 +717,8 @@ fn hostile_stop_file_path_is_escaped_in_the_ready_line() {
 #[test]
 fn ready_then_quit_gives_ready_and_stopped_and_exit_zero() {
     let dir = Dir::new("root");
-    let ports = Ports::free();
-    let mut p = Proc::spawn(&with(base(&dir, &ports), &["--arch", "0=boot.bin"]), &[]);
+    let (ports, mut p, ready) = start(&dir, &["--arch", "0=boot.bin"], &[]);
     let pid = u64::from(p.child.id());
-    let ready = p.next_event();
     assert_eq!(ready.keys()[0], "event", "the event key comes first");
     for key in [
         "mode",
@@ -740,24 +778,29 @@ fn ready_reports_the_dhcpv6_socket() {
         return;
     }
     let dir = Dir::new("root");
-    let mut ports = Ports::free();
-    let dhcp6 = {
-        let udp: Vec<UdpSocket> = (0..2)
-            .map(|_| UdpSocket::bind("[::1]:0").unwrap())
-            .collect();
-        let tcp = TcpListener::bind("[::1]:0").unwrap();
-        ports.tftp = udp[0].local_addr().unwrap().port();
-        ports.http = tcp.local_addr().unwrap().port();
-        udp[1].local_addr().unwrap().port()
-    };
-    let file = dir.config(&format!("[ports]\ndhcp6 = {dhcp6}\n"));
-    let mut args: Vec<String> = ["--bind", "::1", "--quiet", "--config", &file, "--root"]
-        .map(str::to_owned)
-        .to_vec();
-    args.push(dir.root("root"));
-    args.extend(ports.args());
-    let mut p = Proc::spawn(&args, &[]);
-    let ready = p.next_event();
+    let mut dhcp6 = 0;
+    let (_, mut p, ready) = start_with(
+        || {
+            let mut ports = Ports::free();
+            dhcp6 = {
+                let udp: Vec<UdpSocket> = (0..2)
+                    .map(|_| UdpSocket::bind("[::1]:0").unwrap())
+                    .collect();
+                let tcp = TcpListener::bind("[::1]:0").unwrap();
+                ports.tftp = udp[0].local_addr().unwrap().port();
+                ports.http = tcp.local_addr().unwrap().port();
+                udp[1].local_addr().unwrap().port()
+            };
+            let file = dir.config(&format!("[ports]\ndhcp6 = {dhcp6}\n"));
+            let mut args: Vec<String> = ["--bind", "::1", "--quiet", "--config", &file, "--root"]
+                .map(str::to_owned)
+                .to_vec();
+            args.push(dir.root("root"));
+            args.extend(ports.args());
+            (ports, args)
+        },
+        &[],
+    );
     assert_eq!(ready.get("event").str(), "ready");
     assert_eq!(ready.get("ports").get("dhcp6").num(), u64::from(dhcp6));
     assert_eq!(
@@ -771,10 +814,7 @@ fn ready_reports_the_dhcpv6_socket() {
 #[test]
 fn ready_reports_the_broadcast_socket_where_there_is_one() {
     let dir = Dir::new("root");
-    let ports = Ports::free();
-    let args = with(base(&dir, &ports), &["--broadcast-listen", "--quiet"]);
-    let mut p = Proc::spawn(&args, &[]);
-    let ready = p.next_event();
+    let (ports, mut p, ready) = start(&dir, &["--broadcast-listen", "--quiet"], &[]);
     assert_eq!(ready.get("event").str(), "ready");
     let expected = if cfg!(target_os = "linux") {
         vec![format!("255.255.255.255:{}", ports.dhcp)]
@@ -789,14 +829,9 @@ fn ready_reports_the_broadcast_socket_where_there_is_one() {
 #[test]
 fn stop_file_stops_cleanly_and_is_the_reported_reason() {
     let dir = Dir::new("root");
-    let ports = Ports::free();
     let stop = dir.0.join("stop-now");
     let stop_text = stop.display().to_string();
-    let p = Proc::spawn(
-        &with(base(&dir, &ports), &["--quiet"]),
-        &[("PXESERVE_STOP_FILE", &stop_text)],
-    );
-    let ready = p.next_event();
+    let (_, p, ready) = start(&dir, &["--quiet"], &[("PXESERVE_STOP_FILE", &stop_text)]);
     assert_eq!(ready.get("stop_file").str(), stop_text);
     fs::write(&stop, b"").unwrap();
     let stopped = p.next_event();
@@ -814,19 +849,16 @@ fn stop_file_stops_cleanly_and_is_the_reported_reason() {
 #[test]
 fn a_stop_aborts_a_transfer_in_flight_tells_its_client_and_leaves_the_log_complete() {
     let dir = Dir::new("root");
-    let ports = Ports::free();
     fs::write(dir.0.join("root").join("big.bin"), vec![7u8; 5000]).unwrap();
     let log_path = dir.0.join("server.log");
     let stop = dir.0.join("stop-now");
     let stop_text = stop.display().to_string();
-    let p = Proc::spawn(
-        &with(
-            base(&dir, &ports),
-            &["--quiet", "--log-file", &log_path.display().to_string()],
-        ),
+    let (ports, p, ready) = start(
+        &dir,
+        &["--quiet", "--log-file", &log_path.display().to_string()],
         &[("PXESERVE_STOP_FILE", &stop_text)],
     );
-    assert_eq!(p.next_event().get("event").str(), "ready");
+    assert_eq!(ready.get("event").str(), "ready");
     // A client that asks for the file and never acknowledges, so the transfer stays open.
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut request = vec![0u8, 1];
@@ -884,9 +916,8 @@ fn a_stop_aborts_a_transfer_in_flight_tells_its_client_and_leaves_the_log_comple
 #[test]
 fn end_of_file_on_stdin_does_not_stop_the_server() {
     let dir = Dir::new("root");
-    let ports = Ports::free();
-    let mut p = Proc::spawn(&with(base(&dir, &ports), &["--quiet"]), &[]);
-    assert_eq!(p.next_event().get("event").str(), "ready");
+    let (ports, mut p, ready) = start(&dir, &["--quiet"], &[]);
+    assert_eq!(ready.get("event").str(), "ready");
     drop(p.child.stdin.take());
     thread::sleep(Duration::from_millis(800));
     assert!(
@@ -901,9 +932,8 @@ fn end_of_file_on_stdin_does_not_stop_the_server() {
 #[test]
 fn a_second_quit_exits_at_once_with_code_one_and_no_stopped_line() {
     let dir = Dir::new("root");
-    let ports = Ports::free();
-    let mut p = Proc::spawn(&with(base(&dir, &ports), &["--quiet"]), &[]);
-    assert_eq!(p.next_event().get("event").str(), "ready");
+    let (_, mut p, ready) = start(&dir, &["--quiet"], &[]);
+    assert_eq!(ready.get("event").str(), "ready");
     let stdin = p.child.stdin.as_mut().unwrap();
     // Both lines at once: the watcher reads them back to back, so the second arrives before the
     // main loop has finished the clean shutdown or even woken up.
@@ -927,9 +957,8 @@ fn a_second_quit_does_force_the_exit_code_one_in_practice() {
     let mut forced = false;
     for _ in 0..8 {
         let dir = Dir::new("root");
-        let ports = Ports::free();
-        let mut p = Proc::spawn(&with(base(&dir, &ports), &["--quiet"]), &[]);
-        assert_eq!(p.next_event().get("event").str(), "ready");
+        let (_, mut p, ready) = start(&dir, &["--quiet"], &[]);
+        assert_eq!(ready.get("event").str(), "ready");
         let stdin = p.child.stdin.as_mut().unwrap();
         stdin
             .write_all(
@@ -1053,10 +1082,21 @@ fn a_port_in_use_exits_three_with_one_error_line() {
 #[test]
 fn a_tcp_port_in_use_exits_three() {
     let dir = Dir::new("root");
-    // Release the UDP ports and keep the TCP one, so the TCP bind is what fails.
-    let (ports, udp, _squatter) = Ports::held();
-    drop(udp);
-    let (code, events, _) = run_to_exit(&base(&dir, &ports), &[]);
+    // Release the UDP ports and keep the TCP one, so the TCP bind is what fails. A released port
+    // can be taken before the server binds it, so a refusal of a UDP port is tried again.
+    let mut attempt = 1;
+    let (code, events) = loop {
+        let (ports, udp, _squatter) = Ports::held();
+        drop(udp);
+        let (code, events, _) = run_to_exit(&base(&dir, &ports), &[]);
+        let udp_taken = events
+            .iter()
+            .any(|e| port_was_taken(e) && e.get("message").str().contains(" on UDP "));
+        if attempt == PORT_ATTEMPTS || !udp_taken {
+            break (code, events);
+        }
+        attempt += 1;
+    };
     assert_eq!(code, 3);
     only_error(&events, "bind", 3);
     assert!(events[0].get("message").str().contains("TCP"));
@@ -1100,25 +1140,22 @@ fn full_dhcp_mode_is_reported_and_warns_on_standard_error() {
 #[test]
 fn the_log_size_limit_reaches_the_log_file() {
     let dir = Dir::new("root");
-    let ports = Ports::free();
     let log = dir.0.join("pxe.log");
     // Already past one MiB: the first line written must rotate it.
     fs::write(&log, vec![b'\n'; (1 << 20) + 1]).unwrap();
     let log_text = log.display().to_string();
-    let mut p = Proc::spawn(
-        &with(
-            base(&dir, &ports),
-            &[
-                "--log-file",
-                &log_text,
-                "--limit",
-                "max_log_mib=1",
-                "--quiet",
-            ],
-        ),
+    let (ports, mut p, ready) = start(
+        &dir,
+        &[
+            "--log-file",
+            &log_text,
+            "--limit",
+            "max_log_mib=1",
+            "--quiet",
+        ],
         &[],
     );
-    assert_eq!(p.next_event().get("event").str(), "ready");
+    assert_eq!(ready.get("event").str(), "ready");
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let old = dir.0.join("pxe.log.1");
     let end = Instant::now() + WAIT;

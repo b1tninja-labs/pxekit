@@ -371,6 +371,36 @@ fn get(addr: SocketAddr, path: &str, extra: &str) -> Response {
     read_response(&mut s, false)
 }
 
+/// [`get`] for a loop that waits for a slot to free: `None` when the connection is closed with no
+/// answer, which the server does to a refused client while it is already waiting on as many
+/// refusals to that address as it will. A connection left open and unanswered still panics.
+fn get_if_answered(addr: SocketAddr, path: &str) -> Option<Response> {
+    let closed = |e: &std::io::Error| {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset)
+    };
+    let mut s = connect(addr);
+    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    if let Err(e) = s.write_all(request.as_bytes()) {
+        assert!(closed(&e), "request to {addr}: {e}");
+    }
+    match s.peek(&mut [0u8; 1]) {
+        Ok(0) => None,
+        Ok(_) => Some(read_response(&mut s, false)),
+        Err(e) if closed(&e) => None,
+        Err(e) => panic!("no answer from {addr}: {e}"),
+    }
+}
+
+#[test]
+fn a_connection_closed_without_an_answer_is_not_yet_served() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let closes = std::thread::spawn(move || drop(listener.accept().unwrap()));
+    assert!(get_if_answered(addr, "/pxelinux.0").is_none());
+    closes.join().unwrap();
+}
+
 // ------------------------------------------------------------------ DHCP client
 
 fn dhcp_request(kind: MessageType, xid: u32, class: &str, arch: Option<u16>) -> Message {
@@ -830,18 +860,13 @@ fn http_connection_cap_refuses_past_the_limit() {
     drop(hold_a);
     let end = Instant::now() + WAIT;
     loop {
-        let mut s = connect(http);
-        write!(
-            s,
-            "GET /pxelinux.0 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let r = read_response(&mut s, false);
-        if r.status == 200 {
-            assert_eq!(r.body, b"BIOS-NBP");
-            break;
+        if let Some(r) = get_if_answered(http, "/pxelinux.0") {
+            if r.status == 200 {
+                assert_eq!(r.body, b"BIOS-NBP");
+                break;
+            }
+            assert_eq!(r.status, 503);
         }
-        assert_eq!(r.status, 503);
         assert!(Instant::now() < end, "slot never freed");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1151,11 +1176,12 @@ fn http_connection_idle_past_the_limit_is_closed_and_frees_its_slot() {
     // The single slot is free again.
     let end = Instant::now() + WAIT;
     loop {
-        let r = get(http, "/pxelinux.0", "");
-        if r.status == 200 {
-            break;
+        if let Some(r) = get_if_answered(http, "/pxelinux.0") {
+            if r.status == 200 {
+                break;
+            }
+            assert_eq!(r.status, 503);
         }
-        assert_eq!(r.status, 503);
         assert!(Instant::now() < end, "slot never freed");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1263,7 +1289,7 @@ fn http_slot_is_freed_after_a_408_although_the_client_never_closes() {
     // `held` stays open. The staged close lasts a second at most.
     let end = Instant::now() + Duration::from_secs(5);
     loop {
-        if get(http, "/pxelinux.0", "").status == 200 {
+        if get_if_answered(http, "/pxelinux.0").is_some_and(|r| r.status == 200) {
             break;
         }
         assert!(Instant::now() < end, "slot never freed");
@@ -1441,7 +1467,7 @@ fn http_client_that_never_closes_after_a_refusal_loses_the_connection() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let end = Instant::now() + WAIT;
-    while get(http, "/pxelinux.0", "").status != 200 {
+    while get_if_answered(http, "/pxelinux.0").is_none_or(|r| r.status != 200) {
         assert!(Instant::now() < end, "slot never freed");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1685,7 +1711,7 @@ fn reset_frees_the_slot(path: &str) {
     );
     let end = Instant::now() + WAIT;
     loop {
-        if get(http, "/pxelinux.0", "").status == 200 {
+        if get_if_answered(http, "/pxelinux.0").is_some_and(|r| r.status == 200) {
             break;
         }
         assert!(Instant::now() < end, "slot never freed");
@@ -1717,7 +1743,7 @@ fn http_one_address_cannot_hold_more_than_its_share_of_connections() {
     drop(held.pop());
     let end = Instant::now() + WAIT;
     loop {
-        if get(http, "/pxelinux.0", "").status == 200 {
+        if get_if_answered(http, "/pxelinux.0").is_some_and(|r| r.status == 200) {
             break;
         }
         assert!(Instant::now() < end, "slot never freed");
