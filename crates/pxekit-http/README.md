@@ -48,9 +48,8 @@ Checked through the `primarysource` tools on 2026-12-05; all current.
 
 ## UEFI specification: web-read, re-read raw before building
 
-The UEFI specification is not an RFC and is not in any `primarysource` corpus (RFC, ITU, NIST,
-USB, Bluetooth, GM, ISO, SAE, W3C, FIDO, Open Specifications were considered; none carries it).
-Status: **web-read, re-read raw before building.**
+The UEFI specification is not an RFC. The `primarysource` `uefi_*` tools now serve UEFI 2.11 (`uefi_read`, for example
+`uefi:uefi-2.11§24.7.2`); the heading above records how this crate's first reading was made.
 
 Later note: chapter 24 of UEFI **2.11** was read raw on 2026-12-05 from a local copy (`docs/sources.md`,
 `docs/research/uefi-network-boot-notes.md`); that reading supersedes the summarised one below. It did not

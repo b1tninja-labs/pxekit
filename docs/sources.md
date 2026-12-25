@@ -148,7 +148,8 @@ timestamps are; what the Secure Boot templates trust; anything a Hyper-V guest a
   `docs/research/intel-pxe-spec-notes.md` section 4; audited against `pxekit-dhcp` in section 10 there.
 - A Microsoft document on what a Hyper-V guest firmware sends in options 60, 93, 94 and 97: only packet captures answer
   it (`hv.fixtures`, owner decision D7).
-- Real Hyper-V captures: none exist. `fixtures/synthetic/` is built from the encoders and the RFCs and is evidence of nothing
+- A wire capture from Hyper-V: none. `fixtures/hyperv/` holds Generation 1 and Generation 2 PXE exchanges taken from the
+  `pxeserve` packet log on 2026-12-15; there is none for HTTP Boot. `fixtures/synthetic/` is built from the encoders and the RFCs and is evidence of nothing
   about Hyper-V (`docs/fixtures.md`).
 - Any use of PXE or HTTP Boot content in the `primarysource` corpora other than rfc: not searched (no reason to expect it).
 

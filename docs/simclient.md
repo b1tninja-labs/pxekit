@@ -45,7 +45,7 @@ Each of these was broken once (see the commit message) and the test failed.
 
 ## What they do not prove
 
-- **Nothing about real Hyper-V.** No capture exists (`hv.fixtures` is open; `fixtures/hyperv/` is empty). Every MAC (`02:50:58:00:00:nn`), UUID (a counting pattern), UNDI version, option order and parameter request list is a placeholder written from the specifications. A transcript must never be filed under `fixtures/hyperv/` or cited as what a guest sends (`hv.arch-observed`). The REQUEST to the boot-server socket, the option 43 boot item, the Intel minimum request list for options 128 to 135 and the HTTP Boot class identifier are built from `docs/research/intel-pxe-spec-notes.md` and the encoders, and have not been compared with a firmware.
+- **Nothing about real Hyper-V.** The clients of `simclient.rs` are not built from the captures in `fixtures/hyperv/` (Generation 1 and Generation 2 PXE; `hv.fixtures` stays open for HTTP Boot). Every MAC (`02:50:58:00:00:nn`), UUID (a counting pattern), UNDI version, option order and parameter request list is a placeholder written from the specifications. A transcript must never be filed under `fixtures/hyperv/` or cited as what a guest sends (`hv.arch-observed`). The REQUEST to the boot-server socket, the option 43 boot item, the Intel minimum request list for options 128 to 135 and the HTTP Boot class identifier are built from `docs/research/intel-pxe-spec-notes.md` and the encoders, and have not been compared with a firmware.
 - **No firmware behaviour**: no retransmission timing, no block size or `tsize` probing that real firmware does, no HEAD before GET, no `User-Agent`.
 - **Loopback concessions.** The client sends `ciaddr` 127.0.0.1 so that the core unicasts its reply to the client's socket (a real client has no address and the server broadcasts), and TFTP and HTTP go to the ports the server actually bound rather than 69 and the URL's port.
 - **HTTP Boot ends at the OFFER.** The lab server is `ProxyDHCP`, so there is no REQUEST and ACK to run for that client. HTTPS is refused by the server and not simulated.
@@ -54,7 +54,7 @@ Each of these was broken once (see the commit message) and the test failed.
 
 ## Why the rows are not flipped
 
-`srv.simclient` asks for clients "built from the captured fixtures". No capture exists, so these are built from the specifications; the row keeps `[open]` with the real tests listed after "partial". It flips when a client replays a real Generation 1 or Generation 2 fixture and the server answers it.
+`srv.simclient` asks for clients "built from the captured fixtures". The clients of `simclient.rs` are built from the specifications. The BIOS PXE and UEFI PXE clients of `simclient_fixtures.rs` replay the real fixtures (below), but no HTTP Boot capture exists, so the row keeps `[open]` with the real tests listed after "partial".
 
 `srv.transport` asks for a real transport and a simulated transport with a fake clock that drive the same cores. The real transport is exercised here and in `server_loopback.rs`; the simulated one is not built, so that row also stays `[open]`.
 

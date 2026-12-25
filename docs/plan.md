@@ -19,11 +19,12 @@ network booting can be tested, which makes `hyperward` the first consumer.
 
 - **[dhcpkit](https://github.com/b1tninja-labs/dhcpkit), [tftpkit](https://github.com/b1tninja-labs/tftpkit) and [httpkit](https://github.com/b1tninja-labs/httpkit)**, sibling repositories checked out beside this one, as path dependencies since the `switch` and `switch2` branches (`docs/layout.md`). The path dependency is the answer to `tftpkit` decision D4; both are `publish = false`, so a version dependency waits for their publication. A checkout of `pxekit` alone does not build. Since the `switch2` branch the generic HTTP/1.1 core is the sibling `httpkit` (path dependency of `pxekit-http`); `pxekit-http` keeps only the UEFI layer.
 - The remaining protocol crates are sans-I/O.
-- **Intel PXE Specification 2.1 as text** (`ROADMAP.md` row `src.intel-pxe`, owner decision D6). It blocks the rows that
-  need PXE sub-option codes and the ProxyDHCP exchange (`pxe.opt43.*`, `pxe.proxy.*`); DHCPv4, TFTP and HTTP rows do not
-  wait for it.
-- **A packet capture from a Hyper-V host** (`hv.fixtures`, owner decision D7). It blocks `pxe.arch-table` and the
-  `hv.gen*` rows.
+- **Intel PXE Specification 2.1 as text** (`ROADMAP.md` row `src.intel-pxe`, owner decision D6). The rows that need PXE
+  sub-option codes and the ProxyDHCP exchange (`pxe.opt43.*`, `pxe.proxy.*`) are `[ok]` on the text of a third-party
+  mirror; `src.intel-pxe` stays open for Intel's own copy.
+- **A packet capture from a Hyper-V host** (`hv.fixtures`, owner decision D7). Generation 1 and Generation 2 PXE
+  exchanges are in `fixtures/hyperv/`; an HTTP Boot one is missing, so `hv.fixtures`, `hv.arch-observed` and
+  `hv.gen2.http` stay `[open]`.
 
 ## Consumed by
 
