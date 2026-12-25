@@ -1,6 +1,6 @@
 # Running pxeserve
 
-Status: written 2026-12-05 from the source of `crates/pxeserve/src/{cli,config,main}.rs` and `server.rs`. The command line, the JSON lines and the exit codes are exercised by `crates/pxeserve/tests/cli_binary.rs` on loopback. Nothing here has been run against a Hyper-V guest (one BIOS PXE client under QEMU was served, `docs/research/qemu-capture-notes.md`), and no firewall command below was executed: the firewall sections are things the operator does. The contract for a calling program is `docs/hyperward-contract.md`; the lab procedure is `docs/hyperv-runbook.md`.
+Status: written 2026-12-05 from the source of `crates/pxeserve/src/{cli,config,main}.rs` and `server.rs`. The command line, the JSON lines and the exit codes are exercised by `crates/pxeserve/tests/cli_binary.rs` on loopback. Lab runs of 2026-12-15 booted Hyper-V Generation 1 (BIOS PXE) and Generation 2 (UEFI PXE) guests from `pxeserve` (`docs/hyperv-runbook.md`, section 2); UEFI HTTP Boot and IPv6 have not booted on Hyper-V. One BIOS PXE client under QEMU was also served (`docs/research/qemu-capture-notes.md`). No firewall command below was executed by this repository: the firewall sections are things the operator does. The contract for a calling program is `docs/hyperward-contract.md`; the lab procedure is `docs/hyperv-runbook.md`.
 
 `pxeserve` is a lab server. It binds only the addresses it is told to, defaults to ProxyDHCP, and does nothing until the whole configuration has been validated.
 

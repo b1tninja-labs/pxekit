@@ -1,6 +1,6 @@
 # The pxeserve contract for hyperward
 
-Status: written 2026-12-05. This is the interface a calling program (`hyperward`, or a script in its lab tooling) can rely on when it starts `pxeserve` as a child process. It is enforced by `crates/pxeserve/tests/cli_binary.rs`, which runs the built binary, and was never exercised against a real Hyper-V guest (`docs/hyperv-runbook.md`). hyperward is a separate project that is not part of this repository. Its docs, as read on the author's machine (`docs/mcp.md`, `deployment.md` there), show it runs `vhdkit-cli.exe` as a child process under a job object; nothing in hyperward calls pxeserve yet, and how it would is for its owner to decide: this page says only what pxeserve guarantees.
+Status: written 2026-12-05. This is the interface a calling program (`hyperward`, or a script in its lab tooling) can rely on when it starts `pxeserve` as a child process. It is enforced by `crates/pxeserve/tests/cli_binary.rs`, which runs the built binary. `pxeserve` has booted Hyper-V Generation 1 and Generation 2 PXE guests in lab runs (`docs/hyperv-runbook.md`, section 2), but no calling program such as `hyperward` has been shown to drive it through this contract. hyperward is a separate project that is not part of this repository. Its docs, as read on the author's machine (`docs/mcp.md`, `deployment.md` there), show it runs `vhdkit-cli.exe` as a child process under a job object; nothing in hyperward calls pxeserve yet, and how it would is for its owner to decide: this page says only what pxeserve guarantees.
 
 Anything not listed here is not part of the contract. The human text on standard error, the order of keys inside a JSON object, and the wording of `message` can change; the keys, the `event` values, the exit codes and the stop methods are stable.
 
@@ -108,7 +108,7 @@ With `--log-packets` the same `kind=packet` line is written for every TFTP datag
 - `--http-boot-url N=URL` (or `[http_boot]`) gives an HTTP Boot client of architecture `N` the URL. `http://` only.
 - A client whose architecture has no entry gets no offer; the log has a `dropped` line saying so. There is no default image.
 
-Architecture numbers (IANA Processor Architecture Types, read raw 2026-12-05; what Hyper-V sends is unmeasured):
+Architecture numbers (IANA Processor Architecture Types, read raw 2026-12-05; lab runs of 2026-12-15 saw 0 from a Generation 1 legacy guest and 7 from a Generation 2 guest doing UEFI PXE; no HTTP Boot value was seen):
 
 | N | Client | Suggested file (an asset the operator fetches: `docs/assets.md`) |
 |---|---|---|
@@ -126,7 +126,7 @@ An unmodified iPXE would be offered the same file again and loop, unless the con
 
 ## Limits and safety
 
-`--limit KEY=VALUE` takes `max_tftp_transfers`, `max_http_connections`, `max_http_head_bytes`, `idle_timeout_secs`, `total_transfer_secs`, `max_leases`, `rate_burst`, `rate_per_sec`, `rate_table_entries` (`docs/running.md` lists defaults). Datagrams from unspecified, broadcast, multicast or port-0 sources are dropped; DHCP replies are capped at a multiple of the request; each peer is rate limited.
+`--limit KEY=VALUE` takes `max_tftp_transfers`, `max_http_connections`, `max_http_head_bytes`, `idle_timeout_secs`, `total_transfer_secs`, `max_leases`, `rate_burst`, `rate_per_sec`, `rate_table_entries`, `unaddressed_burst`, `unaddressed_per_sec`, `max_tftp_transfers_per_ip`, `max_http_connections_per_ip`, `http_connection_secs`, `tftp_first_ack_secs`, `max_log_mib` (`docs/running.md` lists defaults). Datagrams from unspecified, broadcast, multicast or port-0 sources are dropped; DHCP replies are capped at a multiple of the request; each peer is rate limited.
 
 The server does not create or change firewall rules, switches, VMs, addresses or routes. The operator does the firewall and the host address (`docs/running.md`, `docs/hyperv-runbook.md`).
 

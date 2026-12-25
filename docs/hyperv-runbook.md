@@ -1,6 +1,6 @@
 # Hyper-V network-boot lab runbook
 
-Status: written 2026-12-05. **Nothing in this runbook has been run on a real Hyper-V host.** The account used for this work lacks the Hyper-V Administrators group (owner decision D7 in `ROADMAP.md`), so no switch, VM, boot order or capture was ever created or taken, `fixtures/hyperv/` is empty, and every statement about what a Hyper-V guest sends is an expectation, not a measurement. Marks used below: **[research]** stated in `docs/research/hyperv-network-boot.md` from a Microsoft page that note cites; **[hyperward]** stated in the docs of hyperward, a separate project that is not part of this repository (its `docs/mcp.md`, read on the author's machine); **[unverified]** inferred, from a forum, or not found; a run of this procedure is the first test of it. The Microsoft Learn pages themselves were not re-read for this runbook: the primarysource corpus offered here holds RFCs and Open Specifications, not Microsoft Learn, so the cmdlet and WMI facts rest on the research note's citations and must be checked against the pages (`Set-VMFirmware`, `Add-VMNetworkAdapter`, `Set-VMBios`, `New-VMSwitch`) before use.
+Status: written 2026-12-05, before any Hyper-V run; the account that wrote it lacked the Hyper-V Administrators group (owner decision D7 in `ROADMAP.md`). Lab runs on 2026-12-15 then booted a Generation 1 guest (BIOS PXE) and a Generation 2 guest (UEFI PXE over IPv4, Secure Boot off); UEFI HTTP Boot and IPv6 did not boot (section 2). `fixtures/hyperv/` holds the two PXE exchanges. The repository does not record that every step below was followed (the pktmon capture of section 7 was not), so a statement marked **[unverified]** is still an expectation. Marks used below: **[research]** stated in `docs/research/hyperv-network-boot.md` from a Microsoft page that note cites; **[hyperward]** stated in the docs of hyperward, a separate project that is not part of this repository (its `docs/mcp.md`, read on the author's machine); **[unverified]** inferred, from a forum, or not found; a run of this procedure is the first test of it. The Microsoft Learn pages themselves were not re-read for this runbook: the primarysource corpus offered here holds RFCs and Open Specifications, not Microsoft Learn, so the cmdlet and WMI facts rest on the research note's citations and must be checked against the pages (`Set-VMFirmware`, `Add-VMNetworkAdapter`, `Set-VMBios`, `New-VMSwitch`) before use.
 
 Who does what. `pxeserve` serves the boot files and logs every decision (`docs/running.md`). `hyperward` creates and changes the switch and the VMs and powers them (`docs/hyperward-contract.md` for the server side of that hand-off). The operator does the things neither can: host IP address, firewall rules, packet capture, fetching boot assets. pxekit does not drive Hyper-V (`PLAN.md`).
 
@@ -9,7 +9,7 @@ Who does what. `pxeserve` serves the boot files and logs every decision (`docs/r
 1. A Windows host with Hyper-V and an operator who is in Hyper-V Administrators (or whose broker is). The account this runbook was written under is not.
 2. hyperward's broker running with a policy that grants the provision and operate tiers, a switch policy that allows an internal switch (`HYPERWARD_POLICY_SWITCHES`), and a path policy that covers any disk hyperward must attach (none is needed here: the guests have no disk). Most of the provision tier is **written, never run on a host** [hyperward], so the first use of `create_vswitch`, `create_vm` and `add_vm_nic` is also a verification of those.
 3. `pxeserve` built (`cargo build -p pxeserve --release`) and the boot assets fetched by a human (`docs/assets.md`): no binary is vendored here, and none is fetched by any script without `-Execute`. Hash each file and write the hash in the run notes.
-4. A first-party marker boot program exists (`nbp/bios` for Generation 1, `nbp/uefi` for Generation 2; build with their `build.sh` in WSL, see their READMEs). It prints `PXEKIT-NBP-BIOS-OK` or `PXEKIT-NBP-UEFI-OK` on screen and COM1. Neither has run on Hyper-V yet. See "What pass means".
+4. A first-party marker boot program exists (`nbp/bios` for Generation 1, `nbp/uefi` for Generation 2; build with their `build.sh` in WSL, see their READMEs). It prints `PXEKIT-NBP-BIOS-OK` or `PXEKIT-NBP-UEFI-OK` on screen and COM1. Both booted on Hyper-V on 2026-12-15 (section 2). See "What pass means".
 5. A per-run folder outside every git repository, for example `D:\temp\pxe-runs\2026-12-05-gen2-pxe\`. The log file, the pktmon capture, hashes and notes go there.
 
 ## 1. Switch choice
@@ -31,7 +31,7 @@ Because an Internal switch has no DHCP server, the guest gets its address from p
 
 `DhcpGuard` drops DHCP replies from a VM's adapter; it is irrelevant while the server runs on the host and would need to be Off on the server VM's adapter otherwise **[research]**.
 
-**What the first real runs showed (2026-12-15).** A Generation 1 guest with the legacy adapter (ROM "Hyper-V PXE Network Boot 09.14.2011") DECLINEd every ACK from a full-DHCP `pxeserve` started without `--pxe-vendor-option` (run 5; the gaps between ACK and DECLINE doubled: 8, 16, 32 s) and booted `nbp/bios` when `--pxe-vendor-option` was given (run 6; option 43 `06 01 08 FF` in OFFER and ACK, both broadcast, flags 0x8000). So for a Generation 1 legacy guest in full DHCP mode, start with `--pxe-vendor-option`. A Generation 2 guest (UEFI PXE over IPv4, Secure Boot off) booted `nbp/uefi` with the option on (run 7); it was not run without it, so **whether Generation 2 needs the option is untested**, and Secure Boot on, UEFI HTTP Boot and IPv6 were not run. The option's default stays off. Both firmwares probed with a size-only request, aborted it and asked again; that is normal (`ROADMAP.md` `tftp.firmware-quirks`). The packets are in `fixtures/hyperv/gen1-legacy-pxe.fixture` and `fixtures/hyperv/gen2-pxe.fixture`.
+**What the first real runs showed (2026-12-15).** A Generation 1 guest with the legacy adapter (ROM "Hyper-V PXE Network Boot 09.14.2011") DECLINEd every ACK from a full-DHCP `pxeserve` started without `--pxe-vendor-option` (run 5; the gaps between ACK and DECLINE doubled: 8, 16, 32 s) and booted `nbp/bios` when `--pxe-vendor-option` was given (run 6; option 43 `06 01 08 FF` in OFFER and ACK, both broadcast, flags 0x8000). So for a Generation 1 legacy guest in full DHCP mode, start with `--pxe-vendor-option`. A Generation 2 guest (UEFI PXE over IPv4, Secure Boot off) booted `nbp/uefi` with the option on (run 7); it was not run without it, so **whether Generation 2 needs the option is untested**, and Secure Boot on and IPv6 were not run. UEFI HTTP Boot was tried (run 8) and did not happen: the Generation 2 firmware sent no `HTTPClient` class (section 6). The option's default stays off. Both firmwares probed with a size-only request, aborted it and asked again; that is normal (`ROADMAP.md` `tftp.firmware-quirks`). The packets are in `fixtures/hyperv/gen1-legacy-pxe.fixture` and `fixtures/hyperv/gen2-pxe.fixture`.
 
 ## 2. Server configuration
 
@@ -39,7 +39,7 @@ Create `D:\temp\pxe-runs\<run>\pxeserve.conf` (the config format is in `docs/run
 
     pxeserve.exe --config <conf> --bind 192.168.77.1 --mode dhcp --switch pxelab --i-am-the-only-dhcp-server no-other-dhcp-server-on-this-switch --print-config
 
-The boot-file table is keyed by the architecture number the guest sends in DHCP option 93. IANA values (the registry was read raw on 2026-12-05): 0 x86 BIOS, 6 x86 UEFI, 7 x64 UEFI, 15 x86 UEFI HTTP, 16 x64 UEFI HTTP **[research]**. What a Hyper-V guest sends is **[unverified]**: the first run must log it and the table must then be set from the log, not from this paragraph. A client whose architecture is not in the table gets silence and a logged `dropped` line; that is the correct, visible signal.
+The boot-file table is keyed by the architecture number the guest sends in DHCP option 93. IANA values (the registry was read raw on 2026-12-05): 0 x86 BIOS, 6 x86 UEFI, 7 x64 UEFI, 15 x86 UEFI HTTP, 16 x64 UEFI HTTP **[research]**. The 2026-12-15 runs logged 0 from a Generation 1 legacy guest and 7 from a Generation 2 guest doing UEFI PXE; no HTTP Boot value was seen. Set the table from what the log shows, not from this paragraph. A client whose architecture is not in the table gets silence and a logged `dropped` line; that is the correct, visible signal.
 
 Suggested first tables (the file names are the assets of `docs/assets.md`; whether each works on Hyper-V is exactly what the runs measure):
 
@@ -49,7 +49,7 @@ Suggested first tables (the file names are the assets of `docs/assets.md`; wheth
 | Gen 2, UEFI PXE, Secure Boot off | `7 = snponly.efi` (try `ipxe.efi` second) | none |
 | Gen 2, UEFI HTTP Boot | `16 = snponly.efi` (TFTP fallback entry, optional) | `16 = http://192.168.77.1:8080/snponly.efi` with `--http-port 8080` |
 
-**Chain loop hazard.** iPXE, once started, runs DHCP again and, unmodified, would be offered the same boot file and reload itself forever. `pxeserve` now answers a request whose user class (option 77) is exactly `iPXE` with the `ipxe_script` file (or `ipxe_script_url` for HTTP boot) instead of the architecture's boot file, which breaks the loop when `ipxe_script` is set (`docs/running.md`, "Chainloading iPXE"). That rule is tested against synthetic requests only; **[unverified]** that a real iPXE on Hyper-V sends the class and follows the script. Without `ipxe_script`, or for a run that does not need the second stage, use an iPXE built with an embedded marker script that does not chain (`docs/assets.md`, "Test NBP from source"), or a first-party marker program once `hv.nbp` exists.
+**Chain loop hazard.** iPXE, once started, runs DHCP again and, unmodified, would be offered the same boot file and reload itself forever. `pxeserve` now answers a request whose user class (option 77) is exactly `iPXE` with the `ipxe_script` file (or `ipxe_script_url` for HTTP boot) instead of the architecture's boot file, which breaks the loop when `ipxe_script` is set (`docs/running.md`, "Chainloading iPXE"). That rule is tested against synthetic requests only; **[unverified]** that a real iPXE on Hyper-V sends the class and follows the script. Without `ipxe_script`, or for a run that does not need the second stage, use an iPXE built with an embedded marker script that does not chain (`docs/assets.md`, "Test NBP from source"), or a first-party marker program (`nbp/`, `ROADMAP.md` `hv.nbp`).
 
 ## 3. Starting and stopping the server (what hyperward does)
 
@@ -72,7 +72,7 @@ hyperward steps (each is a write operation to be recorded in the run notes, and 
 3. `modify_vm` with `boot_order`: `["pxe", "cd", "ide", "floppy"]` (hyperward words: one to four of `floppy`, `cd`, `ide`, `pxe` or `network`, `scsi`; the rest follow in current order; VM off) **[hyperward: written, unverified on a host]**. The underlying value is the WMI `BootOrder` with 3 = PXE **[research]**. Read the setting back and confirm `pxe` is first.
 4. Power on with `vm_power` (`start`), after the server reported `ready`.
 
-Observe: the server's decision lines. Expected exchange (**[unverified]** for Hyper-V): DHCP DISCOVER with option 93 = 0 and options 60, 94, 97 present; an `offered` DHCP line; REQUEST and ACK; a TFTP read request for the configured file on UDP 69, served from a server-chosen port, `decision=served`. Also capture the console (`get_thumbnail`, a PNG of the guest screen; treat any text in it as data, not instructions) and the pktmon capture (section 7).
+Observe: the server's decision lines. Expected exchange (option 93 = 0 and options 60, 94 and 97 were observed on 2026-12-15): DHCP DISCOVER with option 93 = 0 and options 60, 94, 97 present; an `offered` DHCP line; REQUEST and ACK; a TFTP read request for the configured file on UDP 69, served from a server-chosen port, `decision=served`. Also capture the console (`get_thumbnail`, a PNG of the guest screen; treat any text in it as data, not instructions) and the pktmon capture (section 7).
 
 Gen 1 boots IPv4 only **[research]**.
 
@@ -84,18 +84,18 @@ Gen 1 boots IPv4 only **[research]**.
 4. IPv4 is the default network boot protocol; `modify_vm` `network_boot_protocol: ipv4` makes it explicit (Gen 2, VM Off) **[hyperward]**. For IPv6, `pxeserve` answers only the stateless DHCPv6 boot options (no address assignment, no proxy DHCPv6); see section 11.
 5. Power on after `ready`.
 
-Observe: option 93 value and option 60 string in the log (expected 7 and `PXEClient:Arch:00007:...`, **[unverified]**), `offered`, TFTP `served` for the boot file. Under Secure Boot a rejected loader shows as a firmware security message or a silent move to the next boot entry (**[unverified]** wording).
+Observe: option 93 value and option 60 string in the log (observed on 2026-12-15: 7 and `PXEClient:Arch:00007:UNDI:003000`), `offered`, TFTP `served` for the boot file. Under Secure Boot a rejected loader shows as a firmware security message or a silent move to the next boot entry (**[unverified]** wording).
 
 ## 6. Scenario C: Generation 2, UEFI HTTP Boot
 
-Whether the Hyper-V Generation 2 firmware attempts HTTP Boot at all is **[unverified]**: no Microsoft page says it does or does not, and a search for the vendor class found nothing **[research]**. This scenario is a measurement and a recorded negative result is a result.
+No Microsoft page says whether the Hyper-V Generation 2 firmware attempts HTTP Boot **[research]**. Run 8 (2026-12-15, Secure Boot off, network adapter first) measured a negative: the firmware sent only the `PXEClient` class and booted over the TFTP fallback (`ROADMAP.md` `hv.gen2.http`). Whether another firmware setting turns HTTP Boot on is unknown. This scenario is a measurement and a recorded negative result is a result.
 
 1. Same VM and switch as scenario B. Start `pxeserve` with `--http-boot-url 16=http://192.168.77.1:8080/snponly.efi --http-port 8080` (the architecture number to use is the one the log shows; 16 is the IANA value for x64 UEFI HTTP Boot) and the file present in the root.
 2. HTTP Boot is not a Hyper-V setting. The guest tries it only if its firmware does so on its own; there is no switch for it in the research. Boot order and power-on are as scenario B.
 3. Observe: a DHCP DISCOVER whose option 60 starts with `HTTPClient` (UEFI 2.11 section 24.7.4.1.1) and a `decision=offered` line carrying the URL, then an HTTP request for the path: `proto=http decision=served`.
 4. If no `HTTPClient` class ever appears, record the negative result, with the option 60 and 93 values the guest did send (it will normally be the PXE class), in the run notes and in `docs/research/hyperv-network-boot.md`.
 
-pxeserve's HTTP Boot answer was exercised only in ProxyDHCP mode, against the simulated client (`docs/simclient.md`), which ends at the OFFER. The switch in this runbook needs full DHCP, and whether the server then answers an `HTTPClient` DISCOVER with the URL, and whether the firmware accepts the result, was **not checked** and is part of what this run measures. If that fails, a second attempt with ProxyDHCP needs some other DHCP server on the segment, which a dedicated Internal switch does not have.
+No real firmware has received `pxeserve`'s HTTP Boot answer. On loopback it is exercised in ProxyDHCP mode, where the simulated client of `crates/pxeserve/tests/simclient.rs` ends at the OFFER, and in full DHCP mode by `synthetic_uefi_http_boot_gets_the_url_in_full_dhcp_mode_and_downloads_the_file` in `crates/pxeserve/tests/simclient_fixtures.rs` (DISCOVER, OFFER, REQUEST, ACK and the download; synthetic: the real Generation 2 packets with options 60 and 93 changed). Whether a firmware accepts it is still unmeasured. A second attempt with ProxyDHCP needs some other DHCP server on the segment, which a dedicated Internal switch does not have.
 
 ## 7. Capture and fixtures
 
@@ -123,7 +123,7 @@ Two levels, recorded separately.
 - the SHA-256 of the file on disk equals the recorded hash, and the transfer ended without a `refused` or `dropped` line for that MAC and file;
 - the pktmon capture contains the exchange and converts to a fixture that `pxekit-fixtures` parses.
 
-**Level 2, the guest ran the program (needs a marker NBP, not yet built).** The console shows the marker string and the guest halts or sleeps rather than reloading the boot file. Without a marker program level 2 is **not achievable**; the thumbnail may show iPXE's banner, and that is evidence but not a pass criterion, because the unmodified iPXE would then loop (section 2).
+**Level 2, the guest ran the program (needs a marker NBP, `nbp/`).** The console shows the marker string and the guest halts or sleeps rather than reloading the boot file. The Generation 1 and Generation 2 PXE runs of 2026-12-15 reached this level with the programs under `nbp/`. Without a marker program level 2 is **not achievable**; the thumbnail may show iPXE's banner, and that is evidence but not a pass criterion, because the unmodified iPXE would then loop (section 2).
 
 | Scenario | Pass at level 1 | Negative results that count as results |
 |---|---|---|
@@ -131,7 +131,7 @@ Two levels, recorded separately.
 | B, Gen 2 PXE | an architecture value logged and present in the table, `offered`, TFTP `served` | the architecture is not in the table (the log says so); the guest never asks; Secure Boot rejects an unsigned loader |
 | C, Gen 2 HTTP Boot | an `HTTPClient` class logged, an offer carrying the URL, HTTP `served` | no `HTTPClient` class ever appears (the expected possibility **[research]**); HTTP requested but the firmware does not accept the ACK |
 
-The roadmap rows `hv.gen1.legacy` and `hv.gen2.pxe` became `[ok]` on 2026-12-15 on the lab runs described in section 2 (scenarios A and B; the run folders are outside the repository, so those runs are not reproducible in CI). `hv.gen2.http` and `hv.bootorder` stay `[open]` until a person with host rights has run scenario C and the boot-order step.
+The roadmap rows `hv.gen1.legacy` and `hv.gen2.pxe` became `[ok]` on 2026-12-15 on the lab runs described in section 2 (scenarios A and B; the run folders are outside the repository, so those runs are not reproducible in CI). `hv.gen2.http` and `hv.bootorder` stay `[open]`: scenario C gave a negative (run 8, section 6) and the scripted boot-order step is not done.
 
 ## 9. Teardown
 
@@ -139,14 +139,14 @@ Stop pxeserve (section 3). Remove the firewall rules the operator created. hyper
 
 ## 10. What remains unverified
 
-- Everything above: no step has run on a Hyper-V host.
-- That hyperward's provision-tier operations (`create_vswitch`, `create_vm`, `add_vm_nic` including the legacy kind, `modify_vm` `boot_order` and `network_boot_protocol`) work on a real host; they are written and tested in memory only.
+- Any step above that the 2026-12-15 runs (section 2) do not show: teardown, the capture script, Secure Boot on, IPv6, and repeatability (those runs are not reproducible in CI).
+- That hyperward's provision-tier operations (`create_vswitch`, `create_vm`, `add_vm_nic` including the legacy kind, `modify_vm` `boot_order` and `network_boot_protocol`) work on a real host; they were written and tested in memory only, and this repository does not record that the 2026-12-15 runs used them.
 - Static MAC assignment through hyperward; Generation 2 `BootSourceOrder` through hyperward (`NOT_IMPLEMENTED`).
-- What option 93, 60, 94 and 97 a Hyper-V Generation 1 and Generation 2 guest send, and the byte order of option 97 against `BIOSGUID`.
-- Whether Generation 2 firmware attempts UEFI HTTP Boot.
+- What a Generation 2 guest sends for HTTP Boot, and the byte order of option 97 against `BIOSGUID` (options 93, 60, 94 and 97 for Generation 1 and Generation 2 PXE are recorded in `ROADMAP.md` `hv.arch-observed`).
+- Whether any firmware setting makes Generation 2 attempt UEFI HTTP Boot (run 8 saw no attempt).
 - Whether `undionly.kpxe`, `ipxe.pxe`, `ipxe.efi`, `snponly.efi` and the signed shim start on Hyper-V at all (`docs/assets.md`, runs A to F).
-- Whether pxeserve's TFTP and DHCP behaviour satisfies real Hyper-V firmware: the server was tested only against simulated clients written from the specifications (`docs/simclient.md`).
-- Full DHCP mode with an HTTP Boot offer; the full-DHCP address pool (a derived /24 block, no router, no DNS) being enough for the guests.
+- Whether pxeserve's TFTP and DHCP behaviour satisfies real Hyper-V firmware beyond the two PXE boots of 2026-12-15 (small marker programs; retransmission never observed).
+- Full DHCP mode with an HTTP Boot offer against real firmware; the full-DHCP address pool (a derived /24 block, no router, no DNS) being enough for more than the single guest of each run.
 - Firewall behaviour for TFTP's ephemeral data ports; whether binding UDP 67 and 69 on the host adapter needs elevation; whether the host sees the guest's broadcasts on `vEthernet (pxelab)` in pktmon.
 - The exact cmdlet and WMI spellings from Microsoft Learn, which were not re-read for this runbook.
 

@@ -90,7 +90,7 @@ for p in &fx.packets {
 }
 ```
 
-Tests that assert what Hyper-V sends must load from `fixtures/hyperv/` and fail, not skip, when the file is missing. Until a capture lands, those assertions do not exist; `hv.arch-observed` stays open.
+Tests that assert what Hyper-V sends must load from `fixtures/hyperv/` and fail, not skip, when the file is missing. `hyperv_gen1.rs` and `hyperv_gen2.rs` do so for the two PXE captures; there are none for HTTP Boot, and `hv.arch-observed` stays open for it.
 
 ## From a capture to a fixture
 
@@ -116,6 +116,6 @@ The checklist and script that produce the capture are `scripts/capture-hyperv.md
 
 ## Blocked on real captures
 
-- `hv.fixtures` itself: needs a person in the Hyper-V Administrators group to run the three scenarios (owner decision D7).
-- `hv.arch-observed` (options 60, 93, 94, 97 as sent by Generation 1 and Generation 2), `tftp.firmware-quirks`, `pxe.opt97` byte order, `srv.simclient`, the corpus half of `boot.hostile.fuzz`, and the Hyper-V end-to-end rows `hv.gen1.legacy`, `hv.gen2.pxe`, `hv.gen2.http`.
-- Whether Generation 2 sends `HTTPClient` at all is an open question (`docs/research/hyperv-network-boot.md` section 1.2); a capture with no such class is a valid result and becomes a recorded negative.
+- `hv.fixtures` itself: the Generation 2 HTTP Boot fixture (owner decision D7). Generation 1 and Generation 2 PXE exist.
+- What rests on it or on better captures: `hv.arch-observed` (what Generation 2 sends for HTTP Boot), `tftp.firmware-quirks` (true TFTP requests, retransmit timing), the byte order of option 97, the HTTP Boot client of `srv.simclient`, and `hv.gen2.http`.
+- Whether Generation 2 sends `HTTPClient` at all is an open question (`docs/research/hyperv-network-boot.md` section 1.2); a capture with no such class is a valid result and becomes a recorded negative. Run 8 (2026-12-15) saw none (`ROADMAP.md` `hv.gen2.http`); it left no fixture.
