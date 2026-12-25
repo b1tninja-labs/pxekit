@@ -7,13 +7,15 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use pxekit_dhcp::pxe::Arch;
+use pxekit_dhcp::pxe::{Arch, BootItem, PxeVendorOptions};
+use pxekit_dhcp::v4::{Message, MessageType, Op, code};
 use pxekit_fixtures::{Provenance, parse};
 use pxeserve::config::{BootFile, Config, ConfigError, Mode, Ports, RawConfig};
 use pxeserve::limits::{Limits, SystemClock};
@@ -534,4 +536,154 @@ fn a_transcript_round_trips_through_the_fixture_format_as_synthetic() {
     )
     .unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
+}
+
+/// A scripted peer on loopback: it answers one DHCP message with whatever `build` makes of it.
+fn peer(build: impl FnOnce(&Message) -> Message + Send + 'static) -> SocketAddr {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let addr = socket.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let (n, from) = socket.recv_from(&mut buf).unwrap();
+        let reply = build(&Message::decode(&buf[..n]).unwrap());
+        socket.send_to(&reply.encode(576).unwrap(), from).unwrap();
+    });
+    addr
+}
+
+fn reply(request: &Message, kind: MessageType, class: &str) -> Message {
+    let mut m = Message::new(Op::Reply);
+    m.xid = request.xid;
+    m.options.set(code::MESSAGE_TYPE, [kind.to_u8()]);
+    m.options.set(code::VENDOR_CLASS, class.as_bytes());
+    m
+}
+
+/// Targets for a scripted peer; the listeners the flow under test never reaches are unused.
+fn scripted(dhcp: SocketAddr, proxy: SocketAddr, other: SocketAddr) -> Targets {
+    Targets {
+        dhcp,
+        proxy,
+        tftp: other,
+        http: other,
+    }
+}
+
+fn client(profile: Profile) -> SimClient {
+    SimClient::new(profile).unwrap().with_timeout(WAIT)
+}
+
+fn protocol_error<T: std::fmt::Debug>(result: Result<T, SimError>) -> String {
+    match result {
+        Err(SimError::Protocol(s)) => s,
+        other => panic!("expected a protocol error, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_offer_with_the_wrong_class_identifier_is_refused() {
+    let dhcp = peer(|d| reply(d, MessageType::Offer, "HTTPClient"));
+    let e = protocol_error(client(Profile::bios()).discover(dhcp));
+    assert!(e.contains("class identifier"), "{e}");
+}
+
+#[test]
+fn a_proxy_offer_that_assigns_an_address_is_refused() {
+    let dhcp = peer(|d| {
+        let mut o = reply(d, MessageType::Offer, "PXEClient");
+        o.yiaddr = Ipv4Addr::new(192, 0, 2, 9);
+        o
+    });
+    let e = protocol_error(client(Profile::bios()).discover(dhcp));
+    assert!(e.contains("must not assign an address"), "{e}");
+}
+
+#[test]
+fn a_reply_to_another_transaction_is_passed_over() {
+    let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    server.set_read_timeout(Some(WAIT)).unwrap();
+    let dhcp = server.local_addr().unwrap();
+    let peer = std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let (n, from) = server.recv_from(&mut buf).unwrap();
+        let discover = Message::decode(&buf[..n]).unwrap();
+        // Somebody else's reply first, then ours.
+        for flip in [1, 0] {
+            let mut offer = reply(&discover, MessageType::Offer, "PXEClient");
+            offer.xid ^= flip;
+            server.send_to(&offer.encode(576).unwrap(), from).unwrap();
+        }
+    });
+    let mut c = client(Profile::bios());
+    let offer = c.discover(dhcp).unwrap();
+    peer.join().unwrap();
+    assert_eq!(offer.xid, c.profile().xid);
+}
+
+#[test]
+fn an_ack_naming_another_next_server_is_refused() {
+    let dhcp = peer(|d| reply(d, MessageType::Offer, "PXEClient"));
+    let proxy = peer(|r| {
+        let mut a = reply(r, MessageType::Ack, "PXEClient");
+        a.siaddr = Ipv4Addr::new(192, 0, 2, 1);
+        a.options.set(code::BOOTFILE_NAME, b"boot.bin".as_slice());
+        a
+    });
+    let targets = scripted(dhcp, proxy, "127.0.0.1:9".parse().unwrap());
+    let e = protocol_error(client(Profile::bios()).boot(&targets));
+    assert!(e.contains("next server"), "{e}");
+}
+
+#[test]
+fn the_boot_item_the_offer_chose_is_the_one_requested() {
+    let item = BootItem { kind: 2, layer: 1 };
+    let dhcp = peer(move |d| {
+        let mut o = reply(d, MessageType::Offer, "PXEClient");
+        let v = PxeVendorOptions {
+            boot_item: Some(item),
+            ..PxeVendorOptions::default()
+        };
+        o.options.set(code::VENDOR_SPECIFIC, v.encode().unwrap());
+        o
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let proxy = peer(move |r| {
+        let v = r.options.get(code::VENDOR_SPECIFIC).unwrap();
+        tx.send(PxeVendorOptions::decode(v).unwrap().boot_item)
+            .unwrap();
+        reply(r, MessageType::Ack, "PXEClient")
+    });
+    let mut c = client(Profile::bios());
+    let offer = c.discover(dhcp).unwrap();
+    c.boot_server_request(proxy, &offer).unwrap();
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), Some(item));
+}
+
+/// An HTTP peer that reads one request and answers `response`.
+fn http_peer(response: &'static [u8]) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).unwrap();
+        stream.write_all(response).unwrap();
+    });
+    addr
+}
+
+#[test]
+fn a_url_in_the_file_field_and_a_lower_case_length_header_are_understood() {
+    let dhcp = peer(|d| {
+        let mut o = reply(d, MessageType::Offer, "HTTPClient");
+        o.file = b"http://127.0.0.1/x.efi".to_vec();
+        o
+    });
+    let http = http_peer(b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nabc");
+    let booted = client(Profile::uefi_http())
+        .boot(&scripted(dhcp, dhcp, http))
+        .unwrap();
+    assert_eq!(booted.boot_file, "http://127.0.0.1/x.efi");
+    assert_eq!(booted.bytes, b"abc");
 }

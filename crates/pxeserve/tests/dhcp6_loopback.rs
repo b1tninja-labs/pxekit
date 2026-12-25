@@ -170,6 +170,22 @@ impl Rig {
         self.client.send_to(bytes, self.target).unwrap();
     }
 
+    /// A reply that has to come. [`Self::recv`] gives up after [`QUIET`], which is for showing
+    /// that nothing is sent and is too short for a loaded machine.
+    fn reply(&self) -> Message {
+        let end = Instant::now() + WAIT;
+        loop {
+            if let Some(m) = self.recv() {
+                return m;
+            }
+            assert!(
+                Instant::now() < end,
+                "no reply; log: {:#?}",
+                self.log.lines()
+            );
+        }
+    }
+
     fn recv(&self) -> Option<Message> {
         let mut buf = vec![0u8; 70_000];
         let end = Instant::now() + WAIT;
@@ -227,7 +243,7 @@ fn information_request_gets_the_boot_file_url_per_architecture() {
             .encode()
             .unwrap(),
     );
-    let reply = r.recv().expect("a reply");
+    let reply = r.reply();
     assert_eq!(reply.msg_type, MessageType::Reply);
     assert_eq!(reply.xid, [1, 2, 3]);
     assert!(reply.server_id().is_some());
@@ -242,7 +258,7 @@ fn information_request_gets_the_boot_file_url_per_architecture() {
             .encode()
             .unwrap(),
     );
-    let reply = r.recv().expect("a reply");
+    let reply = r.reply();
     assert_eq!(
         url_of(&reply).as_deref(),
         Some("http://[::1]/boot/bootx64.efi")
@@ -268,7 +284,7 @@ fn no_url_unless_requested_or_for_an_unconfigured_architecture() {
     let Some(r) = rig(roomy()) else { return };
     // Boot options are only sent when the Option Request option asks for them.
     r.send(&info_request([1, 1, 1], &[7], &[]).encode().unwrap());
-    let reply = r.recv().expect("a reply");
+    let reply = r.reply();
     assert_eq!(url_of(&reply), None);
     // An architecture with no configured file gets a reply without a URL.
     r.send(
@@ -276,7 +292,7 @@ fn no_url_unless_requested_or_for_an_unconfigured_architecture() {
             .encode()
             .unwrap(),
     );
-    assert_eq!(url_of(&r.recv().expect("a reply")), None);
+    assert_eq!(url_of(&r.reply()), None);
 }
 
 #[test]
@@ -287,7 +303,7 @@ fn solicit_is_advertised_without_addresses() {
     m.set_oro(&[code::BOOTFILE_URL]);
     m.set_client_arch(&[Arch(7)]);
     r.send(&m.encode().unwrap());
-    let reply = r.recv().expect("an advertise");
+    let reply = r.reply();
     assert_eq!(reply.msg_type, MessageType::Advertise);
     assert!(url_of(&reply).is_some());
     assert_eq!(reply.ia_nas().len(), 0);
@@ -363,7 +379,7 @@ fn hostile_datagrams_are_dropped_and_logged_and_the_server_keeps_answering() {
     // Still alive.
     r.send(&good);
     assert_eq!(
-        url_of(&r.recv().expect("a reply after the barrage")).as_deref(),
+        url_of(&r.reply()).as_deref(),
         Some("tftp://[::1]/boot/bootx64.efi")
     );
 }
@@ -548,7 +564,10 @@ fn multicast_information_request_is_answered_only_when_the_group_is_joined() {
         server.notes()
     );
     assert!(!server.notes().iter().any(|n| n.contains("unicast only")));
-    let reply = ask_group(&server, &client, index).expect("a reply to the multicast request");
+    // Ask again if need be: one wait is QUIET, which a loaded machine can overrun.
+    let reply = (0..50)
+        .find_map(|_| ask_group(&server, &client, index))
+        .expect("a reply to the multicast request");
     assert_eq!(reply.msg_type, MessageType::Reply);
     assert_eq!(reply.xid, [0xab, 0xcd, 0xef]);
     assert_eq!(
@@ -614,7 +633,7 @@ fn link_local_bind_takes_its_scope_id_from_the_interface() {
         )
         .unwrap();
     let mut buf = vec![0u8; 2000];
-    let (n, _) = recv_within(&client, &mut buf, QUIET).expect("a unicast reply");
+    let (n, _) = recv_within(&client, &mut buf, WAIT).expect("a unicast reply");
     assert_eq!(
         Message::decode(&buf[..n]).unwrap().msg_type,
         MessageType::Reply
@@ -696,6 +715,6 @@ fn a_file_on_another_boot_server_is_not_offered_as_a_url_of_this_one() {
             .encode()
             .unwrap(),
     );
-    let reply = r.recv().expect("a reply");
+    let reply = r.reply();
     assert_eq!(url_of(&reply), None);
 }

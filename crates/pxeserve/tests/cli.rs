@@ -357,3 +357,33 @@ fn the_dhcp6_port_has_a_flag() {
         Some("5547")
     );
 }
+
+#[test]
+fn spaces_around_a_key_value_pair_are_trimmed() {
+    let a = run(&["--arch", " 7 = boot.bin "]);
+    assert_eq!(
+        a.overrides.arch,
+        vec![("7".to_owned(), "boot.bin".to_owned())]
+    );
+}
+
+#[test]
+fn single_use_options_and_flags_cannot_be_repeated() {
+    let again = |l: &[&str]| parse(args(l)).unwrap_err();
+    assert_eq!(
+        again(&["--quiet", "--quiet"]),
+        CliError::Repeated("--quiet".into())
+    );
+    assert_eq!(
+        again(&["--switch", "a", "--switch", "b"]),
+        CliError::Repeated("--switch".into())
+    );
+}
+
+#[test]
+fn a_lone_dash_is_an_argument_not_an_option() {
+    assert_eq!(
+        parse(args(&["-"])).unwrap_err(),
+        CliError::UnexpectedArgument("-".into())
+    );
+}

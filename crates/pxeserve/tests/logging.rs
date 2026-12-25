@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use pxeserve::logging::{
     DEFAULT_MAX_LINE, DROP_KINDS, Decision, Direction, HexCapture, LogPathError, MAX_CAPTURE_BYTES,
-    MIN_MAX_FILE_BYTES, ManualClock, PacketLog, Protocol, Record, format_mac,
-    reject_log_inside_root,
+    MEMORY_LINES, MIN_MAX_FILE_BYTES, MIN_MAX_LINE, ManualClock, PacketLog, Protocol, Record,
+    format_mac, reject_log_inside_root,
 };
 
 const T0: u64 = 1_709_210_096_789; // 2024-02-29T12:34:56.789Z
@@ -487,4 +487,63 @@ fn a_log_that_cannot_be_rotated_stops_with_a_notice() {
     assert_eq!(text.matches("log full").count(), 1);
     assert!(log.write_errors() > 0, "lost lines are counted");
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_tab_is_written_as_backslash_t() {
+    let (log, _) = mem(HexCapture::Off);
+    log.log(&Record::new(Protocol::Tftp, "a", Decision::Served, "x\ty"));
+    assert!(
+        log.lines()[0].ends_with("reason=\"x\\ty\""),
+        "{}",
+        log.lines()[0]
+    );
+}
+
+#[test]
+fn drops_are_kept_apart_by_hardware_address_and_the_summary_names_it() {
+    let (log, _) = mem(HexCapture::Off);
+    for _ in 0..3 {
+        log.log(&dropped("192.0.2.7:68", "junk").with_mac("aa"));
+    }
+    log.log(&dropped("192.0.2.7:68", "junk").with_mac("bb"));
+    assert_eq!(log.lines().len(), 2, "one line per hardware address");
+    log.flush_all();
+    let lines = log.lines();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[2].contains(" mac=\"aa\" "), "{}", lines[2]);
+    assert!(lines[2].ends_with("reason=\"2 more dropped: junk\""));
+}
+
+#[test]
+fn the_memory_sink_keeps_only_the_newest_lines() {
+    let (log, _) = mem(HexCapture::Off);
+    for n in 0..=u32::try_from(MEMORY_LINES).unwrap() {
+        served(&log, n);
+    }
+    let lines = log.lines();
+    assert_eq!(lines.len(), MEMORY_LINES);
+    assert!(lines[0].ends_with("reason=\"file 1\""), "{}", lines[0]);
+}
+
+#[test]
+fn a_line_cap_below_the_minimum_is_raised_to_it() {
+    let log = PacketLog::new(Arc::new(ManualClock::new(T0)), HexCapture::Off)
+        .with_max_line(1)
+        .with_memory();
+    let v = "v".repeat(200);
+    log.log(&Record::new(Protocol::Tftp, v.clone(), Decision::Served, v));
+    assert_eq!(log.lines()[0].len(), MIN_MAX_LINE);
+}
+
+#[test]
+fn a_clock_set_back_ends_the_drop_window() {
+    let (log, clock) = mem(HexCapture::Off);
+    log.log(&dropped("p", "junk"));
+    log.log(&dropped("p", "junk"));
+    clock.set(T0 - 3_600_000);
+    log.flush();
+    let lines = log.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].ends_with("reason=\"1 more dropped: junk\""));
 }

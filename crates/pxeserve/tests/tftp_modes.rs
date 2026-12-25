@@ -122,7 +122,8 @@ fn a_transfer_past_block_65535_wraps_and_arrives_whole() {
     let mut data = Vec::new();
     let mut block_zero_seen = false;
     let mut buf = [0u8; 600];
-    let end = Instant::now() + WAIT;
+    // Reset by every delivery: a loaded machine is slow, a stuck transfer delivers nothing.
+    let mut end = Instant::now() + WAIT;
     let outcome = 'transfer: loop {
         for action in pending.drain(..) {
             match action {
@@ -132,6 +133,7 @@ fn a_transfer_past_block_65535_wraps_and_arrives_whole() {
                 ClientAction::Deliver { offset, data: d } => {
                     assert_eq!(usize::try_from(offset).unwrap(), data.len(), "gap");
                     data.extend_from_slice(&d);
+                    end = Instant::now() + WAIT;
                 }
                 ClientAction::Finish(o) => break 'transfer o,
                 ClientAction::SetTimer(_) => {}
