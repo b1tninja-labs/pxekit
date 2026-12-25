@@ -152,7 +152,7 @@ impl Listener {
         let Ok(local) = listen.local_addr() else {
             return;
         };
-        let session_socket = match UdpSocket::bind(SocketAddr::new(local.ip(), 0)) {
+        let session_socket = match UdpSocket::bind(transfer_bind(local)) {
             Ok(s) => s,
             Err(e) => {
                 self.log(
@@ -191,6 +191,14 @@ impl Listener {
             );
         }
     }
+}
+
+/// Where a transfer's socket is bound: the listener's address on a port the system picks.
+fn transfer_bind(listen: SocketAddr) -> SocketAddr {
+    // Changing only the port keeps an IPv6 scope id.
+    let mut addr = listen;
+    addr.set_port(0);
+    addr
 }
 
 /// Marks a peer as having a running transfer; dropping it clears the mark.
@@ -562,5 +570,28 @@ fn inbound_summary(raw: &[u8], decoded: &Result<Packet, DecodeError>) -> String 
             [a, b, ..] => format!("malformed opcode={} ({e})", u16::from_be_bytes([*a, *b])),
             _ => format!("malformed ({e})"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddrV6};
+
+    use super::*;
+
+    #[test]
+    fn a_transfer_binds_the_listeners_address_on_a_new_port() {
+        let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 69));
+        assert_eq!(
+            transfer_bind(v4),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+        );
+        // A link-local address means nothing without its interface.
+        let ip = "fe80::1".parse().unwrap();
+        let listen = SocketAddr::V6(SocketAddrV6::new(ip, 69, 0, 7));
+        assert_eq!(
+            transfer_bind(listen),
+            SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 7))
+        );
     }
 }

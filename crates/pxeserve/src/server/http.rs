@@ -220,7 +220,7 @@ impl Connection {
         session.set_timeouts(self.timeouts());
         session.on_time(self.opened.elapsed());
         let mut tracker = Tracker::default();
-        let mut inbuf = vec![0u8; 16 * 1024];
+        let mut inbuf = vec![0u8; READ_LEN];
         let mut outbuf = vec![0u8; 64 * 1024];
         let end = loop {
             if self.shared.stopping() {
@@ -420,7 +420,10 @@ pub(super) struct Tracker {
 }
 
 const MAX_LINE: usize = 200;
-const MAX_QUEUED: usize = 64;
+/// One read of the connection. It also bounds [`Tracker`]'s queue: every complete request is
+/// answered before the next read, so at most one read's worth of request lines ever waits. The
+/// queue must not be capped lower, or responses lose their request and `HEAD` is not known.
+const READ_LEN: usize = 16 * 1024;
 const MAX_HEAD: usize = 4096;
 
 impl Tracker {
@@ -442,10 +445,8 @@ impl Tracker {
                 self.at_request_line = true;
             } else if self.at_request_line {
                 self.at_request_line = false;
-                if self.requests.len() < MAX_QUEUED {
-                    self.requests
-                        .push_back(String::from_utf8_lossy(&self.line).into_owned());
-                }
+                self.requests
+                    .push_back(String::from_utf8_lossy(&self.line).into_owned());
             }
             self.line.clear();
         }
@@ -468,6 +469,12 @@ impl Tracker {
             self.out_head.push(b);
             if self.out_head.len() > MAX_HEAD {
                 self.lost = true;
+                out.push((
+                    Decision::Dropped,
+                    "response head too long to follow: later requests on this connection are \
+                     not logged"
+                        .to_owned(),
+                ));
                 break;
             }
             if self.out_head.ends_with(b"\r\n\r\n") {
@@ -531,5 +538,14 @@ mod tests {
         let mut peer = Endless(0);
         linger(&mut peer, || true);
         assert_eq!(peer.0, 0);
+    }
+
+    #[test]
+    fn a_response_the_tracker_cannot_follow_is_reported_once() {
+        let mut tracker = Tracker::default();
+        let lines = tracker.output(&[b'a'; MAX_HEAD + 1]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].1.contains("not logged"), "{lines:?}");
+        assert_eq!(tracker.output(b"HTTP/1.1 200 OK\r\n\r\n").len(), 0);
     }
 }

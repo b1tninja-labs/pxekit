@@ -533,9 +533,10 @@ impl RateLimiter {
 
     /// Spend one token for `peer`; `false` means the packet should be dropped.
     pub fn allow(&self, peer: IpAddr) -> bool {
-        let now = self.clock.unix_millis();
         let cap = u64::from(self.burst) * MILLI;
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read under the lock, so that no caller carries an older time past a newer one.
+        let now = self.clock.monotonic_millis();
         table.next_seq += 1;
         let seq = table.next_seq;
         if !table.map.contains_key(&peer) && table.map.len() >= self.max_peers {
@@ -557,7 +558,9 @@ impl RateLimiter {
         // elapsed ms * tokens/s = thousandths of a token.
         let refill = elapsed.saturating_mul(u64::from(self.per_sec));
         bucket.tokens = bucket.tokens.saturating_add(refill).min(cap);
-        bucket.last_ms = now.max(bucket.last_ms);
+        // Also when the reading went back (a clock with only the wall time): refill goes on from
+        // here instead of waiting for the old time to come round.
+        bucket.last_ms = now;
         bucket.seq = seq;
         if bucket.tokens >= MILLI {
             bucket.tokens -= MILLI;

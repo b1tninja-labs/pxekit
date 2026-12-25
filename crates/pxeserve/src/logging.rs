@@ -51,8 +51,8 @@ use std::io::{BufWriter, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Longest sanitised field value, in output characters.
 pub const FIELD_MAX: usize = 160;
@@ -79,6 +79,12 @@ pub const DROP_KINDS: usize = 256;
 pub trait Clock: Send + Sync {
     /// Milliseconds since the Unix epoch.
     fn unix_millis(&self) -> u64;
+
+    /// Milliseconds since an arbitrary origin, for measuring elapsed time: a correction of the
+    /// time of day must not move it. The default is the wall reading, which is all a closure has.
+    fn monotonic_millis(&self) -> u64 {
+        self.unix_millis()
+    }
 }
 
 impl<F: Fn() -> u64 + Send + Sync> Clock for F {
@@ -97,33 +103,51 @@ impl Clock for SystemClock {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     }
+
+    fn monotonic_millis(&self) -> u64 {
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        u64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
 }
 
-/// A clock that only moves when told to; for tests and simulation.
+/// A clock that only moves when told to; for tests and simulation. [`ManualClock::advance`] is
+/// time passing; [`ManualClock::set`] is a correction of the time of day, which leaves the
+/// monotonic reading alone.
 #[derive(Debug, Default)]
-pub struct ManualClock(AtomicU64);
+pub struct ManualClock {
+    wall: AtomicU64,
+    elapsed: AtomicU64,
+}
 
 impl ManualClock {
     /// A clock reading `ms` milliseconds since the epoch.
     #[must_use]
     pub fn new(ms: u64) -> Self {
-        Self(AtomicU64::new(ms))
+        Self {
+            wall: AtomicU64::new(ms),
+            elapsed: AtomicU64::new(0),
+        }
     }
 
-    /// Set the reading.
+    /// Set the wall reading, forwards or backwards; no time passes.
     pub fn set(&self, ms: u64) {
-        self.0.store(ms, Ordering::SeqCst);
+        self.wall.store(ms, Ordering::SeqCst);
     }
 
     /// Move the reading forward.
     pub fn advance(&self, ms: u64) {
-        self.0.fetch_add(ms, Ordering::SeqCst);
+        self.wall.fetch_add(ms, Ordering::SeqCst);
+        self.elapsed.fetch_add(ms, Ordering::SeqCst);
     }
 }
 
 impl Clock for ManualClock {
     fn unix_millis(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.wall.load(Ordering::SeqCst)
+    }
+
+    fn monotonic_millis(&self) -> u64 {
+        self.elapsed.load(Ordering::SeqCst)
     }
 }
 
