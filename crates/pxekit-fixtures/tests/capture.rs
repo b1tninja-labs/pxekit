@@ -352,3 +352,46 @@ fn a_short_snap_length_in_classic_pcap_is_refused_too() {
         ConvertError::SnapLengthTruncated
     );
 }
+
+#[test]
+fn a_record_claiming_more_than_was_captured_is_skipped() {
+    let good = frame(
+        BCAST,
+        CLIENT,
+        false,
+        17,
+        ([0; 4], 68),
+        ([255; 4], 67),
+        b"ok",
+        0,
+    );
+    // IPv4 total length (frame offset 16) and UDP length (offset 38), each past the bytes held.
+    for at in [16, 38] {
+        let mut long = good.clone();
+        long[at..at + 2].copy_from_slice(&300u16.to_be_bytes());
+        let (fx, report) =
+            from_capture(&pcap(&[(1, 0, long), (2, 0, good.clone())]), &opts()).unwrap();
+        assert_eq!(fx.packets.len(), 1, "length at {at}");
+        assert_eq!(report.skipped, 1, "length at {at}");
+    }
+}
+
+#[test]
+fn a_clock_step_backwards_keeps_capture_order() {
+    let f = |b: &[u8]| frame(BCAST, CLIENT, false, 17, ([0; 4], 68), ([255; 4], 67), b, 0);
+    let cap = pcap(&[(10, 0, f(b"a")), (11, 0, f(b"b")), (9, 0, f(b"c"))]);
+    let (fx, _) = from_capture(&cap, &opts()).unwrap();
+    let got: Vec<_> = fx
+        .packets
+        .iter()
+        .map(|p| (p.data.as_slice(), p.time_us))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (&b"a"[..], 0),
+            (&b"b"[..], 1_000_000),
+            (&b"c"[..], 1_000_000)
+        ]
+    );
+}

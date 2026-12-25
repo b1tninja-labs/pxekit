@@ -782,3 +782,107 @@ fn a_log_file_that_links_into_the_root_is_refused() {
     let _ = fs::remove_dir(&link).or_else(|_| fs::remove_file(&link));
     assert!(matches!(e, ConfigError::LogInsideRoot { .. }), "{e}");
 }
+
+#[test]
+fn boot_urls_are_held_to_the_check_the_server_makes_at_start() {
+    let t = Tree::new();
+    for bad in [
+        "http://10.0.0.1/a[1].efi",
+        "http://10.0.0.1/a#f",
+        "http://u@10.0.0.1/x",
+        "http://10.0.0.1:99999/x",
+        "http://10.0.0.1/bo\u{f6}t.efi",
+        "http://@",
+        "http://#",
+        "http://?",
+        "http://]",
+        "http://\u{e9}",
+    ] {
+        let e = err_of(&t.raw(&format!("[http_boot]\n16 = {bad}\n")));
+        assert!(msg(&e).contains("http_boot.16"), "{bad}: {e}");
+        let e = err_of(&t.raw(&format!("ipxe_script_url = {bad}\n")));
+        assert!(msg(&e).contains("ipxe_script_url"), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn boot_urls_with_a_host_name_are_rejected() {
+    let t = Tree::new();
+    for bad in ["http://boot.lab/x.efi", "http://01.2.3.4/x.efi"] {
+        for extra in [
+            format!("[http_boot]\n16 = {bad}\n"),
+            format!("ipxe_script_url = {bad}\n"),
+        ] {
+            let e = err_of(&t.raw(&extra));
+            assert!(msg(&e).contains("IP address"), "{extra}: {e}");
+        }
+    }
+    let ok = t.raw("[http_boot]\n16 = http://[fd00::1]:8080/x.efi\n");
+    assert!(ok.validate().is_ok());
+}
+
+#[test]
+fn a_utf8_byte_order_mark_is_ignored() {
+    for text in ["\u{feff}root = x\n", "\u{feff}# comment\nroot = x\n"] {
+        let raw = RawConfig::parse(text, "test").unwrap();
+        assert_eq!(raw.root.as_deref(), Some("x"), "{text:?}");
+    }
+}
+
+#[test]
+fn the_v4_mapped_wildcard_needs_allow_wildcard() {
+    let t = Tree::new();
+    let e = err_of(&t.raw("bind = ::ffff:0.0.0.0\n"));
+    assert!(matches!(e, ConfigError::WildcardNotAllowed { .. }), "{e}");
+}
+
+#[test]
+fn an_override_replaces_the_same_number_however_it_is_spelled() {
+    let t = Tree::new();
+    let mut file = t.raw("[arch]\n7 = pxelinux.0\n[http_boot]\n16 = http://10.0.0.1/a\n");
+    file.merge(RawConfig {
+        arch: vec![("07".to_owned(), "boot/bootx64.efi".to_owned())],
+        http_boot: vec![("016".to_owned(), "http://10.0.0.1/b".to_owned())],
+        ..RawConfig::default()
+    });
+    let c = file.validate().unwrap();
+    assert_eq!(c.boot_files[&7].name, "boot/bootx64.efi");
+    assert_eq!(c.http_boot_urls[&16], "http://10.0.0.1/b");
+
+    // One source naming a number twice is still a duplicate.
+    let mut file = t.raw("[arch]\n7 = pxelinux.0\n");
+    file.merge(RawConfig {
+        arch: vec![
+            ("7".to_owned(), "pxelinux.0".to_owned()),
+            ("07".to_owned(), "pxelinux.0".to_owned()),
+        ],
+        ..RawConfig::default()
+    });
+    assert!(matches!(err_of(&file), ConfigError::DuplicateKey { .. }));
+}
+
+#[test]
+fn file_names_the_tftp_server_refuses_are_rejected() {
+    let t = Tree::new();
+    for (extra, key) in [
+        ("[arch]\n7 = boot/./bootx64.efi\n", "arch.7"),
+        ("[arch]\n7 = boot//bootx64.efi\n", "arch.7"),
+        ("ipxe_script = pxelinux.0/\n", "ipxe_script"),
+        ("bootp_file = boot//bootx64.efi\n", "bootp_file"),
+    ] {
+        let e = err_of(&t.raw(extra));
+        assert!(
+            matches!(&e, ConfigError::InvalidValue { key: k, .. } if k == key),
+            "{extra}: {e}"
+        );
+    }
+}
+
+/// The server puts `/` on the wire for a `\`, so a Windows spelling stays valid.
+#[cfg(windows)]
+#[test]
+fn a_backslash_separator_is_still_accepted() {
+    let t = Tree::new();
+    let extra = "ipxe_script = boot\\bootx64.efi\n[arch]\n7 = boot\\bootx64.efi\n";
+    assert!(t.raw(extra).validate().is_ok());
+}

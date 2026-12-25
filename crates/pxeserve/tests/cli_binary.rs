@@ -1170,3 +1170,22 @@ fn the_log_size_limit_reaches_the_log_file() {
     assert_eq!(code, 0);
     assert!(fs::metadata(&log).unwrap().len() < 1 << 20);
 }
+
+#[test]
+fn a_closed_standard_error_pipe_does_not_stop_the_server() {
+    let dir = Dir::new("root");
+    let ports = Ports::free();
+    let mut p = Proc::spawn(&base(&dir, &ports), &[]);
+    assert_eq!(p.next_event().get("event").str(), "ready");
+    drop(p.child.stderr.take());
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // Each datagram gets a decision line, which is echoed to standard error.
+    for _ in 0..5 {
+        sock.send_to(b"junk", ("127.0.0.1", ports.dhcp)).unwrap();
+        thread::sleep(Duration::from_millis(300));
+    }
+    assert!(p.child.try_wait().unwrap().is_none(), "the server exited");
+    p.quit();
+    let status = p.child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+}

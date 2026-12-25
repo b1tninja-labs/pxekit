@@ -777,7 +777,9 @@ impl SimClient {
         let mut head: Option<(usize, usize)> = None; // (head length, content length)
         loop {
             if let Some((head_len, content_len)) = head {
-                if raw.len() >= head_len + content_len {
+                // Subtract rather than add: the announced length can be anything up to
+                // `usize::MAX`.
+                if raw.len() - head_len >= content_len {
                     let body = raw[head_len..head_len + content_len].to_vec();
                     return Ok((body, content_len));
                 }
@@ -896,6 +898,22 @@ mod tests {
             Err(SimError::HttpStatus(404))
         ));
         assert!(parse_head(b"HTTP/1.1 200 OK", 1).is_err());
+    }
+
+    #[test]
+    fn a_huge_content_length_is_an_error_not_a_panic() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let answer = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0u8; 1024]);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\nx", usize::MAX);
+            s.write_all(head.as_bytes()).unwrap();
+        });
+        let mut client = SimClient::uefi_http().unwrap();
+        let got = client.http_get(server, "http://127.0.0.1/x");
+        answer.join().unwrap();
+        assert!(matches!(got, Err(SimError::Protocol(_))), "{got:?}");
     }
 
     #[test]

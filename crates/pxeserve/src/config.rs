@@ -51,6 +51,9 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 
+use pxekit_dhcp::uri::{BootUri, UriError};
+use tftpkit::sandbox::validate_name;
+
 /// The exact acknowledgement text `--i-am-the-only-dhcp-server` must carry for full DHCP mode.
 pub const DHCP_ACK_TEXT: &str = "no-other-dhcp-server-on-this-switch";
 
@@ -381,6 +384,11 @@ fn once(slot: &mut Option<String>, key: &str, value: &str) -> Result<(), ConfigE
     Ok(())
 }
 
+/// Whether two table keys name the same entry: architecture numbers compare as numbers.
+fn same_key(a: &str, b: &str) -> bool {
+    a == b || matches!((a.parse::<u16>(), b.parse::<u16>()), (Ok(x), Ok(y)) if x == y)
+}
+
 fn push_unique(
     list: &mut Vec<(String, String)>,
     section: &str,
@@ -405,6 +413,8 @@ impl RawConfig {
     pub fn parse(text: &str, source: &str) -> Result<Self, ConfigError> {
         let mut raw = Self::default();
         let mut section = String::new();
+        // Windows editors may save a UTF-8 byte order mark; it is not part of the first line.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for (index, line) in text.lines().enumerate() {
             let line_no = index + 1;
             let syntax = |reason: &str| ConfigError::Syntax {
@@ -537,9 +547,14 @@ impl RawConfig {
             (&mut self.http_boot, other.http_boot),
             (&mut self.limits, other.limits),
         ] {
+            // Each entry of `mine` is replaced at most once, so `other` naming one number
+            // twice is still a duplicate for `validate` to report.
+            let mut open: Vec<bool> = vec![true; mine.len()];
             for (k, v) in theirs {
-                if let Some(slot) = mine.iter_mut().find(|(key, _)| *key == k) {
-                    slot.1 = v;
+                let found = (0..open.len()).find(|&i| open[i] && same_key(&mine[i].0, &k));
+                if let Some(i) = found {
+                    mine[i].1 = v;
+                    open[i] = false;
                 } else {
                     mine.push((k, v));
                 }
@@ -635,7 +650,7 @@ impl RawConfig {
                         value: text.clone(),
                         reason: format!("{e} (an interface IP address is required, not a name)"),
                     })?;
-            if addr.is_unspecified() && !allow_wildcard {
+            if addr.to_canonical().is_unspecified() && !allow_wildcard {
                 return Err(ConfigError::WildcardNotAllowed {
                     key: "bind".to_owned(),
                     addr,
@@ -826,7 +841,7 @@ impl RawConfig {
                         ));
                     }
                 }
-                if binds.iter().any(IpAddr::is_unspecified) {
+                if binds.iter().any(|b| b.to_canonical().is_unspecified()) {
                     return Err(guard(
                         "bind",
                         "full DHCP mode must not use a wildcard address; name the interface address"
@@ -959,6 +974,7 @@ impl RawConfig {
                 path: name.clone(),
             });
         }
+        check_tftp_name(&key, name)?;
         if name.len() > 127 {
             return Err(invalid(
                 "bootp_file",
@@ -1006,6 +1022,9 @@ impl RawConfig {
             let elsewhere = boot_servers
                 .get(&arch)
                 .is_some_and(|server| !binds.contains(&IpAddr::V4(*server)));
+            if !elsewhere {
+                check_tftp_name(&key, name)?;
+            }
             if !elsewhere && !path.is_file() {
                 return Err(ConfigError::PathMissing {
                     key,
@@ -1039,6 +1058,7 @@ impl RawConfig {
                 path: name.clone(),
             });
         }
+        check_tftp_name(&key, name)?;
         let path = root.join(rel);
         if !path.is_file() {
             return Err(ConfigError::PathMissing {
@@ -1061,26 +1081,27 @@ impl RawConfig {
         Ok(Some(url.clone()))
     }
 
+    /// A boot URL must pass the check the DHCP server makes at start, and its host must be an IP
+    /// address: no name server is configured, so the server would never offer a URL with a name.
     fn check_http_url(key: &str, url: &str) -> Result<(), ConfigError> {
-        let bad = |reason: &str| ConfigError::InvalidValue {
+        let bad = |reason: String| ConfigError::InvalidValue {
             key: key.to_owned(),
             value: url.to_owned(),
-            reason: reason.to_owned(),
+            reason,
         };
-        let lower = url.to_ascii_lowercase();
-        if lower.starts_with("https://") {
-            return Err(bad("HTTPS is not supported; use an http:// URL"));
-        }
-        let Some(rest) = lower.strip_prefix("http://") else {
-            return Err(bad("expected an http:// URL"));
-        };
-        let host = rest.split('/').next().unwrap_or_default();
-        if host.is_empty() || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
-            return Err(bad(
-                "expected http://host/path with no spaces or control characters",
-            ));
-        }
-        Ok(())
+        let uri = BootUri::http_boot_long(url).map_err(|e| {
+            bad(match e {
+                UriError::HttpsRefused => "HTTPS is not supported; use an http:// URL".to_owned(),
+                e => format!("expected http://address/path: {e}"),
+            })
+        })?;
+        uri.require_ip_literal().map_err(|_| {
+            bad(
+                "the host must be an IP address, not a name: no name server is configured, so \
+                 a client could not resolve it"
+                    .to_owned(),
+            )
+        })
     }
 
     fn validate_http_urls(&self) -> Result<BTreeMap<u16, String>, ConfigError> {
@@ -1091,24 +1112,7 @@ impl RawConfig {
             if out.contains_key(&arch) {
                 return Err(ConfigError::DuplicateKey { key });
             }
-            let bad = |reason: &str| ConfigError::InvalidValue {
-                key: key.clone(),
-                value: url.clone(),
-                reason: reason.to_owned(),
-            };
-            let lower = url.to_ascii_lowercase();
-            if lower.starts_with("https://") {
-                return Err(bad("HTTPS is not supported; use an http:// URL"));
-            }
-            let Some(rest) = lower.strip_prefix("http://") else {
-                return Err(bad("expected an http:// URL"));
-            };
-            let host = rest.split('/').next().unwrap_or_default();
-            if host.is_empty() || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
-                return Err(bad(
-                    "expected http://host/path with no spaces or control characters",
-                ));
-            }
+            Self::check_http_url(&key, url)?;
             out.insert(arch, url.clone());
         }
         Ok(out)
@@ -1118,6 +1122,18 @@ impl RawConfig {
 /// Whether `addr` can be one peer: not unspecified, not a group, not the limited broadcast.
 fn unicast(addr: IpAddr) -> bool {
     !(addr.is_unspecified() || addr.is_multicast() || addr == IpAddr::V4(Ipv4Addr::BROADCAST))
+}
+
+/// Refuse a name the TFTP server would refuse when a client asks for it. It goes on the wire with
+/// `/` separators, and 255 is the server's default name limit.
+fn check_tftp_name(key: &str, name: &str) -> Result<(), ConfigError> {
+    validate_name(&name.replace('\\', "/"), 255)
+        .map(drop)
+        .map_err(|e| ConfigError::InvalidValue {
+            key: key.to_owned(),
+            value: name.to_owned(),
+            reason: format!("the TFTP server would refuse this name: {e}"),
+        })
 }
 
 /// Whether `name` is a relative path that stays inside the directory it is joined to.

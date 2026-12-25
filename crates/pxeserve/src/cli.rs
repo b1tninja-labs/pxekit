@@ -141,7 +141,7 @@ diagnostics:
 
 ports:
   --dhcp-port N (67)  --dhcp-client-port N (68)  --tftp-port N (69)
-  --proxy-port N (4011)  --http-port N (80, TCP)
+  --proxy-port N (4011)  --http-port N (80, TCP)  --dhcp6-port N (547)
 
 other:
   --config FILE                 read key = value settings from FILE; flags override it
@@ -158,7 +158,7 @@ docs/hyperward-contract.md. exit codes: 0 clean stop, 1 forced exit (second stop
     )
 }
 
-const VALUE_OPTIONS: [&str; 19] = [
+const VALUE_OPTIONS: [&str; 20] = [
     "config",
     "bind",
     "relay",
@@ -178,6 +178,7 @@ const VALUE_OPTIONS: [&str; 19] = [
     "tftp-port",
     "proxy-port",
     "http-port",
+    "dhcp6-port",
 ];
 
 /// Parse the arguments after the program name.
@@ -336,6 +337,7 @@ fn apply(inv: &mut Invocation, name: &str, option: &str, value: String) -> Resul
         "tftp-port" => port(inv, option, "tftp", value),
         "proxy-port" => port(inv, option, "proxy", value),
         "http-port" => port(inv, option, "http", value),
+        "dhcp6-port" => port(inv, option, "dhcp6", value),
         _ => Err(CliError::UnknownOption(option.to_owned())),
     }
 }

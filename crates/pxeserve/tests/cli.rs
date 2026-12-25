@@ -348,3 +348,12 @@ fn diagnostic_flags() {
     assert_eq!(file.log_packets.as_deref(), Some("true"));
     assert_eq!(file.pxe_vendor_option.as_deref(), Some("true"));
 }
+
+#[test]
+fn the_dhcp6_port_has_a_flag() {
+    let a = run(&["--dhcp6-port", "5547"]);
+    assert_eq!(
+        a.overrides.ports.get("dhcp6").map(String::as_str),
+        Some("5547")
+    );
+}
