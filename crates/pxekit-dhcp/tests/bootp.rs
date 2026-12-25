@@ -282,3 +282,33 @@ fn every_prefix_and_bit_flip_of_a_bootp_request_is_safe() {
         }
     }
 }
+
+#[test]
+fn a_vendor_extension_is_sized_with_its_code_and_length_octets() {
+    // 53 octets are left after the mask: 13 routers need 54, 12 need 50.
+    for (routers, fits) in [(12, true), (13, false)] {
+        let mut p = pool(100, 101);
+        p.routers = vec![SERVER_IP; routers];
+        p.dns = Vec::new();
+        let mut s = Server::new(pxekit_dhcp::v4::ServerConfig {
+            server_ip: SERVER_IP,
+            next_server: SERVER_IP,
+            mode: pxekit_dhcp::v4::Mode::Full(p),
+            boot: boot_table(),
+            max_reply_len: 1472,
+        })
+        .unwrap()
+        .with_bootp(bootp(true))
+        .unwrap();
+        let (_, r) = only(send(&mut s, &request(1)));
+        assert_eq!(r.options.contains(code::ROUTER), fits, "{routers} routers");
+    }
+}
+
+#[test]
+fn a_bootp_client_without_a_hardware_address_is_given_no_address() {
+    let mut s = server(true);
+    let mut m = request(1);
+    m.hlen = 0;
+    assert!(send(&mut s, &m).is_empty());
+}

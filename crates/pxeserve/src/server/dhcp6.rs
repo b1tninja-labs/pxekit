@@ -411,6 +411,42 @@ mod tests {
     }
 
     #[test]
+    fn a_request_from_source_port_0_is_not_answered() {
+        use crate::limits::{Limits, SystemClock};
+        use crate::logging::PacketLog;
+
+        let log = Arc::new(PacketLog::new(Arc::new(SystemClock), HexCapture::Off).with_memory());
+        let config = crate::config::RawConfig::parse(
+            &format!("bind = ::1\nroot = {}\n", std::env::temp_dir().display()),
+            "t",
+        )
+        .unwrap()
+        .validate()
+        .unwrap();
+        let limits = Limits::default();
+        let r = Responder::new(
+            Shared::new(Arc::clone(&log), limits.clone()),
+            UdpSocket::bind("[::1]:0").unwrap(),
+            Ipv6Addr::LOCALHOST,
+            &config,
+            (546, 547),
+            Arc::new(RateLimiter::from_limits(Arc::new(SystemClock), &limits)),
+        )
+        .unwrap();
+        r.datagram(
+            &[11, 1, 2, 3],
+            SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+        );
+        let lines = log.lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("source address cannot be answered")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn paths_are_percent_encoded_but_slashes_stay() {
         assert_eq!(encode_path("boot/a b#c.efi"), "boot/a%20b%23c.efi");
     }

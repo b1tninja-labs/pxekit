@@ -990,3 +990,24 @@ fn over_long_boot_file_name_goes_to_option_67_and_is_not_truncated() {
     assert_eq!(o.file, b"snp.efi");
     assert_eq!(text(&o, code::BOOTFILE_NAME).as_deref(), Some("snp.efi"));
 }
+
+#[test]
+fn a_boot_file_name_over_127_octets_goes_in_option_67_only() {
+    for (len, in_file) in [(127usize, true), (128, false)] {
+        let name = "a".repeat(len);
+        let mut boot = boot_table();
+        boot.rules[0].tftp_file = Some(name.clone());
+        let mut s = Server::new(ServerConfig {
+            server_ip: SERVER_IP,
+            next_server: SERVER_IP,
+            mode: Mode::Full(pool(100, 110)),
+            boot,
+            max_reply_len: 1472,
+        })
+        .unwrap();
+        let (_, o) = only(send(&mut s, &pxe_client(MessageType::Discover, 1, 0)));
+        assert_eq!(text(&o, code::BOOTFILE_NAME), Some(name.clone()), "{len}");
+        let want: &[u8] = if in_file { name.as_bytes() } else { b"" };
+        assert_eq!(o.file, want, "{len}");
+    }
+}

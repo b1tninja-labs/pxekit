@@ -117,3 +117,15 @@ fn boot_url_name_length_limit_is_inclusive() {
         BootUrlError::BadName
     );
 }
+
+#[test]
+fn the_whole_link_local_prefix_fe80_10_is_refused() {
+    for h in ["fe80:1::1", "fe90::1", "febf::1"] {
+        assert_eq!(
+            boot_url(&BootHost::V6(h.parse().unwrap()), 80, "a"),
+            Err(BootUrlError::UnusableHost),
+            "{h}"
+        );
+    }
+    assert!(boot_url(&BootHost::V6("fec0::1".parse().unwrap()), 80, "a").is_ok());
+}

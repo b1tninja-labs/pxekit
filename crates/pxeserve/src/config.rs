@@ -1030,7 +1030,7 @@ impl RawConfig {
         };
         let key = "ipxe_script".to_owned();
         let rel = Path::new(name);
-        let clean = !name.contains(' ')
+        let clean = !name.contains('\0')
             && !rel.has_root()
             && rel.components().all(|c| matches!(c, Component::Normal(_)));
         if !clean {

@@ -744,3 +744,41 @@ fn pxe_vendor_option_is_for_full_dhcp_only() {
             .pxe_vendor_option
     );
 }
+
+#[test]
+fn a_name_with_a_nul_is_not_a_path_inside_the_root() {
+    let t = Tree::new();
+    // A file held by another boot server is not looked for on disk, so only this check is left.
+    let mut raw = t.raw("[arch]\n7 = x\n[boot_server]\n7 = 10.9.9.9\n");
+    raw.arch
+        .iter_mut()
+        .for_each(|(_, name)| *name = "a\0b".to_owned());
+    let e = err_of(&raw);
+    assert!(matches!(e, ConfigError::PathEscapesRoot { .. }), "{e}");
+    let mut raw = t.raw("");
+    raw.ipxe_script = Some("a\0b".to_owned());
+    let e = err_of(&raw);
+    assert!(matches!(e, ConfigError::PathEscapesRoot { .. }), "{e}");
+}
+
+#[test]
+fn a_log_file_that_links_into_the_root_is_refused() {
+    let t = Tree::new();
+    let link = t.logs().join("link.log");
+    // A junction needs no privilege on Windows, where a symbolic link to a file does.
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &t.root().join("boot")])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(t.root().join("boot"), &link).unwrap();
+    let e = err_of(&t.raw(&format!("log_file = {}\n", link.display())));
+    // The tree is removed by walking it: take the link out first.
+    let _ = fs::remove_dir(&link).or_else(|_| fs::remove_file(&link));
+    assert!(matches!(e, ConfigError::LogInsideRoot { .. }), "{e}");
+}

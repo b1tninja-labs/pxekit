@@ -28,6 +28,10 @@ struct Rig {
 
 impl Rig {
     fn new(hex: HexCapture, file: &[u8]) -> Self {
+        Self::with_limits(hex, file, Limits::default())
+    }
+
+    fn with_limits(hex: HexCapture, file: &[u8], limits: Limits) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().join(format!("pxeserve-tin-{}-{n}", std::process::id()));
         fs::create_dir_all(&base).unwrap();
@@ -62,8 +66,7 @@ impl Rig {
             limits: Vec::new(),
         };
         let log = Arc::new(PacketLog::new(Arc::new(SystemClock), hex).with_memory());
-        let server =
-            Server::start(&config, Arc::clone(&log), Limits::default()).expect("server starts");
+        let server = Server::start(&config, Arc::clone(&log), limits).expect("server starts");
         Self { server, log, base }
     }
 
@@ -287,5 +290,54 @@ fn without_the_flag_no_inbound_tftp_packet_line_is_written() {
     assert!(
         !lines.iter().any(|l| l.contains("kind=packet")),
         "{lines:#?}"
+    );
+}
+
+#[test]
+fn a_datagram_over_the_request_limit_is_dropped_as_oversize() {
+    let rig = Rig::new(HexCapture::Off, &[1u8; 100]);
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.send_to(&[0u8; 600], rig.server.addrs().tftp[0])
+        .unwrap();
+    rig.wait_for("oversize datagram (600 bytes)");
+}
+
+#[test]
+fn only_the_first_64_other_datagrams_of_a_transfer_are_logged() {
+    let rig = Rig::new(HexCapture::On, &[1u8; 100]);
+    let (sock, _oack, from) = rig.send_request(&rrq("boot.bin", &[("blksize", "512")]));
+    let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..70 {
+        stranger.send_to(&[0, 4, 0], from).unwrap();
+        // The answer shows the datagram was taken, so none is lost to a full buffer.
+        let _ = recv(&stranger);
+    }
+    sock.send_to(&ack(0), from).unwrap();
+    let _ = recv(&sock);
+    sock.send_to(&ack(1), from).unwrap();
+    rig.wait_for("other datagrams suppressed 6 more");
+}
+
+#[test]
+fn a_stranger_cannot_keep_an_idle_transfer_alive() {
+    let rig = Rig::with_limits(
+        HexCapture::Off,
+        &[1u8; 100],
+        Limits::default().with_idle_timeout(Duration::from_millis(1500)),
+    );
+    let (sock, _oack, from) = rig.send_request(&rrq("boot.bin", &[("blksize", "8")]));
+    sock.send_to(&ack(0), from).unwrap();
+    let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..20 {
+        let _ = stranger.send_to(&ack(1), from);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        rig.log
+            .lines()
+            .iter()
+            .any(|l| l.contains("cancelled: idle timeout")),
+        "{:#?}",
+        rig.log.lines()
     );
 }
