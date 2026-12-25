@@ -304,16 +304,23 @@ fn a_datagram_over_the_request_limit_is_dropped_as_oversize() {
 
 #[test]
 fn only_the_first_64_other_datagrams_of_a_transfer_are_logged() {
-    let rig = Rig::new(HexCapture::On, &[1u8; 100]);
-    let (sock, _oack, from) = rig.send_request(&rrq("boot.bin", &[("blksize", "512")]));
+    // The transfer has to outlast 70 round trips on a loaded machine: a peer that has acknowledged
+    // nothing is dropped after two sends, so acknowledge first, and keep every timeout long.
+    let rig = Rig::with_limits(
+        HexCapture::On,
+        &[1u8; 100],
+        Limits::default().with_idle_timeout(Duration::from_secs(300)),
+    );
+    let opts = [("blksize", "512"), ("timeout", "60")];
+    let (sock, _oack, from) = rig.send_request(&rrq("boot.bin", &opts));
+    sock.send_to(&ack(0), from).unwrap();
+    let _ = recv(&sock);
     let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
     for _ in 0..70 {
         stranger.send_to(&[0, 4, 0], from).unwrap();
         // The answer shows the datagram was taken, so none is lost to a full buffer.
         let _ = recv(&stranger);
     }
-    sock.send_to(&ack(0), from).unwrap();
-    let _ = recv(&sock);
     sock.send_to(&ack(1), from).unwrap();
     rig.wait_for("other datagrams suppressed 6 more");
 }
