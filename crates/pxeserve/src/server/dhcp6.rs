@@ -15,6 +15,10 @@
 //! (`UdpSocket::join_multicast_v6`), so the responder joins it when the configuration names one
 //! (`interface`, [`crate::config::Config::interface`]) and hears unicast datagrams only when it
 //! does not. Guessing an index would join the wrong link, so nothing is guessed.
+//!
+//! Windows delivers the group's datagrams to the unicast socket that joined it. Linux does not, so
+//! other than on Windows a second socket is bound to the group on the interface. It only receives:
+//! the same checks and rate buckets apply, and replies leave by the unicast socket.
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
@@ -70,10 +74,40 @@ pub(super) fn join_group(socket: &UdpSocket, index: u32) -> io::Result<()> {
             io::Error::new(
                 e.kind(),
                 format!(
-                    "DHCPv6: cannot join {ALL_RELAY_AGENTS_AND_SERVERS} on interface index                      {index} (key `interface`): {e}; list indexes with                      `Get-NetAdapter | Select Name,ifIndex`"
+                    "DHCPv6: cannot join {ALL_RELAY_AGENTS_AND_SERVERS} on interface index                      {index} (key `interface`): {e}; list indexes with `{}`",
+                    if cfg!(windows) {
+                        "Get-NetAdapter | Select Name,ifIndex"
+                    } else {
+                        "ip link"
+                    }
                 ),
             )
         })
+}
+
+/// A socket bound to [`ALL_RELAY_AGENTS_AND_SERVERS`] on interface `index`, for systems that do
+/// not give a socket bound to a unicast address the group's datagrams.
+pub(super) fn bind_group(port: u16, index: u32) -> io::Result<UdpSocket> {
+    let group = SocketAddrV6::new(ALL_RELAY_AGENTS_AND_SERVERS, port, 0, index);
+    UdpSocket::bind(group)
+        .and_then(|s| join_group(&s, index).map(|()| s))
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "DHCPv6: cannot listen on {ALL_RELAY_AGENTS_AND_SERVERS} port {port} on \
+                     interface index {index} (key `interface`): {e}"
+                ),
+            )
+        })
+}
+
+/// Startup note: which bind address answers the group, where a group socket is used.
+pub(super) fn answers_group_note(ip: Ipv6Addr, port: u16, index: u32) -> String {
+    format!(
+        "DHCPv6 requests to {ALL_RELAY_AGENTS_AND_SERVERS} port {port} on interface index \
+         {index} are answered from {ip}"
+    )
 }
 
 /// Startup note: the group was joined.
@@ -148,6 +182,8 @@ pub(super) fn boot_table(config: &Config, server: Ipv6Addr) -> V6BootTable {
 pub(super) struct Responder {
     shared: Arc<Shared>,
     socket: UdpSocket,
+    /// Where requests are read, when not from `socket`.
+    group: Option<UdpSocket>,
     core: Core,
     client_port: u16,
     relay_port: u16,
@@ -174,6 +210,7 @@ impl Responder {
         Ok(Self {
             shared,
             socket,
+            group: None,
             core,
             client_port,
             relay_port,
@@ -182,10 +219,17 @@ impl Responder {
         })
     }
 
+    /// Read requests from `group` instead; replies still leave by the bound socket.
+    pub(super) fn receiving_on(mut self, group: UdpSocket) -> Self {
+        self.group = Some(group);
+        self
+    }
+
     pub(super) fn run(self) {
         let mut buf = vec![0u8; MAX_DATAGRAM];
+        let rx = self.group.as_ref().unwrap_or(&self.socket);
         while !self.shared.stopping() {
-            match recv_within(&self.socket, &mut buf, POLL) {
+            match recv_within(rx, &mut buf, POLL) {
                 Ok((n, SocketAddr::V6(src))) => self.datagram(&buf[..n], src),
                 Ok((n, src)) => self.log(
                     src,
