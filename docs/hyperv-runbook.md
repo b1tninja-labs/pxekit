@@ -158,4 +158,4 @@ Only if a Generation 2 guest is to boot over IPv6. DHCPv6 clients send to `ff02:
 
 Then name the IPv6 address on that adapter and the index, for example `bind = fd00:77::1` and `interface = 12` in the config file, or `--bind fd00:77::1 --interface 12`. A link-local bind (`fe80::...`) works the same way and needs the index. `docs/running.md` has the rules.
 
-Unverified: that a Generation 2 guest on a Hyper-V switch sends a DHCPv6 Solicit or Information-request that `pxeserve` receives through the joined group. Only loopback delivery of `ff02::1:2` has been tested, on this repository's host, and only for a socket bound to `::1`.
+Unverified: that a Generation 2 guest on a Hyper-V switch sends a DHCPv6 Solicit or Information-request that `pxeserve` receives through the joined group. Delivery of `ff02::1:2` has been tested on loopback on Windows (a socket bound to `::1`) and on local or virtual interfaces on Linux, not across a Hyper-V switch.

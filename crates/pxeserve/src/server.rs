@@ -39,8 +39,13 @@
 //!   (`server/dhcp6.rs`). Without [`Config::interface`] it is unicast only: no multicast group is
 //!   joined, so a client that sends to `ff02::1:2` is not heard. With it the responder joins that
 //!   group on the interface and link-local binds carry it as their scope id. Reception on a real
-//!   Hyper-V switch is unverified, and a socket bound to a unicast address hears the group only
-//!   where the operating system delivers it (Windows does; this was not tried on Linux).
+//!   Hyper-V switch is unverified.
+//! * A socket bound to a unicast address hears the group it joined on Windows, not on Linux. Other
+//!   than on Windows, a receive socket bound to the group on that interface is added, and replies
+//!   leave by the unicast socket. There is one such socket per port, so with several IPv6 bind
+//!   addresses one of them answers the group (a startup note names it): the first that is neither
+//!   link-local nor loopback, else the first link-local one. A program already holding the port on
+//!   the wildcard or the group stops the start. Tried on Linux only, not on macOS or a BSD.
 //! * Linux does not give a socket bound to a unicast address the datagrams sent to
 //!   255.255.255.255, where a DISCOVER goes (Windows does). [`Config::broadcast_listen`] adds a
 //!   receive socket on that address. `std` cannot tie it to an interface, so it hears every
@@ -144,7 +149,8 @@ impl Server {
     /// Bind the configured addresses and start serving.
     ///
     /// Nothing is bound before this call and nothing outside `config.binds` is ever bound, except
-    /// 255.255.255.255 on the DHCP port under [`Config::broadcast_listen`]. Every
+    /// 255.255.255.255 on the DHCP port under [`Config::broadcast_listen`] and, other than on
+    /// Windows, `ff02::1:2` on the `DHCPv6` port under [`Config::interface`]. Every
     /// socket is bound before any thread starts, so a failure leaves nothing running.
     ///
     /// # Errors
@@ -193,7 +199,9 @@ struct Plan {
     /// The DHCP socket of an address and, on Linux when asked for, its broadcast receive socket.
     dhcp: Vec<(Ipv4Addr, UdpSocket, Option<UdpSocket>)>,
     proxy: Vec<(Ipv4Addr, UdpSocket)>,
-    dhcp6: Vec<(Ipv6Addr, UdpSocket)>,
+    /// The `DHCPv6` socket of an address and, when it is the one that answers `ff02::1:2` and the
+    /// system needs it, the receive socket bound to the group.
+    dhcp6: Vec<(Ipv6Addr, UdpSocket, Option<UdpSocket>)>,
     tftp: Vec<UdpSocket>,
     http: Vec<TcpListener>,
 }
@@ -293,7 +301,7 @@ impl Plan {
                         plan.notes
                             .push(dhcp6::LINK_LOCAL_URL_NOTE.replace("{ip}", &ip.to_string()));
                     }
-                    plan.dhcp6.push((v6, d));
+                    plan.dhcp6.push((v6, d, None));
                 }
                 IpAddr::V6(_) => plan.notes.push(format!(
                     "no DHCPv6 responder on {ip}: the boot URL needs a specific IPv6 address"
@@ -311,7 +319,42 @@ impl Plan {
             plan.addrs.http.push(h.local_addr()?);
             plan.http.push(h);
         }
+        // Windows gives the sockets that joined the group its datagrams; others need one bound
+        // to the group.
+        if !cfg!(windows) {
+            if let Some(index) = config.interface {
+                plan.bind_group_listeners(index)?;
+            }
+        }
         Ok(plan)
+    }
+
+    /// Bind a receive socket on `ff02::1:2` for each `DHCPv6` port: the system refuses a second
+    /// one on the same group, port and interface, so one bind address answers for each.
+    fn bind_group_listeners(&mut self, index: u32) -> io::Result<()> {
+        // A link-local or loopback address makes a boot URL a client cannot use.
+        let rank = |ip: Ipv6Addr| {
+            if ip.is_loopback() {
+                2
+            } else {
+                u8::from(ip.is_unicast_link_local())
+            }
+        };
+        let mut order: Vec<usize> = (0..self.dhcp6.len()).collect();
+        order.sort_by_key(|&i| rank(self.dhcp6[i].0));
+        let mut ports = Vec::new();
+        for i in order {
+            // `addrs.dhcp6` and `dhcp6` are filled together.
+            let port = self.addrs.dhcp6[i].port();
+            if ports.contains(&port) {
+                continue;
+            }
+            ports.push(port);
+            let (ip, _, group) = &mut self.dhcp6[i];
+            *group = Some(dhcp6::bind_group(port, index)?);
+            self.notes.push(dhcp6::answers_group_note(*ip, port, index));
+        }
+        Ok(())
     }
 }
 
@@ -461,15 +504,23 @@ impl RunningServer {
             &dhcp_limiter,
         )?;
         let dhcp6_limiter = Arc::new(RateLimiter::from_limits(Arc::clone(&options.clock), limits));
-        for (ip, socket) in plan.dhcp6 {
-            let r = dhcp6::Responder::new(
-                Arc::clone(&shared),
-                socket,
-                ip,
-                config,
-                (options.dhcp6_client_port, options.dhcp6_relay_port),
-                Arc::clone(&dhcp6_limiter),
-            )?;
+        for (ip, socket, group) in plan.dhcp6 {
+            let responder = |socket| {
+                dhcp6::Responder::new(
+                    Arc::clone(&shared),
+                    socket,
+                    ip,
+                    config,
+                    (options.dhcp6_client_port, options.dhcp6_relay_port),
+                    Arc::clone(&dhcp6_limiter),
+                )
+            };
+            // The group socket only receives: its replies leave by the bound socket.
+            if let Some(rx) = group {
+                let r = responder(socket.try_clone()?)?.receiving_on(rx);
+                self.service("pxeserve-dhcp6", move || r.run())?;
+            }
+            let r = responder(socket)?;
             self.service("pxeserve-dhcp6", move || r.run())?;
         }
         let mut http_cfg = options.http;

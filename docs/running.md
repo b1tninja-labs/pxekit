@@ -103,11 +103,14 @@ A real DHCPv6 client sends to the link-scoped group `ff02::1:2`, All_DHCP_Relay_
 
 Find it, as text to run yourself (not run by this repository):
 
-    Get-NetAdapter | Select Name,ifIndex
+    Get-NetAdapter | Select Name,ifIndex    (Windows)
+    ip link                                 (Linux: the number that starts each entry)
 
 Rules, all checked before a socket opens: the value is a non-zero 32-bit number; it needs at least one specific IPv6 `bind` address (not `::`, not IPv4), since the index is used for IPv6 only; a link-local `bind` (`fe80::/10`) needs it, and without it the error names the key `interface`. With it, each specific IPv6 bind address's DHCPv6 socket joins `ff02::1:2` on that index, and a link-local address is bound with the index as its scope id (TFTP and HTTP too). A join the host refuses stops the start (exit 3) with a message naming `interface`. Without `interface` nothing is joined, only unicast DHCPv6 is heard, and a startup note says so.
 
-A link-local bind makes the generated `tftp://[fe80::...]/file` boot URL unusable for a client (no zone), so the startup note suggests `[http_boot]` URLs or a ULA or global address as well. The multicast join is tested on loopback only; reception on a real Hyper-V switch is **unverified**. On Windows a socket bound to a unicast address hears the group it joined; that was not tried on Linux, where it may not.
+A link-local bind makes the generated `tftp://[fe80::...]/file` boot URL unusable for a client (no zone), so the startup note suggests `[http_boot]` URLs or a ULA or global address as well. Reception on a real Hyper-V switch is **unverified**.
+
+On Windows a socket bound to a unicast address hears the group it joined. On Linux it does not, so other than on Windows `pxeserve` adds a receive socket bound to `ff02::1:2` on the interface and replies from the unicast socket. There is one such socket per port: with several IPv6 `bind` addresses the first that is neither link-local nor loopback answers requests to the group (else the first link-local one), and a startup note names it. A program already holding UDP 547 on `::` or on the group stops the start (exit 3). This was tried on Linux, not on macOS or a BSD.
 
 ## A boot server for one architecture
 
