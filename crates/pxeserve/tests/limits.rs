@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use pxeserve::limits::{Gate, Limits, LimitsError, ManualClock, PeerGate, RateLimiter};
@@ -250,6 +250,33 @@ fn rate_limiter_survives_clock_going_backwards() {
         !rl.allow(ip(1)),
         "returning to the old time must not mint tokens either"
     );
+}
+
+/// A correction of the wall clock (NTP, a host resuming) does not stop the refill.
+#[test]
+fn rate_limiter_refills_after_the_wall_clock_steps_back() {
+    let clock = Arc::new(ManualClock::new(10_000_000));
+    let rl = RateLimiter::new(clock.clone(), 2, 10, 4);
+    assert!(rl.allow(ip(1)));
+    assert!(rl.allow(ip(1)));
+    clock.set(10_000_000 - 3_600_000);
+    clock.advance(600_000);
+    assert!(rl.allow(ip(1)));
+}
+
+/// A clock with only the wall reading (any closure) recovers from a step back too: the first
+/// look after it mints nothing, and refill goes on from there.
+#[test]
+fn rate_limiter_with_a_wall_clock_only_recovers_from_a_step_back() {
+    let now = Arc::new(AtomicU64::new(10_000_000));
+    let reading = Arc::clone(&now);
+    let clock = Arc::new(move || reading.load(Ordering::SeqCst));
+    let rl = RateLimiter::new(clock, 1, 10, 4);
+    assert!(rl.allow(ip(1)));
+    now.store(1_000, Ordering::SeqCst);
+    assert!(!rl.allow(ip(1)), "a backwards step must not mint tokens");
+    now.store(1_100, Ordering::SeqCst);
+    assert!(rl.allow(ip(1)));
 }
 
 #[test]
