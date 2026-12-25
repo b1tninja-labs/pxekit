@@ -705,6 +705,30 @@ fn http_dot_segments_are_refused_not_removed() {
     assert_ne!(r.body, tree.big);
 }
 
+/// Past any number of pipelined requests, each one served still has its own log line, and a
+/// `HEAD` among them does not swallow the responses after it.
+#[test]
+fn http_every_pipelined_request_is_logged() {
+    let tree = Tree::new();
+    let (server, log) = start(&tree, roomy_limits());
+    let mut req = "GET /x HTTP/1.1\r\nHost: a\r\n\r\n".repeat(100);
+    req.push_str("HEAD /boot/payload.bin HTTP/1.1\r\nHost: a\r\n\r\n");
+    req.push_str("GET /pxelinux.0 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    let mut s = connect(server.addrs().http[0]);
+    s.write_all(req.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    assert!(out.ends_with(b"BIOS-NBP"), "the last request was served");
+
+    wait_for_line(&log, "the last request", |l| {
+        l.contains("GET /pxelinux.0") && l.contains("200")
+    });
+    let logged = |what: &str| count_lines(&log, |l| l.contains("proto=http") && l.contains(what));
+    assert_eq!(logged("GET /x HTTP/1.1 -> 404"), 100);
+    assert_eq!(logged("HEAD /boot/payload.bin HTTP/1.1 -> 200"), 1);
+    assert_eq!(logged("(no request line)"), 0);
+}
+
 #[test]
 fn http_keep_alive_serves_two_requests_on_one_connection() {
     let tree = Tree::new();
